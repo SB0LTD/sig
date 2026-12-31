@@ -25,7 +25,6 @@ fn testTruncate(x: u32) u8 {
 
 test "truncate to non-power-of-two integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testTrunc(u32, u1, 0b10101, 0b1);
     try testTrunc(u32, u1, 0b10110, 0b0);
@@ -40,7 +39,6 @@ test "truncate to non-power-of-two integers" {
 
 test "truncate to non-power-of-two integers from 128-bit" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testTrunc(u128, u1, 0xffffffff_ffffffff_ffffffff_01010101, 0x01);
     try testTrunc(u128, u1, 0xffffffff_ffffffff_ffffffff_01010110, 0x00);
@@ -62,7 +60,6 @@ var g2: i32 = 0;
 
 test "global variables" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(g2 == 0);
     g2 = g1;
@@ -221,20 +218,17 @@ fn first4KeysOfHomeRow() []const u8 {
 
 test "return string from function" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(mem.eql(u8, first4KeysOfHomeRow(), "aoeu"));
 }
 
 test "hex escape" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(mem.eql(u8, "\x68\x65\x6c\x6c\x6f", "hello"));
 }
 
 test "multiline string" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const s1 =
@@ -247,7 +241,6 @@ test "multiline string" {
 }
 
 test "multiline string comments at start" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const s1 =
@@ -260,7 +253,6 @@ test "multiline string comments at start" {
 }
 
 test "multiline string comments at end" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const s1 =
@@ -273,7 +265,6 @@ test "multiline string comments at end" {
 }
 
 test "multiline string comments in middle" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const s1 =
@@ -286,7 +277,6 @@ test "multiline string comments in middle" {
 }
 
 test "multiline string comments at multiple places" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const s1 =
@@ -316,7 +306,6 @@ test "compile time global reinterpret" {
 
 test "cast undefined" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const array: [100]u8 = undefined;
     const slice = @as([]const u8, &array);
@@ -327,8 +316,6 @@ fn testCastUndefined(x: []const u8) void {
 }
 
 test "implicit cast after unreachable" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try expect(outer() == 1234);
 }
 fn inner() i32 {
@@ -384,7 +371,6 @@ fn fB() []const u8 {
 }
 
 test "call function pointer in struct" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(mem.eql(u8, f3(true), "a"));
@@ -424,7 +410,6 @@ fn copy(src: *const u64, dst: *u64) void {
 }
 
 test "call result of if else expression" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(mem.eql(u8, f2(true), "a"));
@@ -448,8 +433,6 @@ fn hereIsAnOpaqueType(ptr: *OpaqueA) *OpaqueA {
 }
 
 test "take address of parameter" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testTakeAddressOfParameter(12.34);
 }
 fn testTakeAddressOfParameter(f: f32) !void {
@@ -472,7 +455,6 @@ fn testPointerToVoidReturnType2() *const void {
 }
 
 test "array 2D const double ptr" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const rect_2d_vertexes = [_][1]f32{
@@ -483,7 +465,6 @@ test "array 2D const double ptr" {
 }
 
 test "array 2D const double ptr with offset" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const rect_2d_vertexes = [_][2]f32{
@@ -494,7 +475,6 @@ test "array 2D const double ptr with offset" {
 }
 
 test "array 3D const double ptr with offset" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const rect_3d_vertexes = [_][2][2]f32{
@@ -517,8 +497,6 @@ fn testArray2DConstDoublePtr(ptr: *const f32) !void {
 }
 
 test "double implicit cast in same expression" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x = @as(i32, @as(u16, nine()));
     _ = &x;
     try expect(x == 9);
@@ -529,7 +507,6 @@ fn nine() u8 {
 
 test "struct inside function" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testStructInFn();
     try comptime testStructInFn();
@@ -550,7 +527,6 @@ fn testStructInFn() !void {
 }
 
 test "fn call returning scalar optional in equality expression" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(getNull() == null);
@@ -561,7 +537,6 @@ fn getNull() ?*i32 {
 }
 
 test "global variable assignment with optional unwrapping with var initialized to undefined" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -580,7 +555,6 @@ var global_foo: *i32 = undefined;
 
 test "peer result location with typed parent, runtime condition, comptime prongs" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest(arg: i32) i32 {
@@ -681,7 +655,6 @@ test "self reference through fn ptr field" {
 }
 
 test "global variable initialized to global variable array element" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(global_ptr == &gdt[0]);
@@ -697,7 +670,6 @@ var global_ptr = &gdt[0];
 
 test "global constant is loaded with a runtime-known index" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -727,7 +699,6 @@ test "multiline string literal is null terminated" {
 }
 
 test "string escapes" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expectEqualStrings("\"", "\x22");
@@ -758,7 +729,6 @@ fn ptrEql(a: *const []const u8, b: *const []const u8) bool {
 
 test "string concatenation" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const a = "OK" ++ " IT " ++ "WORKED";
     const b = "OK IT WORKED";
@@ -780,7 +750,6 @@ test "string concatenation" {
 
 test "result location is optional inside error union" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const x = maybe(true) catch unreachable;
     try expect(x.? == 42);
@@ -794,7 +763,6 @@ fn maybe(x: bool) anyerror!?u32 {
 }
 
 test "auto created variables have correct alignment" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -810,7 +778,6 @@ test "auto created variables have correct alignment" {
 }
 
 test "extern variable with non-pointer opaque type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     @export(&var_to_export, .{ .name = "opaque_extern_var" });
@@ -853,7 +820,6 @@ test "if expression type coercion" {
 
 test "discarding the result of various expressions" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn foo() !u32 {
@@ -893,8 +859,6 @@ test "labeled block implicitly ends in a break" {
 }
 
 test "catch in block has correct result location" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn open() error{A}!@This() {
             return @This(){};
@@ -925,7 +889,6 @@ test "labeled block with runtime branch forwards its result location type to bre
 
 test "try in labeled block doesn't cast to wrong type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         a: u32,
@@ -950,7 +913,6 @@ test "vector initialized with array init syntax has proper type" {
 
 test "weird array and tuple initializations" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const E = enum { a, b };
     const S = struct { e: E };
@@ -1068,7 +1030,6 @@ comptime {
 
 test "switch inside @as gets correct type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var a: u32 = 0;
     _ = &a;
@@ -1149,7 +1110,6 @@ test "runtime-known globals initialized with undefined" {
 
 test "arrays and vectors with big integers" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.abi.isN32()) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23805
 
@@ -1263,7 +1223,6 @@ test "integer compare > 128 bits" {
 
 test "reference to inferred local variable works as expected" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Crasher = struct {
         lets_crash: u64 = 0,
@@ -1347,7 +1306,6 @@ test "const inferred array of slices" {
 }
 
 test "var inferred array of slices" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const T = struct { v: bool };
@@ -1372,7 +1330,6 @@ test "copy array of self-referential struct" {
 
 test "break out of block based on comptime known values" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const source = "A-";
@@ -1406,7 +1363,6 @@ test "break out of block based on comptime known values" {
 
 test "allocation and looping over 3-byte integer" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(@sizeOf(u24) == 4);

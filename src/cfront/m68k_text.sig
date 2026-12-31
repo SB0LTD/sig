@@ -202,6 +202,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .in_align = machine.stackAlign(.m68k),
         .frame = true,
         .dynamic = l.dynamic,
+        .probe = m.o.probe,
         .how = how,
     }, &t);
     try t.finish();

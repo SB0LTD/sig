@@ -24,6 +24,7 @@ const assembler = @import("../assembler.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
 const stack_protector = @import("../stack_protector.sig");
+const shell = @import("../shell.sig");
 const codegen_coverage = @import("../coverage.sig");
 
 const Condition = bits.Condition;
@@ -37,7 +38,31 @@ const FrameIndex = bits.FrameIndex;
 const InnerError = codegen.Error || error{OutOfRegisters};
 
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
-    return comptime &.initMany(&.{
+    return &all_features;
+}
+/// The optimizer takes these vectors whole; `generate` splits them where it does not.
+pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    if (!Zcu.have_optimizer) return false;
+    if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
+    const mod = zcu.navFileScope(nav).mod.?;
+    return mod.sanitize_thread or @import("../opt.sig").Inliner.usable(mod);
+}
+pub const vector_features: *const Air.Legalize.Features = features: {
+    var set = all_features;
+    for ([_]Air.Legalize.Feature{
+        .scalarize_cmp_vector,
+        .scalarize_cmp_vector_optimized,
+        .scalarize_select,
+        .scalarize_shr,
+        .scalarize_shr_exact,
+        .scalarize_shl,
+        .scalarize_shl_exact,
+    }) |x| set.remove(x);
+    const final = set;
+    break :features &final;
+};
+const all_features: Air.Legalize.Features = features: {
+    break :features .initMany(&.{
         .scalarize_mul_sat,
         .scalarize_div_floor,
         .scalarize_mod,
@@ -84,7 +109,7 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_array_splat,
         .expand_array_to_vector,
     });
-}
+};
 
 /// Set this to `false` to uncover Sema OPV bugs.
 /// https://github.com/ziglang/zig/issues/22419
@@ -1009,8 +1034,8 @@ pub fn generate(
     const func = zcu.funcInfo(func_index);
     const func_zir = func.zir_body_inst.resolveFull(ip).?;
     const file = zcu.fileByIndex(func_zir.file);
-    const fn_type: Type = .fromInterned(func.ty);
     const mod = file.mod.?;
+    const fn_type: Type = .fromInterned(try shell.insideType(pt, &mod.resolved_target.result, func.ty));
 
     var function: CodeGen = .{
         .gpa = gpa,
@@ -1064,6 +1089,9 @@ pub fn generate(
         .init(.{ .size = 0, .alignment = .@"1" }),
     );
 
+    if (@import("../code_model.sig").refusal(function.target, mod.code_model, zcu.comp.config.pic)) |what|
+        return function.fail("{s} is not supported", .{what});
+
     const fn_info = zcu.typeToFunc(fn_type).?;
     function.coverage = codegen_coverage.enabled(mod, &func, fn_info.cc, ip);
     var call_info = try function.resolveCallingConventionValues(fn_info, &.{}, .args_frame);
@@ -1111,10 +1139,40 @@ pub fn generate(
         );
     }
 
-    const optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
+    if (shell.refusal(zcu, function.target, func.ty)) |what| return function.fail("not supported: {s}", .{what});
+    if (shell.needed(function.target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) {
+        const x = shell.make(zcu, mod, func.ty, null);
+        try function.asmRawBytes(x.bytes()[0..x.call]);
+        try function.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(@intCast(x.cfa)));
+        try function.asmRawBytes(x.bytes()[x.call..]);
+        try function.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
+    }
+    var optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
     errdefer function.mir_places.deinit(gpa);
+    var split: ?struct { air: Air, liveness: Air.Liveness } = null;
+    defer if (split) |*x| {
+        x.air.deinit(gpa);
+        x.liveness.deinit(gpa);
+    };
+    if (!optimized and keepsVectors(zcu, func.owner_nav)) {
+        // The usual way knows no such operations on vectors: again, with loops over the elements.
+        split = whole: {
+            var parts: Air = .{ .instructions = (try air.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try air.extra.clone(gpa) };
+            errdefer parts.deinit(gpa);
+            try parts.legalize(pt, &all_features);
+            const liveness_ = try Air.Liveness.analyze(zcu, parts, ip);
+            break :whole .{ .air = parts, .liveness = liveness_ };
+        };
+        function.air = split.?.air;
+        function.liveness = split.?.liveness;
+        // Nothing was a vector: it would be refused again.
+        if (split.?.air.instructions.len != air.instructions.len)
+            optimized = try @import("opt.sig").generate(&function, &func, &call_info);
+    }
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
         return function.fail("-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
+    if (Zcu.have_optimizer and !optimized and @import("../opt.sig").mustJump(air))
+        return function.fail("this tail call cannot be made here: {s}", .{@import("../opt.sig").why});
     if (!optimized) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
@@ -2143,6 +2201,7 @@ fn gen(
     for (0..self.mod.patchable_function_entry) |_| {
         try self.asmOpOnly(.{ ._, .nop });
     }
+    if (self.mod.branches().landing) try self.asmOpOnly(.{ ._64, .endbr });
 
     if (fn_info.cc != .naked) {
         try self.asmRegister(.{ ._, .push }, .rbp);
@@ -2474,7 +2533,7 @@ fn setVectorMoves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16,
 fn loadStackGuard(self: *CodeGen) !void {
     try self.asmRegisterMemory(.{ ._, .mov }, .r11, switch (stack_protector.guard(self.target)) {
         .thread => |offset| .{
-            .base = .{ .reg = .fs },
+            .base = .{ .reg = if (self.mod.code_model == .kernel) .gs else .fs },
             .mod = .{ .rm = .{ .size = .qword, .disp = offset } },
         },
         .symbol => |name| .{
@@ -2550,9 +2609,10 @@ fn coveragePoint(cg: *CodeGen) InnerError!void {
     if (!cg.coverage) return;
     try cg.spillEflagsIfOccupied();
     const counters = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
-    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{
-        .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) },
-    });
+    try cg.asmRegisterMemory(.{ ._, .lea }, counters, if (cg.pt.zcu.coverage.counters) |x|
+        .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }
+    else
+        .{ .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) } });
     const number = cg.mir_coverage.items.len;
     try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
     try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{
@@ -2584,12 +2644,8 @@ fn genBodyBlock(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 }
 
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
-    @setEvalBranchQuota(31_000);
-    const pt = cg.pt;
-    const zcu = pt.zcu;
-    const ip = &zcu.intern_pool;
+    const ip = &cg.pt.zcu.intern_pool;
     const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
 
     for (body) |inst| {
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
@@ -2598,6 +2654,68 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
+        switch (air_tags[@backingInt(inst)]) {
+            .block => try cg.genBlock(inst),
+            .loop => try cg.genLoop(inst),
+            .dbg_inline_block => try cg.genInlined(inst),
+            .cond_br => try cg.airCondBr(inst),
+            .switch_br => try cg.airSwitchBr(inst),
+            .loop_switch_br => try cg.airLoopSwitchBr(inst),
+            .@"try", .try_cold => try cg.airTry(inst),
+            .try_ptr, .try_ptr_cold => try cg.airTryPtr(inst),
+            else => try cg.genInst(inst),
+        }
+        try cg.resetTemps(@fromBackingInt(@intCast(0)));
+        cg.checkInvariantsAfterAirInst();
+    }
+    verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
+}
+
+fn genBlock(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const block = cg.air.unwrapBlock(inst);
+    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
+    try cg.lowerBlock(inst, block.body);
+    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
+}
+
+fn genLoop(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const block = cg.air.unwrapBlock(inst);
+    try cg.loops.putNoClobber(cg.gpa, inst, .{
+        .state = try cg.saveState(),
+        .target = @intCast(cg.mir_instructions.len),
+    });
+    defer assert(cg.loops.remove(inst));
+    try cg.genBodyBlock(block.body);
+}
+
+fn genInlined(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const dbg_inline_block = cg.air.unwrapDbgBlock(inst);
+    const old_inline_func = cg.inline_func;
+    defer cg.inline_func = old_inline_func;
+    cg.inline_func = dbg_inline_block.func;
+    if (!cg.mod.strip) _ = try cg.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_dbg_enter_inline_func,
+        .data = .{ .ip_index = dbg_inline_block.func },
+    });
+    try cg.lowerBlock(inst, dbg_inline_block.body);
+    if (!cg.mod.strip) _ = try cg.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_dbg_leave_inline_func,
+        .data = .{ .ip_index = old_inline_func },
+    });
+}
+
+/// An instruction without bodies. Apart from `genBody`: the values this keeps on the stack are many,
+/// and not needed once for every level of nested blocks.
+noinline fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    @setEvalBranchQuota(31_000);
+    const pt = cg.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+    {
         switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
@@ -66605,21 +66723,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .union_from_enum,
             => try cg.airBitCast(inst),
             .bit_cast_safe => unreachable,
-            .block => {
-                const block = cg.air.unwrapBlock(inst);
-                if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
-                try cg.lowerBlock(inst, block.body);
-                if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
-            },
-            .loop => {
-                const block = cg.air.unwrapBlock(inst);
-                try cg.loops.putNoClobber(cg.gpa, inst, .{
-                    .state = try cg.saveState(),
-                    .target = @intCast(cg.mir_instructions.len),
-                });
-                defer assert(cg.loops.remove(inst));
-                try cg.genBodyBlock(block.body);
-            },
             .repeat => {
                 const repeat = air_datas[@backingInt(inst)].repeat;
                 const loop = cg.loops.get(repeat.loop_inst).?;
@@ -88091,12 +88194,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ vector_cmp.lhs, vector_cmp.rhs }, &ops, cg);
             },
-            .cond_br => try cg.airCondBr(inst),
-            .switch_br => try cg.airSwitchBr(inst),
-            .loop_switch_br => try cg.airLoopSwitchBr(inst),
             .switch_dispatch => try cg.airSwitchDispatch(inst),
-            .@"try", .try_cold => try cg.airTry(inst),
-            .try_ptr, .try_ptr_cold => try cg.airTryPtr(inst),
             .dbg_stmt => if (!cg.mod.strip) {
                 const dbg_stmt = air_datas[@backingInt(inst)].dbg_stmt;
                 _ = try cg.addInst(.{
@@ -88115,23 +88213,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         prev_mir_op.* = .pseudo_dbg_line_stmt_line_column;
                 }
                 try cg.asmOpOnly(.{ ._, .nop });
-            },
-            .dbg_inline_block => {
-                const dbg_inline_block = cg.air.unwrapDbgBlock(inst);
-                const old_inline_func = cg.inline_func;
-                defer cg.inline_func = old_inline_func;
-                cg.inline_func = dbg_inline_block.func;
-                if (!cg.mod.strip) _ = try cg.addInst(.{
-                    .tag = .pseudo,
-                    .ops = .pseudo_dbg_enter_inline_func,
-                    .data = .{ .ip_index = dbg_inline_block.func },
-                });
-                try cg.lowerBlock(inst, dbg_inline_block.body);
-                if (!cg.mod.strip) _ = try cg.addInst(.{
-                    .tag = .pseudo,
-                    .ops = .pseudo_dbg_leave_inline_func,
-                    .data = .{ .ip_index = old_inline_func },
-                });
             },
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| if (!cg.mod.strip) {
                 const pl_op = air_datas[@backingInt(inst)].pl_op;
@@ -175362,11 +175443,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .legalize_compiler_rt_call => unreachable,
 
             .work_item_id, .work_group_size, .work_group_id, .spirv_runtime_array_len => unreachable,
+
+            // `genBody` has them.
+            .block, .loop, .dbg_inline_block, .cond_br, .switch_br, .loop_switch_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold => unreachable,
         }
-        try cg.resetTemps(@fromBackingInt(@intCast(0)));
-        cg.checkInvariantsAfterAirInst();
     }
-    verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
 }
 
 fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
@@ -177852,7 +177933,9 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             .cc = cg.target.cCallingConvention().?,
         }),
     };
-    const fn_info = zcu.typeToFunc(fn_ty).?;
+    var fn_info = zcu.typeToFunc(fn_ty).?;
+    // The callee changes less than it could.
+    if (fn_info.cc == .x86_64_preserve_most) fn_info.cc = shell.inside(cg.target, fn_info.cc);
 
     const ExpectedContents = extern struct {
         var_args: [32][@sizeOf(Type)]u8 align(@alignOf(Type)),
@@ -178705,7 +178788,7 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!zcu.comp.config.pic and cg.target.ofmt == .elf) table: {
+    if (!zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large and !cg.mod.branches().landing) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;

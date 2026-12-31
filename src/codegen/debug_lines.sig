@@ -78,7 +78,7 @@ pub fn describe(lines: []const Line, d: *Dwarf2.WipFunc.Debug, func_index: Inter
     defer callers.deinit(gpa);
     var begun = body != null and body.? == 0;
     for (lines) |x| {
-        if (!begun and x.at >= body orelse 0) {
+        if (!begun and x.at >= (body orelse 0)) {
             begun = true;
             try d.setPrologueEnd();
         }

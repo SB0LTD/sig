@@ -34,6 +34,8 @@ pub const aarch64 = @import("link/aarch64.sig");
 pub const arm = @import("link/arm.sig");
 pub const mips = @import("link/mips.sig");
 pub const avr = @import("link/avr.sig");
+pub const bpf = @import("link/bpf.sig");
+pub const bpf_kernel = @import("link/bpf_kernel.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
@@ -522,7 +524,10 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+        /// Further options of the linker for Windows.
+        windows: WindowsOptions,
 
+        pub const WindowsOptions = @import("link/Coff/options.sig").Options;
         pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {
@@ -1447,15 +1452,15 @@ pub const File = struct {
                 .plan9 => .plan9,
                 .c => .c,
                 .spirv => .spirv,
-                .hex => @panic("TODO implement hex object format"),
+                // See `Config.Image`: programs are linked as ELF.
+                .hex => unreachable,
                 // Both `.sb0` and `.spork8` are raw bare-machine-code linkers.
                 // The native SB0 target (`aarch64-sb0`) uses the SB0 linker,
                 // which emits the SB0X/SB0K container with its bounded segment
                 // layout and reset-vector-first placement; spork8 has a linker
-                // of its own that emits flat machine code. Everything else is
-                // linked as ELF, and the ELF linker then writes only the loaded
-                // contents.
-                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else .elf,
+                // of its own that emits flat machine code. Everything else has
+                // the format ELF here: `Config.Image`.
+                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else unreachable,
             };
         }
 

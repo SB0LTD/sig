@@ -7,7 +7,6 @@ const expectEqual = std.testing.expectEqual;
 
 test "@max" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -26,7 +25,6 @@ test "@max" {
 }
 
 test "@max on vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -55,7 +53,6 @@ test "@max on vectors" {
 }
 
 test "@min" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     const S = struct {
@@ -75,7 +72,6 @@ test "@min" {
 }
 
 test "@min for vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -104,7 +100,6 @@ test "@min for vectors" {
 }
 
 test "@min/max for floats" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -152,7 +147,6 @@ test "@min/@max more than two arguments" {
 
 test "@min/@max more than two vector arguments" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const x: @Vector(2, u32) = .{ 3, 2 };
     const y: @Vector(2, u32) = .{ 4, 1 };
@@ -163,7 +157,6 @@ test "@min/@max more than two vector arguments" {
 
 test "@min/@max notices bounds" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u16 = 20;
     const y = 30;
@@ -179,7 +172,6 @@ test "@min/@max notices bounds" {
 
 test "@min/@max notices vector bounds" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: @Vector(2, u16) = .{ 140, 40 };
     const y: @Vector(2, u64) = .{ 5, 100 };
@@ -194,8 +186,6 @@ test "@min/@max notices vector bounds" {
 }
 
 test "@min/@max on comptime_int" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const min = @min(1, 2, -2, -1);
     const max = @max(1, 2, -2, -1);
 
@@ -207,7 +197,6 @@ test "@min/@max on comptime_int" {
 
 test "@min/@max notices bounds from types" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u16 = 123;
     var y: u32 = 456;
@@ -226,7 +215,6 @@ test "@min/@max notices bounds from types" {
 
 test "@min/@max notices bounds from vector types" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: @Vector(2, u16) = .{ 30, 67 };
     var y: @Vector(2, u32) = .{ 20, 500 };
@@ -244,8 +232,6 @@ test "@min/@max notices bounds from vector types" {
 }
 
 test "@min/@max notices bounds from types when comptime-known value is undef" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x: u32 = 1_000_000;
     _ = &x;
     const y: u16 = undefined;
@@ -262,7 +248,6 @@ test "@min/@max notices bounds from types when comptime-known value is undef" {
 
 test "@min/@max notices bounds from vector types when element of comptime-known vector is undef" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: @Vector(2, u32) = .{ 1_000_000, 12345 };
     _ = &x;
@@ -298,8 +283,6 @@ test "@min/@max of signed and unsigned runtime integers" {
 }
 
 test "@min resulting in u0" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn min(a: u0, b: u8) u8 {
             return @min(a, b);
@@ -328,7 +311,6 @@ test "@min/@max with runtime signed and unsigned integers of same size" {
 
 test "@min/@max with runtime vectors of signed and unsigned integers of same size" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn min(a: @Vector(2, i32), b: @Vector(2, u32)) @Vector(2, i32) {

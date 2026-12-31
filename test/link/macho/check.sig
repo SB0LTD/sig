@@ -445,8 +445,17 @@ const Checker = struct {
             }
             if (c.header.filetype == macho.MH_DSYM) continue;
             const sect = c.sections.items[sym.n_sect - 1];
-            // Symbols of the linker mark places outside of sections, such as the header.
-            if (mem.startsWith(u8, name, "__mh_") or mem.startsWith(u8, name, "___dso_handle") or mem.find(u8, name, "$") != null) continue;
+            // The names of the image itself.
+            if (mem.startsWith(u8, name, "__mh_") or mem.eql(u8, name, "___dso_handle")) {
+                if (c.header.filetype == macho.MH_OBJECT) continue;
+                const text = c.findSegment("__TEXT") orelse continue;
+                if (sym.n_value != text.vmaddr) c.fail("symbol '{s}' is 0x{x} and not the header, 0x{x}", .{ name, sym.n_value, text.vmaddr });
+                const is_exported = sym.n_type.bits.ext and !sym.n_type.bits.pext;
+                if (is_exported and !mem.eql(u8, name, "__mh_execute_header")) c.fail("symbol '{s}' is exported", .{name});
+                continue;
+            }
+            // Other symbols of the linker mark places outside of sections.
+            if (mem.find(u8, name, "$") != null) continue;
             if (sym.n_value < sect.addr or sym.n_value > sect.addr + sect.size)
                 c.fail("symbol '{s}' at 0x{x} is not within its section {s},{s}", .{ name, sym.n_value, sect.segName(), sect.sectName() });
         }

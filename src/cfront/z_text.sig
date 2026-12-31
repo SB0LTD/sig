@@ -502,6 +502,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
             .miscellaneous_extensions_3 = m.z.miscellaneous_extensions_3,
             .frame = true,
             .varargs = l.va.on,
+            .probe = m.o.probe,
         };
         try Z.cpu.select(f, s, conf);
         const T = Z.cpu.Target;
@@ -519,6 +520,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .vis3 = m.sparc.vis3,
         .frame = true,
         .varargs = l.va.on,
+        .probe = m.o.probe,
     };
     if (m.sparc.model == .v8 and !m.sparc.leon) try locked(l);
     if (m.sparc.model != .v9) {

@@ -5,6 +5,7 @@
 .type longjmp,@function
 _longjmp:
 longjmp:
+	endbr64
 	xor %eax,%eax
 	cmp $1,%esi             /* CF = val ? 0 : 1 */
 	adc %esi,%eax           /* eax = val + !val */
@@ -15,4 +16,16 @@ longjmp:
 	mov 32(%rdi),%r14
 	mov 40(%rdi),%r15
 	mov 48(%rdi),%rsp
+	.byte 0x3e              /* notrack: what is behind a call has no endbr */
 	jmp *56(%rdi)           /* goto saved address without altering rsp */
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 2
+	.long 4
+	.long 12
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1

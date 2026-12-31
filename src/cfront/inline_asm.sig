@@ -22,9 +22,100 @@ const Operand = sig_asm.inline_asm.Operand;
 
 const eql = std.mem.eql;
 
-/// The text of an `asm` without operands.
-pub fn plain(l: *Lower, a: Node.AsmStmt) Error![]const u8 {
-    return l.m.stringText(a.asm_str);
+/// The text of an `asm` in a function that has nothing else: its operands may be constants only.
+pub fn naked(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error![]const u8 {
+    const template = try l.m.stringText(a.asm_str);
+    if (a.labels.len + a.outputs.len != 0) return l.no(node, "outputs or labels of asm in a naked function");
+    if (a.inputs.len == 0 and a.clobbers.len == 0 and isPlain(l, a, template)) return template;
+    const ops = try l.arena.alloc(Operand, a.inputs.len);
+    for (ops, a.inputs) |*op, x| {
+        const qt = x.expr.qt(l.tree);
+        const it: Item = .{
+            .node = x.expr,
+            .name = if (x.name == 0) "" else l.tree.tokSlice(x.name),
+            .want = try parse(l, x.constraint),
+            .qt = qt.unqualified(),
+            .size = std.math.cast(u32, qt.sizeofOrNull(l.comp) orelse 8) orelse return error.Unsupported,
+            .out = false,
+        };
+        const v = if (it.want.imm) try value(l, &it, &it.want) else null;
+        op.* = .{ .name = it.name, .size = @intCast(@min(it.size, 16)), .value = v orelse return l.no(x.expr, "an operand that is not constant in a naked function") };
+    }
+    return expanded(l, node, template, ops);
+}
+
+/// Nothing in it stands for something else. A colon behind the text gives `%` and, on x86, braces a
+/// meaning: `asm("int {$}3" :)`.
+fn isPlain(l: *const Lower, a: Node.AsmStmt, template: []const u8) bool {
+    const ids = l.tree.tokens.items(.id);
+    var t = a.asm_str.tok(l.tree);
+    while (true) : (t += 1) switch (ids[t]) {
+        .colon, .colon_colon => return std.mem.findAny(u8, template, "%{|}") == null,
+        .r_paren, .eof => return std.mem.find(u8, template, "%%") == null,
+        else => {},
+    };
+}
+fn expanded(l: *Lower, node: Node.Index, template: []const u8, ops: []const Operand) Error![]const u8 {
+    const m = l.m;
+    m.number += 1;
+    var diag: sig_asm.Diag = .{};
+    var room: usize = 4 * template.len + 1024;
+    while (true) {
+        const buf = try l.arena.alloc(u8, room);
+        return sig_asm.inline_asm.expand(template, ops, .{
+            .target = m.asmTarget(),
+            .style = .gcc,
+            .intel = false,
+            .unique = m.number,
+        }, buf, &diag) catch |e| switch (e) {
+            error.NoSpace => {
+                if (room > 1 << 26) return error.Unsupported;
+                room *= 4;
+                continue;
+            },
+            else => return m.fail(node.tok(l.tree), "asm: {s}", .{diag.message()}),
+        };
+    }
+}
+
+/// The condition of `=@ccz` and the like; null: another constraint.
+fn condition(l: *Lower, node: Node.Index) Error!?[]const u8 {
+    const text = try l.m.stringText(node);
+    const cc = std.mem.cutPrefix(u8, text, "=@cc") orelse std.mem.cutPrefix(u8, text, "=&@cc") orelse return null;
+    const x86 = [_][]const u8{ "a", "ae", "b", "be", "c", "e", "z", "g", "ge", "l", "le", "na", "nae", "nb", "nbe", "nc", "ne", "nz", "ng", "nge", "nl", "nle", "no", "np", "ns", "o", "p", "s" };
+    const arm = [_][]const u8{ "eq", "ne", "cs", "cc", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le" };
+    const list: []const []const u8 = if (machine.isX86(l.m.arch)) &x86 else if (l.m.arch == .aarch64) &arm else return l.no(node, "a condition as an output on this processor");
+    for (list) |x| if (eql(u8, x, cc)) return x;
+    return l.no(node, "this condition");
+}
+/// The condition as 0 or 1 in a register.
+fn conditionText(l: *Lower, cc: []const u8, loc: u32) Error![]const u8 {
+    const n = @as(Loc, @bitCast(loc)).n;
+    if (l.m.arch == .aarch64) return l.m.fmtText("\tcset w{d}, {s}\n", .{ n, cc });
+    const low = [_][]const u8{ "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil" };
+    return if (n < 8) l.m.fmtText("\tset{s} %{s}\n", .{ cc, low[n] }) else l.m.fmtText("\tset{s} %r{d}b\n", .{ cc, n });
+}
+
+/// Which way an `asm goto` went, in a register, and on to `label`.
+fn wayText(l: *Lower, loc: u32, way: usize, label: []const u8) Error![]const u8 {
+    const name = try regName(l, loc);
+    const m = l.m;
+    return switch (m.arch) {
+        .x86_64 => m.fmtText("\tmovq ${d}, %{s}\n\tjmp {s}\n", .{ way, name, label }),
+        .x86 => m.fmtText("\tmovl ${d}, %{s}\n\tjmp {s}\n", .{ way, name, label }),
+        .aarch64, .arm => m.fmtText("\tmov {s}, #{d}\n\tb {s}\n", .{ name, way, label }),
+        .thumb => m.fmtText("\tmovs {s}, #{d}\n\tb {s}\n", .{ name, way, label }),
+        .riscv64, .riscv32 => m.fmtText("\tli {s}, {d}\n\tj {s}\n", .{ name, way, label }),
+        .loongarch64 => m.fmtText("\taddi.w {s}, $zero, {d}\n\tb {s}\n", .{ name, way, label }),
+        // Behind a jump there is one more instruction.
+        .mips, .mipsel, .mips64, .mips64el => m.fmtText("\taddiu {s}, $0, {d}\n\tb {s}\n\tnop\n", .{ name, way, label }),
+        .sparc64, .sparc => m.fmtText("\tmov {d}, %{s}\n\tba {s}\n\tnop\n", .{ way, name, label }),
+        .powerpc, .powerpc64, .powerpc64le => m.fmtText("\tli {s}, {d}\n\tb {s}\n", .{ name, way, label }),
+        .s390x => m.fmtText("\tlghi %{s}, {d}\n\tj {s}\n", .{ name, way, label }),
+        .m68k => m.fmtText("\tmove.l #{d}, %{s}\n\tbra {s}\n", .{ way, name, label }),
+        .avr => m.fmtText("\tldi {s}, {d}\n\trjmp {s}\n", .{ name, way, label }),
+        else => unreachable, // `missing` in cfront.sig refused it
+    };
 }
 
 /// What one alternative of a constraint allows.
@@ -46,6 +137,8 @@ const Want = struct {
     fixed: bool = false,
     /// Two registers for 64 bits: edx:eax.
     wide: bool = false,
+    /// BPF: the lower half of a register, which has a name of its own.
+    half: bool = false,
 };
 
 const Item = struct {
@@ -67,6 +160,8 @@ const Item = struct {
     pair: bool = false,
     /// Memory that no register has the address of: so far above the stack pointer.
     pushed: ?u32 = null,
+    /// It is a condition of the processor after the text.
+    cc: ?[]const u8 = null,
 };
 
 const x86_gp = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
@@ -88,7 +183,7 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .s390x => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
         .sparc64, .sparc => if (gp) z_text.sparcName(x.n) else l.m.fmtText("f{d}", .{2 * x.n}),
         .m68k => if (!gp) l.m.fmtText("fp{d}", .{x.n}) else if (x.n == 15) "sp" else l.m.fmtText("{c}{d}", .{ @as(u8, if (x.n < 8) 'd' else 'a'), x.n % 8 }),
-        .avr => l.m.fmtText("r{d}", .{x.n}),
+        .avr, .bpfel, .bpfeb => l.m.fmtText("r{d}", .{x.n}),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -118,6 +213,7 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .sparc64, .sparc => m.fmtText("\t{s} %{s}, [%{s}+{d}]\n", .{ if (vec) (if (size == 4) "st" else "std") else if (m.arch == .sparc64) "stx" else "st", from, to, off }),
         .m68k => m.fmtText("\t{s} %{s}, ({d},%{s})\n", .{ if (!vec) "move.l" else if (size == 4) "fmove.s" else "fmove.d", from, off, to }),
         .avr => machine.avrStore(m, @as(Loc, @bitCast(loc)).n, size, off),
+        .bpfel, .bpfeb => m.fmtText("\t*(u64 *)({s} + {d}) = {s}\n", .{ to, off, from }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -140,6 +236,7 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .m68k => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "fmove.x" else "move.l", b, a }),
         // None of these is given out: see `passing`.
         .avr => error.Unsupported,
+        .bpfel, .bpfeb => m.fmtText("\t{s} = {s}\n", .{ a, b }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -157,7 +254,7 @@ fn passing(l: *const Lower, loc: u32) bool {
         .s390x => n <= 1 or n == 14,
         .sparc64, .sparc => n == 1 or (n >= 5 and n <= 7) or n == 15,
         .m68k => n == 1 or n == 9,
-        .avr => false,
+        .avr, .bpfel, .bpfeb => false,
         else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
@@ -289,6 +386,8 @@ fn general(l: *const Lower) u32 {
         .m68k => 0x3dfd,
         // Without r0, r1 and Y.
         .avr => 0xcfff_fffc,
+        // Without r0, the result of a call, and the frame pointer.
+        .bpfel, .bpfeb => 0x03fe,
         // Only a sign that it may be a value.
         .wasm32, .wasm64 => 0xffff_ffff,
         else => unreachable, // `missing` in cfront.sig refused it
@@ -308,7 +407,7 @@ fn vectors(l: *const Lower) u32 {
         .s390x => 0xfffd,
         .sparc64, .sparc => 0x7fff,
         .m68k => 0xfd,
-        .avr => 0,
+        .avr, .bpfel, .bpfeb => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -335,6 +434,7 @@ fn letters(l: *Lower, node: Node.Index) Error!Want {
         else => return l.no(node, "this constraint"),
     };
     w.mem = a.memory;
+    w.half = l.m.arch.isBpf() and std.mem.findScalar(u8, text, 'w') != null;
     if (a.immediate) |form| {
         w.imm = true;
         w.form = form;
@@ -520,14 +620,13 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     const tree = l.tree;
     const m = l.m;
     const template = try m.stringText(a.asm_str);
-    if (a.labels.len != 0) return l.no(node, "asm goto");
     const count = a.outputs.len + a.inputs.len;
-    if (count == 0 and a.clobbers.len == 0 and std.mem.find(u8, template, "%%") == null) {
+    if (count == 0 and a.labels.len == 0 and a.clobbers.len == 0 and isPlain(l, a, template)) {
         _ = try l.blob(try std.fmt.allocPrint(l.arena, "{s}\n", .{template}), &.{}, .{});
         return;
     }
     if (count > 30) return l.no(node, "more than 30 operands");
-    if (machine.isWasm(m.arch)) return stackMachine(l, node, a, template);
+    if (machine.isWasm(m.arch)) return if (a.labels.len != 0) l.no(node, "asm goto on this processor") else stackMachine(l, node, a, template);
     const items = try l.arena.alloc(Item, count);
     var s: State = .{};
     var st_clobbers: u32 = 0;
@@ -555,7 +654,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                     .sparc64, .sparc => 14,
                     .m68k => 15,
                     // Not one of the others.
-                    .avr => 32,
+                    .avr, .bpfel, .bpfeb => 32,
                     else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
@@ -567,14 +666,22 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const out = i < a.outputs.len;
         const o = if (out) a.outputs[i] else a.inputs[i - a.outputs.len];
         const qt = o.expr.qt(tree);
+        const cc = if (out) try condition(l, o.constraint) else null;
         it.* = .{
             .node = o.expr,
             .name = if (o.name == 0) "" else tree.tokSlice(o.name),
-            .want = try parse(l, o.constraint),
+            // One byte, whatever the variable is.
+            .want = if (cc != null) .{ .gp = if (m.arch == .x86) 0xf else general(l) } else try parse(l, o.constraint),
             .qt = qt.unqualified(),
-            .size = std.math.cast(u32, qt.sizeofOrNull(l.comp) orelse 8) orelse return error.Unsupported,
+            .size = if (cc != null) 1 else std.math.cast(u32, qt.sizeofOrNull(l.comp) orelse 8) orelse return error.Unsupported,
             .out = out,
+            .cc = cc,
         };
+        if (cc != null) {
+            if (l.repOf(it.qt) != .int) return l.no(o.expr, "a condition in this type");
+            it.lval = try l.lval(o.expr);
+            continue;
+        }
         if (out) {
             it.lval = try l.lval(o.expr);
             if (it.lval.bits != null and !(it.want.gp != 0)) return l.no(o.expr, "a bit-field here");
@@ -661,6 +768,18 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const own = State.span(m.arch, it.reg.?, std.math.ceilPowerOfTwoAssert(u32, @max(1, it.size)));
         if (it.out) s.out[k] |= own;
         if (!it.out or it.want.both) s.in[k] |= own;
+    };
+
+    // Which way it goes.
+    const way: ?u32 = if (a.labels.len == 0) null else blk: {
+        const loc = (switch (m.arch) {
+            // `ldi` and `move.l #` are not for every register.
+            .avr => s.pickSpan(general(l) & 0xffff_0000, 1),
+            .m68k => s.pick(.{ general(l) & 0xff, 0 }),
+            else => s.pick(.{ general(l), 0 }),
+        }) orelse return l.no(node, "asm goto with more operands than registers");
+        s.in[0] |= State.bit(loc);
+        break :blk loc;
     };
 
     // What goes in.
@@ -765,6 +884,10 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     // What comes out: two in registers the code generator knows, the others through memory.
     var o: Lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1], .stack = std.mem.alignForward(u32, above, 16) };
     var nret: usize = 0;
+    if (way) |loc| {
+        o.ret[0] = .{ .ty = if (m.arch == .avr) .i8 else .i32, .loc = loc };
+        nret = 1;
+    }
     const outs = items[0..a.outputs.len];
     const kept = try l.arena.alloc(?Lower.Ref, outs.len);
     for ([_]u1{ 0, 1 }) |n| for (outs) |*it| if (it.want.st == n) {
@@ -796,40 +919,46 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         if (it.want.wide) try after.appendSlice(l.arena, try storeText(l, Loc.gp(2), 4, p, 4));
     }
 
-    const ops = try l.arena.alloc(Operand, count);
-    for (ops, items) |*to, *it| {
+    var ops: std.ArrayList(Operand) = .empty;
+    for (items) |*it| {
         const st = if (it.want.tied) |t| items[t].want.st else it.want.st;
+        const to = try ops.addOne(l.arena);
         to.* = .{ .name = it.name, .size = @intCast(@min(it.size, 16)), .value = if (it.imm) |x| x else if (it.mem)
             .{ .mem = if (it.pushed) |off| .{ .base = "esp", .disp = off } else .{ .base = try regName(l, it.reg.?) } }
         else if (st) |n|
             .{ .reg = if (n == 0) "st" else "st(1)" }
+        else if (if (it.want.tied) |t| items[t].want.half else it.want.half)
+            .{ .reg = try m.fmtText("w{d}", .{@as(Loc, @bitCast(it.reg.?)).n}) }
         else
             .{ .reg = try sizedName(l, it.reg.?, it.size) } };
         if (m.arch == .x86 and to.size > 4 and to.value == .reg and State.index(it.reg orelse Loc.gp(0)) == 0) to.size = if (st == null) 4 else to.size;
     }
-    m.number += 1;
-    var diag: sig_asm.Diag = .{};
-    var room: usize = 4 * template.len + 1024;
-    const text = while (true) {
-        const buf = try l.arena.alloc(u8, room);
-        break sig_asm.inline_asm.expand(template, ops, .{
-            .target = m.asmTarget(),
-            .style = .gcc,
-            .intel = false,
-            .unique = m.number,
-        }, buf, &diag) catch |e| switch (e) {
-            error.NoSpace => {
-                if (room > 1 << 26) return error.Unsupported;
-                room *= 4;
-                continue;
-            },
-            else => return m.fail(node.tok(tree), "asm: {s}", .{diag.message()}),
+    var ways: std.ArrayList(u8) = .empty;
+    if (way) |loc| {
+        // An output that is read too counts twice, the second time behind the inputs.
+        for (outs, 0..) |*it, i| if (it.want.both) {
+            var again = ops.items[i];
+            again.name = "";
+            try ops.append(l.arena, again);
         };
-    };
-    const whole = try std.fmt.allocPrint(l.arena, "{s}{s}\n{s}", .{ before.items, text, after.items });
+        // Numbers, which the text may have more than once: this function may be copied into others.
+        // They stand behind everything that names them.
+        const end = "71000f";
+        try ways.appendSlice(l.arena, try wayText(l, loc, 0, end));
+        for (a.labels, 0..) |x, k| {
+            const label = try m.fmtText("{d}f", .{71001 + k});
+            try ops.append(l.arena, .{ .name = tree.tokSlice(x.get(tree).addr_of_label.label_tok), .value = .{ .label = label } });
+            try ways.print(l.arena, "{d}:\n{s}", .{ 71001 + k, try wayText(l, loc, k + 1, end) });
+        }
+        try ways.appendSlice(l.arena, "71000:\n");
+    }
+    // Before anything changes them; what is above leaves them as they are.
+    for (outs) |*it| if (it.cc) |cc| try ways.appendSlice(l.arena, try conditionText(l, cc, it.reg.?));
+    const text = try expanded(l, node, template, ops.items);
+    const whole = try std.fmt.allocPrint(l.arena, "{s}{s}\n{s}{s}", .{ before.items, text, ways.items, after.items });
     const r = try l.blob(whole, args.items, o);
 
-    nret = 0;
+    nret = if (way != null) 1 else 0;
     for (outs, kept) |*it, k| {
         if (it.mem) continue;
         if (it.x87) |t| {
@@ -847,7 +976,20 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             nret += 1;
             break :blk r[nret - 1];
         };
+        if (it.cc != null) {
+            const byte: Lower.Rep = .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } };
+            _ = try l.set(it.lval, try l.convert(.{ .v = v }, byte, l.repOf(it.qt)));
+            continue;
+        }
         _ = try l.set(it.lval, try valueOf(l, it, ty, v));
+    }
+    for (a.labels, 1..) |x, k| {
+        const there = try l.newBlock();
+        const next = try l.newBlock();
+        try l.branch(try l.cmpc(.eq, o.ret[0].ty, r[0], @intCast(k)), there, next, 1);
+        l.cur = there;
+        try l.jumpTo(node, tree.tokSlice(x.get(tree).addr_of_label.label_tok));
+        l.cur = next;
     }
 }
 

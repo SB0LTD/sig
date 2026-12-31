@@ -153,6 +153,8 @@ pub const Debug = struct {
                 const to: model.Place.At = .{ .reg = slots.reg, .off = slots.off + s.off };
                 return if (x == .slot) .{ .memory = to } else .{ .behind = to };
             },
+            // Its address is not a sum: it is rounded up.
+            .aligned => return .gone,
             .caller => |off| return if (frame.reg == none) .gone else .{ .memory = .{ .reg = frame.reg, .off = frame.off + off } },
         }
     }
@@ -177,7 +179,7 @@ pub const Debug = struct {
             .of = t.of,
             .count = t.count orelse 0,
             .known = t.count != null,
-            .cv = @as(u2, @intFromBool(t.is_const)) | @as(u2, @intFromBool(t.is_volatile)) << 1,
+            .cv = @as(u2, @intFromBool(t.is_const)) | (@as(u2, @intFromBool(t.is_volatile)) << 1),
         });
         if (!e.found_existing) {
             errdefer _ = d.derived.remove(e.key_ptr.*);

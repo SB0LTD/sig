@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 int32_t add(int32_t a, int32_t b);
+int32_t count(void);
 
 #if _WIN32
 #define IMPORT __declspec(dllimport)
@@ -18,5 +19,7 @@ extern IMPORT int32_t exported_var;
 int main(int argc, char **argv) {
     assert(add(42, 1337) == 1379);
     assert(exported_var == 9999);
+    assert(count() == 6);
+    assert(count() == 7);
     return 0;
 }

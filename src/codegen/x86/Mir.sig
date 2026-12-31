@@ -35,6 +35,8 @@ pub const Way = struct {
 pub const Frame = struct {
     /// By the numbers that instructions use, which are also those of DWARF.
     saved: u8,
+    /// The size of what is before the first push: a mark for indirect branches.
+    head: u8 = 0,
     /// The end of the prologue.
     body: u32,
 };
@@ -132,10 +134,10 @@ fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
     // A naked function has a stack of its own making: callers end there.
     const frame = mir.frame orelse return d.genCfa(0, .{ .undefined = Dwarf2.x86.eip });
     // At the start the return address is on top of the stack. push ebp is one byte, mov ebp, esp two.
-    try d.genCfa(1, .{ .def_cfa_offset = 8 });
-    try d.genCfa(1, .{ .offset = .{ .reg = ebp, .off = -8 } });
-    try d.genCfa(3, .{ .def_cfa_register = ebp });
-    var at: u32 = 3;
+    try d.genCfa(frame.head + 1, .{ .def_cfa_offset = 8 });
+    try d.genCfa(frame.head + 1, .{ .offset = .{ .reg = ebp, .off = -8 } });
+    try d.genCfa(frame.head + 3, .{ .def_cfa_register = ebp });
+    var at: u32 = frame.head + 3;
     var off: i64 = -8;
     for (0..8) |g| if ((frame.saved >> @intCast(g)) & 1 != 0) {
         at += 1;

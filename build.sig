@@ -10,6 +10,11 @@ const builtin = @import("builtin");
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
 const sig_version_string = "0.7.1";
 
+comptime {
+    if (!@hasField(sig_build.Compile_Options, "own_backend"))
+        @compileError("the build of the compiler needs the build runner of this checkout: `sig build --Sig-lib-dir lib`");
+}
+
 fn importEntry(name: []const u8, path: []const u8) sig_build.Import_Entry {
     var entry: sig_build.Import_Entry = .{};
     @memcpy(entry.name[0..name.len], name);
@@ -128,6 +133,80 @@ fn runTestCommand(io: anytype, name: []const u8, cmd: *const sig_build.Command_B
     return error.BufferTooSmall;
 }
 
+/// The packages of zpm that are part of the compiler: the optimizer with the machine code
+/// generators, archives, PDB files, the assembler and the C++ front end.
+const zpm_packages = [_]struct { name: []const u8, path: []const u8 }{
+    .{ .name = "sig_opt", .path = "/src/opt/opt.sig" },
+    .{ .name = "sig_archive", .path = "/src/archive/archive.sig" },
+    .{ .name = "sig_pdb", .path = "/src/pdb/pdb.sig" },
+    .{ .name = "sig_asm", .path = "/src/assembler/assembler.sig" },
+    .{ .name = "sig_cxx", .path = "/src/cxx/cxx.sig" },
+};
+
+/// The commit of zpm that this source is built with. Every change of ci/zpm.commit gives another
+/// directory, so a checkout is never brought up to date in place.
+fn readZpmCommit(io: sig_build.sig_io.Io, buf: *[64]u8) sig_build.SigError![]const u8 {
+    var file = sig_build.sig_io.Dir.cwd().openFile(io, "ci/zpm.commit", .{}) catch {
+        sig_build.printMsg(io, "ci/zpm.commit cannot be read: run the build in the root of the Sig repository", .{});
+        return error.BufferTooSmall;
+    };
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const len = reader.interface.readSliceShort(buf) catch return error.BufferTooSmall;
+    const commit = std.mem.trim(u8, buf[0..len], " \r\n");
+    var good = commit.len == 40;
+    for (commit) |c| good = good and std.ascii.isHex(c);
+    if (!good) {
+        sig_build.printMsg(io, "ci/zpm.commit is not a commit", .{});
+        return error.BufferTooSmall;
+    }
+    return commit;
+}
+
+/// `<cache>/zpm-<commit>`, where the step `fetch:zpm` puts zpm.
+fn zpmCacheDir(ctx: *const sig_build.Build_Context, commit: []const u8, buf: []u8) sig_build.SigError![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/zpm-{s}", .{ ctx.cache_dir[0..ctx.cache_dir_len], commit }) catch
+        error.BufferTooSmall;
+}
+
+/// Puts zpm at the commit of ci/zpm.commit into the cache, as ci/fetch-zpm.sh does.
+fn fetchZpm(step: *sig_build.Step_Context) sig_build.SigError!void {
+    const io = step.io;
+    var commit_buf: [64]u8 = undefined;
+    const commit = try readZpmCommit(io, &commit_buf);
+    var dir_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const dir = try zpmCacheDir(step.build_ctx, commit, &dir_buf);
+    // Written last, so that a fetch that was interrupted is done again.
+    var stamp_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const stamp = std.fmt.bufPrint(&stamp_buf, "{s}/.git/sig-fetched", .{dir}) catch return error.BufferTooSmall;
+    if (sig_build.sig_io.Dir.cwd().openFile(io, stamp, .{})) |file| return file.close(io) else |_| {}
+
+    sig_build.sig_io.Dir.cwd().createDirPath(io, dir) catch return error.BufferTooSmall;
+    const url = "https://github.com/SB0LTD/zpm.git";
+    const commands = [_][]const []const u8{
+        &.{ "init", "-q" },
+        &.{ "config", "core.autocrlf", "false" },
+        // A commit's name also proves its content.
+        &.{ "fetch", "-q", "--depth", "1", "--filter=blob:none", url, commit },
+        &.{ "config", "remote.origin.url", url },
+        &.{ "config", "remote.origin.promisor", "true" },
+        &.{ "config", "remote.origin.partialclonefilter", "blob:none" },
+        &.{ "sparse-checkout", "set", "--cone", "src/opt", "src/archive", "src/pdb", "src/assembler", "src/cxx" },
+        &.{ "-c", "advice.detachedHead=false", "checkout", "-q", "-f", commit },
+    };
+    for (commands) |command| {
+        var cmd: sig_build.Command_Buffer = .{};
+        for ([_][]const u8{ "git", "-C", dir }) |arg| try cmd.appendArg(arg);
+        for (command) |arg| try cmd.appendArg(arg);
+        runTestCommand(io, "fetch:zpm", &cmd) catch |err| {
+            sig_build.printMsg(io, "zpm could not be fetched. `-Dzpm=DIR` takes it from a checkout", .{});
+            return err;
+        };
+    }
+    var file = sig_build.sig_io.Dir.cwd().createFile(io, stamp, .{}) catch return error.BufferTooSmall;
+    file.close(io);
+}
+
 pub fn build(ctx: *sig_build.Build_Context) !void {
     // Wire version constants
     ctx.zig_version_major = zig_version.major;
@@ -139,22 +218,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // Build options
     const skip_lib = ctx.option(bool, "no-lib", "Skip lib install") orelse false;
     const no_bin = ctx.option(bool, "no-bin", "Skip compiler binary") orelse false;
-    const static_llvm = ctx.option(bool, "static-llvm", "Static LLVM") orelse false;
-    const enable_llvm = ctx.option(bool, "enable-llvm", "Enable LLVM backend") orelse static_llvm;
     _ = ctx.option(bool, "strip", "Omit debug info");
     _ = ctx.option([]const u8, "version-string", "Override version");
-    _ = ctx.option([]const u8, "llvm-prefix", "LLVM prefix path");
-    const zpm = ctx.option([]const u8, "zpm", "A checkout of zpm (ci/fetch-zpm.sh): optimizer, archives, PDB files and assembler without LLVM");
-    _ = ctx.option([]const u8, "cpp-compiler", "C++ compiler path");
-    _ = ctx.option(bool, "llvm-has-m68k", "LLVM m68k target");
-    _ = ctx.option(bool, "llvm-has-csky", "LLVM csky target");
-    _ = ctx.option(bool, "llvm-has-arc", "LLVM arc target");
-    _ = ctx.option(bool, "llvm-has-xtensa", "LLVM xtensa target");
+    const zpm_option = ctx.option([]const u8, "zpm", "A checkout of zpm to build with, instead of the commit in ci/zpm.commit");
 
     const has_target = ctx.target.arch_len > 0;
 
     // Generate build_options (always needed — src/main.sig imports it)
-    const config = try ctx.addStep("config:sig", "Generate config.sig", &sig_build.generateConfig);
+    const config = try ctx.addStep("config:sig", "Generate build_options.sig", &sig_build.generateConfig);
 
     // Register repo's std module — used by the compile step to override the
     // default std from --zig-lib-dir during bootstrap.
@@ -169,106 +240,57 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         const build_options_basename = "build_options.sig";
         @memcpy(build_options_path[cache_dir.len + 1 ..][0..build_options_basename.len], build_options_basename);
         const build_options_path_len = cache_dir.len + 1 + build_options_basename.len;
-        const zpm_packages = [_][2][]const u8{
-            .{ "sig_opt", "/src/opt/opt.sig" },
-            .{ "sig_archive", "/src/archive/archive.sig" },
-            .{ "sig_pdb", "/src/pdb/pdb.sig" },
-            .{ "sig_asm", "/src/assembler/assembler.sig" },
-            .{ "sig_cxx", "/src/cxx/cxx.sig" },
+        var zpm_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+        const zpm = zpm_option orelse dir: {
+            var commit_buf: [64]u8 = undefined;
+            break :dir try zpmCacheDir(ctx, try readZpmCommit(ctx.io_ctx, &commit_buf), &zpm_buf);
         };
         var compiler_imports: [3 + zpm_packages.len]sig_build.Import_Entry = undefined;
         compiler_imports[0] = importEntry("build_options", build_options_path[0..build_options_path_len]);
         compiler_imports[1] = importEntry("aro", "lib/compiler/aro/aro.sig");
         compiler_imports[2] = importEntry("std", "lib/std/std.sig");
-        var n_imports: usize = 3;
-        if (zpm) |dir| for (zpm_packages) |package| {
+        for (zpm_packages, compiler_imports[3..]) |package, *import| {
             var path: [sig_build.MODULE_PATH_BUF_SIZE]u8 = undefined;
-            const len = dir.len + package[1].len;
-            if (len > path.len) return error.BufferTooSmall;
-            @memcpy(path[0..dir.len], dir);
-            @memcpy(path[dir.len..len], package[1]);
-            compiler_imports[n_imports] = importEntry(package[0], path[0..len]);
-            n_imports += 1;
-        };
-        // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`, and the
-        // records of debuggers as `pdb`.
-        if (n_imports > 3) {
-            const o = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
-            try ctx.addImport(o, "sig_opt", compiler_imports[3].path[0..compiler_imports[3].path_len]);
-            const s = try ctx.modules.register("assembler", "src/cfront/cxx_asm.sig");
-            for (compiler_imports[3..n_imports]) |x| if (std.mem.eql(u8, x.name[0..x.name_len], "sig_asm")) {
-                try ctx.addImport(s, "sig_asm", x.path[0..x.path_len]);
-                // It takes the words of some processors from the optimizer.
-                const a = try ctx.modules.register("sig_asm", x.path[0..x.path_len]);
-                try ctx.addImport(a, "opt", "src/cfront/cxx_opt.sig");
-            };
-            const p = try ctx.modules.register("pdb", "src/cfront/cxx_pdb.sig");
-            for (compiler_imports[3..n_imports]) |x| if (std.mem.eql(u8, x.name[0..x.name_len], "sig_pdb")) {
-                try ctx.addImport(p, "sig_pdb", x.path[0..x.path_len]);
-            };
-            const last = compiler_imports[n_imports - 1];
-            const c = try ctx.modules.register("sig_cxx", last.path[0..last.path_len]);
-            try ctx.addImport(c, "opt", "src/cfront/cxx_opt.sig");
-            try ctx.addImport(c, "assembler", "src/cfront/cxx_asm.sig");
-            try ctx.addImport(c, "pdb", "src/cfront/cxx_pdb.sig");
+            import.* = importEntry(package.name, std.fmt.bufPrint(&path, "{s}{s}", .{ zpm, package.path }) catch
+                return error.BufferTooSmall);
         }
-        var compiler_options: sig_build.Compile_Options = .{
+        // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`, and the
+        // records of debuggers as `pdb`. The assembler takes the words of some processors from the
+        // optimizer.
+        const opt_path = compiler_imports[3].path[0..compiler_imports[3].path_len];
+        const pdb_path = compiler_imports[5].path[0..compiler_imports[5].path_len];
+        const asm_path = compiler_imports[6].path[0..compiler_imports[6].path_len];
+        const cxx_path = compiler_imports[7].path[0..compiler_imports[7].path_len];
+        const opt = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
+        try ctx.addImport(opt, "sig_opt", opt_path);
+        const sig_asm = try ctx.modules.register("sig_asm", asm_path);
+        try ctx.addImport(sig_asm, "opt", "src/cfront/cxx_opt.sig");
+        const assembler = try ctx.modules.register("assembler", "src/cfront/cxx_asm.sig");
+        try ctx.addImport(assembler, "sig_asm", asm_path);
+        const pdb = try ctx.modules.register("pdb", "src/cfront/cxx_pdb.sig");
+        try ctx.addImport(pdb, "sig_pdb", pdb_path);
+        const sig_cxx = try ctx.modules.register("sig_cxx", cxx_path);
+        try ctx.addImport(sig_cxx, "opt", "src/cfront/cxx_opt.sig");
+        try ctx.addImport(sig_cxx, "assembler", "src/cfront/cxx_asm.sig");
+        try ctx.addImport(sig_cxx, "pdb", "src/cfront/cxx_pdb.sig");
+        const compiler = try ctx.addCompileStep(.{
             .source_path = "src/main.sig",
             .output_name = "sig",
             .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
             .optimize = ctx.optimize,
             .target = if (has_target) &ctx.target else null,
-            .imports = compiler_imports[0..n_imports],
+            .imports = &compiler_imports,
             .compiler_path = "",
-        };
-        // With few processors the main thread generates code too, so it needs the
-        // stack of a worker thread (thread_stack_size in src/main.sig). The Sig
-        // that runs this build may be one without the option (0.7.0 and older).
-        if (@hasField(sig_build.Compile_Options, "stack_size")) compiler_options.stack_size = 60 << 20;
-        const compiler = try ctx.addCompileStep(compiler_options);
+            // With few processors the main thread generates code too, so it needs the stack of a
+            // worker thread (thread_stack_size in src/main.sig).
+            .stack_size = 60 << 20,
+            .own_backend = true,
+        });
         try ctx.addDependency(compiler, config);
-    }
-
-    // LLVM pipeline (conditional)
-    if (enable_llvm) {
-        const discover_cpp = try ctx.addStep("discover:cpp-compiler", "Find C++ compiler", &sig_build.discoverCppCompiler);
-        const discover_llvm = try ctx.addStep("discover:llvm", "Find LLVM 23.x", &sig_build.discoverLlvm);
-        try ctx.addDependency(discover_llvm, discover_cpp);
-
-        const cpp_sources = [_]struct { path: []const u8, name: []const u8 }{
-            .{ .path = "src/zig_llvm.cpp", .name = "zig_llvm" },
-            .{ .path = "src/zig_llvm-ar.cpp", .name = "zig_llvm-ar" },
-            .{ .path = "src/zig_clang_driver.cpp", .name = "zig_clang_driver" },
-            .{ .path = "src/zig_clang_cc1_main.cpp", .name = "zig_clang_cc1_main" },
-            .{ .path = "src/zig_clang_cc1as_main.cpp", .name = "zig_clang_cc1as_main" },
-        };
-
-        var cpp_handles: [5]sig_build.Step_Handle = undefined;
-        for (cpp_sources, 0..) |src, i| {
-            cpp_handles[i] = try ctx.addCppCompileStep(.{
-                .source_path = src.path,
-                .output_name = src.name,
-                .include_dirs = &.{},
-                .extra_flags = &.{},
-                .extra_defs = &.{},
-            });
-            try ctx.addDependency(cpp_handles[i], discover_llvm);
+        if (zpm_option == null) {
+            const fetch = try ctx.addStep("fetch:zpm", "Fetch the pinned zpm (ci/zpm.commit)", &fetchZpm);
+            try ctx.addDependency(compiler, fetch);
         }
-
-        const archive = try ctx.addArchiveStep(.{
-            .object_handles = &cpp_handles,
-            .output_name = "zigcpp",
-        });
-
-        _ = try ctx.addLlvmLinkStep(.{
-            .sigcpp_handle = archive,
-            .config_handle = config,
-            .lib_dirs = &.{},
-            .llvm_libs = &.{},
-            .clang_libs = &.{},
-            .lld_libs = &.{},
-            .system_libs = &.{},
-        });
     }
 
     // Lib installation

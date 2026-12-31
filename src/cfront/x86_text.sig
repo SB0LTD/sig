@@ -95,6 +95,7 @@ const Text = struct {
             t.loc = m.loc;
             try t.l.line(m.loc);
         }
+        if (m.op == .endbr) return t.write(m);
         if (t.phase != .body) return t.prologue(m);
         if (!t.l.dynamic or t.ended) return t.write(m);
         try t.release(&m);
@@ -263,10 +264,13 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .popcnt = m.features.popcnt,
         .lzcnt = m.features.lzcnt,
         .bmi = m.features.bmi,
-        .in_align = aligned,
+        // Whoever calls it may know no more than words.
+        .in_align = if (l.g.force_align) 4 else aligned,
         .call_align = aligned,
         .pop = l.pops,
         .how = how,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
     };
     try x86_32.select(f, s, &conf);
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic).run(f, s, conf) else try opt.regalloc.For(x86_32.Target).run(f, s, conf);

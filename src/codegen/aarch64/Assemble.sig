@@ -690,7 +690,7 @@ pub fn nextLine(as: *Assemble) !Line {
         var rbuf: [16]u8 = undefined;
         const rtok = as.rawToken(&rbuf);
         if (aarch64.encoding.Register.parse(rtok)) |reg| {
-            if (reg.format.general == .doubleword) {
+            if (reg.format == .general and reg.format.general == .doubleword) {
                 const sym_probe = as.source;
                 const sym_tok = as.rawSourceToken();
                 // `adr <reg>, <n>f`/`<n>b`: address of a GNU numeric local
@@ -727,7 +727,7 @@ pub fn nextLine(as: *Assemble) !Line {
         var nbuf: [16]u8 = undefined;
         const ntok = as.rawToken(&nbuf);
         if (aarch64.encoding.Register.parse(dtok)) |dreg| {
-            if (dreg.format.general == .doubleword and aarch64.encoding.Register.parse(ntok) != null) {
+            if (dreg.format == .general and dreg.format.general == .doubleword and aarch64.encoding.Register.parse(ntok) != null) {
                 while (true) switch (as.source[0]) {
                     ' ', '\t', '\r', ',' => as.source = as.source[1..],
                     else => break,
@@ -906,8 +906,9 @@ pub fn nextLine(as: *Assemble) !Line {
         shape = .b;
         kind = .bl;
     } else if (mnemonic.len >= 3 and (mnemonic[0] == 'b' or mnemonic[0] == 'B') and mnemonic[1] == '.') {
+        // Outside of the block below, whose variables are gone when `stringToEnum` reads.
+        var cbuf: [2]u8 = undefined;
         if (std.meta.stringToEnum(aarch64.encoding.ConditionCode, blk: {
-            var cbuf: [2]u8 = undefined;
             const suffix = mnemonic[2..];
             if (suffix.len != 2) break :blk "";
             cbuf[0] = std.ascii.toLower(suffix[0]);
@@ -1678,9 +1679,12 @@ test "cmp cmn aliases" {
         ,
         .operands = .empty,
     };
-    var count: usize = 0;
-    while (try as.nextInstruction()) |_| : (count += 1) {}
-    try std.testing.expectEqual(@as(usize, 9), count);
+    // `nextLine` knows the aliases, not the patterns of `nextInstruction`.
+    for ([_]u32{
+        0x6b0a013f, 0xeb13001f, 0x7100053f, 0x7108013f, 0xf100a81f, 0x7140053f,
+        0x2b01001f, 0xab03005f, 0xb100409f,
+    }) |word| try std.testing.expectEqual(word, instWord((try as.nextLine()).instruction));
+    try std.testing.expectEqual(Line.end, try as.nextLine());
 }
 
 test "add sub cmp regression" {

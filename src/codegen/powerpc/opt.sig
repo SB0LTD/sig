@@ -20,6 +20,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 const link = @import("../../link.sig");
@@ -555,6 +556,10 @@ const Job = struct {
             more.* = how.isTable();
             m.* = if (long and leaves(cx, x)) 8 else 4;
             switch (x) {
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, syms, if (naked) j.func.owner_nav else null);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -601,6 +606,7 @@ const Job = struct {
         var conf = configOf(cx.target);
         conf.frame = !naked and !cx.mod.omit_frame_pointer;
         conf.naked = naked;
+        conf.probe = cx.mod.stack_check;
         try ppc.generate(&f, &s, conf, &sink);
         front.why = "a far jump, or a place far behind a symbol";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
@@ -954,7 +960,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
@@ -1026,7 +1032,12 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *ppc.Code, syms: []cons
                     },
                 }, x.off);
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..text.len], text);
+            },
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
         }
     }
 

@@ -26,6 +26,8 @@ any_unwind_tables: bool,
 /// also take into account the default setting, making this value true if and
 /// only if any Module has single_threaded set to false.
 any_non_single_threaded: bool,
+/// Sema calls `__emutls_get_address` for thread-local variables; see `hasTls`.
+emulated_tls: bool,
 /// This is true if and only if any Module has error_tracing set to true.
 /// Function types and function calling convention depend on this global value,
 /// however, other kinds of error tracing are omitted depending on the
@@ -34,6 +36,7 @@ any_error_tracing: bool,
 any_sanitize_thread: bool,
 any_sanitize_c: std.sig.SanitizeC,
 any_fuzz: bool,
+/// Only on request (`-fllvm`), and only in a compiler that still has LLVM.
 /// If this is true then linker code is responsible for making an LLVM IR
 /// Module, outputting it to an object file, and then linking that together
 /// with link options and other objects. Otherwise (depending on `use_lld`)
@@ -70,6 +73,36 @@ san_cov_trace_pc_guard: bool,
 function_sections: bool,
 data_sections: bool,
 icf: Icf,
+image: Image,
+
+/// What the linked ELF file is turned into at the end: `-ofmt=raw` and `-ofmt=hex`. The format of
+/// the target is ELF then, for the code generators and the linkers. SB0 and spork8 have linkers of
+/// their own for `.raw`, and `.none` here.
+pub const Image = enum {
+    none,
+    raw,
+    hex,
+
+    /// What the target asks for. Changes its format.
+    pub fn take(target: *std.Target) Image {
+        const image: Image = switch (target.ofmt) {
+            .hex => .hex,
+            .raw => if (target.os.tag == .sb0 or target.cpu.arch == .spork8) .none else .raw,
+            else => .none,
+        };
+        if (image != .none) target.ofmt = .elf;
+        return image;
+    }
+
+    /// The format that names files.
+    pub fn format(image: Image, target: *const std.Target) std.Target.ObjectFormat {
+        return switch (image) {
+            .none => target.ofmt,
+            .raw => .raw,
+            .hex => .hex,
+        };
+    }
+};
 
 pub const Icf = enum { none, safe, all };
 
@@ -102,6 +135,8 @@ pub const Options = struct {
     any_unwind_tables: bool = false,
     any_dyn_libs: bool = false,
     any_c_source_files: bool = false,
+    /// A linker script, a version script or `--defsym`.
+    any_linker_scripts: bool = false,
     any_non_stripped: bool = false,
     any_error_tracing: bool = false,
     emit_llvm_ir: bool = false,
@@ -131,6 +166,7 @@ pub const Options = struct {
     function_sections: ?bool = null,
     data_sections: ?bool = null,
     icf: ?Icf = null,
+    image: Image = .none,
 };
 
 pub const ResolveError = error{
@@ -167,8 +203,8 @@ pub const ResolveError = error{
     DynamicLibraryPrecludesPie,
     TargetRequiresPie,
     SanitizeThreadRequiresPie,
-    SanitizeThreadRequiresLlvmBackend,
-    FuzzRequiresLlvmBackend,
+    SanitizeThreadUnsupportedByBackend,
+    FuzzUnsupportedByBackend,
     BackendLacksErrorTracing,
     LlvmLibraryUnavailable,
     LldUnavailable,
@@ -176,8 +212,17 @@ pub const ResolveError = error{
     DllExportFnsRequiresWindows,
     NewLinkerIncompatibleWithLld,
     NewLinkerIncompatibleObjectFormat,
-    LegalizeAllRequiresLlvm,
+    OldLinkerLacksTargetSupport,
+    LinkerLacksTargetSupport,
+    ImageOfObject,
+    ImageIncremental,
 };
+
+/// Whether thread-local variables are something that code generators and linkers know. Otherwise
+/// they are ordinary ones: there is one thread, or they only say what each thread starts with.
+pub fn hasTls(config: *const Config) bool {
+    return config.any_non_single_threaded and !config.emulated_tls;
+}
 
 pub fn resolve(options: Options) ResolveError!Config {
     const target = &options.resolved_target.result;
@@ -217,15 +262,14 @@ pub fn resolve(options: Options) ResolveError!Config {
         break :b options.shared_memory orelse false;
     };
 
-    // *If* the LLVM backend were to be selected, should Sig use the LLVM
-    // library to build the LLVM module?
-    const use_lib_llvm = b: {
-        if (!build_options.have_llvm or target.ofmt == .llvmbc or target.ofmt == .llvmir) {
-            if (options.use_lib_llvm == true) return error.LlvmLibraryUnavailable;
-            break :b false;
-        }
-        break :b options.use_lib_llvm orelse true;
-    };
+    // Sig's own backends, C front end and linkers are the default for every target and mode.
+    // A compiler that still has LLVM uses it for what is asked for by name: `-fllvm`, `-flld`,
+    // `-fclang`, LLVM's own output formats, and link-time optimization.
+    const emits_llvm = target.ofmt == .llvmbc or target.ofmt == .llvmir or
+        options.emit_llvm_ir or options.emit_llvm_bc;
+    if (emits_llvm and !build_options.have_llvm) return error.LlvmLibraryUnavailable;
+    if (options.use_llvm == true and !build_options.have_llvm) return error.LlvmLibraryUnavailable;
+    const wants_lto = if (options.lto) |lto| lto != .none else false;
 
     const root_optimize_mode = options.root_optimize_mode orelse
         @as(std.lang.Optimize, if (options.any_fuzz) .safe else .debug);
@@ -248,7 +292,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.use_clang) |clang| {
             break :b if (clang) .clang else .aro;
         }
-        break :b .clang;
+        break :b if (emits_llvm or wants_lto) .clang else .aro;
     };
 
     const link_libcpp = b: {
@@ -357,15 +401,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         break :b !import_memory;
     };
 
-    const is_dyn_lib = switch (options.output_mode) {
-        .Obj, .Exe => false,
-        .Lib => link_mode == .dynamic,
-    };
-
     // Make a decision on whether to use LLVM backend for machine code generation.
-    // Note that using the LLVM backend does not necessarily mean using LLVM libraries.
-    // For example, Sig can emit .bc and .ll files directly, and this is still considered
-    // using "the LLVM backend".
     const use_llvm = b: {
         // If we have no Sig code to compile, no need for LLVM.
         if (!options.have_zcu) break :b false;
@@ -382,66 +418,37 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         // If emitting to LLVM bitcode object format, must use LLVM backend.
-        if (target.ofmt == .llvmbc or target.ofmt == .llvmir or options.emit_llvm_bc or options.emit_llvm_ir) {
-            if (options.use_llvm == false)
-                return error.EmittingLlvmModuleRequiresLlvmBackend;
-            if (!target_util.hasLlvmSupport(target, target.ofmt))
-                return error.LlvmLacksTargetSupport;
-
+        const want_llvm = options.use_llvm orelse (emits_llvm or (wants_lto and build_options.have_llvm));
+        if (emits_llvm and !want_llvm) return error.EmittingLlvmModuleRequiresLlvmBackend;
+        if (want_llvm) {
+            if (!target_util.hasLlvmSupport(target, target.ofmt)) return error.LlvmLacksTargetSupport;
             break :b true;
         }
 
-        // If LLVM does not support the target, then we can't use it.
-        if (!target_util.hasLlvmSupport(target, target.ofmt)) {
-            if (options.use_llvm == true) return error.LlvmLacksTargetSupport;
-            break :b false;
-        }
-
-        // If Sig does not support the target, then we can't use it.
-        if (std.sig.compilerBackend(target, false) == .other) {
-            if (options.use_llvm == false) return error.ZigLacksTargetSupport;
-            break :b true;
-        }
-
-        if (options.any_sanitize_thread) {
-            if (!target_util.supportsThreadSanitizer(target, std.sig.compilerBackend(target, false))) {
-                if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
-                break :b true;
+        const own_backend = std.sig.compilerBackend(target, false);
+        // Programs for it can still be checked, without output; see `emit_bin` below.
+        if (own_backend == .other) break :b false;
+        if (options.any_sanitize_thread and !target_util.supportsThreadSanitizer(target, own_backend))
+            return error.SanitizeThreadUnsupportedByBackend;
+        if (options.any_fuzz or options.san_cov_trace_pc_guard) {
+            // What our own backends can do: codegen/coverage.sig.
+            const coverage = @import("../codegen/coverage.sig");
+            if ((options.any_fuzz and !coverage.supported(target, own_backend)) or
+                (options.san_cov_trace_pc_guard and !coverage.supportsGuards(target, own_backend)))
+            {
+                return error.FuzzUnsupportedByBackend;
             }
-            break :b options.use_llvm orelse use_lib_llvm;
         }
-
-        if (options.any_fuzz) {
-            // Our own backends count for the test runner (codegen/coverage.sig).
-            const without_llvm = options.is_test and !options.san_cov_trace_pc_guard and
-                @import("../codegen/coverage.sig").supported(target, std.sig.compilerBackend(target, false));
-            if (!without_llvm) {
-                if (options.use_llvm == false) return error.FuzzRequiresLlvmBackend;
-                break :b true;
-            }
-            break :b options.use_llvm orelse use_lib_llvm;
-        }
-
-        if (options.use_llvm) |x| break :b x;
-
-        // If we cannot use LLVM libraries, then our own backends will be a
-        // better default since the LLVM backend can only produce bitcode
-        // and not an object file or executable.
-        if (!use_lib_llvm and options.emit_bin) break :b false;
-
-        // Prefer LLVM for release builds.
-        if (root_optimize_mode != .debug) break :b true;
-
-        // load_dynamic_library standalone test not passing on this combination
-        // https://github.com/ziglang/Sig/issues/24080
-        if (target.os.tag.isDarwin() and is_dyn_lib) break :b true;
-
-        // At this point we would prefer to use our own self-hosted backend,
-        // because the compilation speed is better than LLVM. But only do it if
-        // we are confident in the robustness of the backend.
-        break :b !target_util.selfHostedBackendIsAsRobustAsLlvm(target);
+        break :b false;
     };
     const backend = std.sig.compilerBackend(target, use_llvm);
+
+    // Should the LLVM backend use the LLVM library to build the LLVM module?
+    const use_lib_llvm = b: {
+        if (!build_options.have_llvm and options.use_lib_llvm == true) return error.LlvmLibraryUnavailable;
+        if (!use_llvm or target.ofmt == .llvmbc or target.ofmt == .llvmir) break :b false;
+        break :b options.use_lib_llvm orelse true;
+    };
 
     if (options.emit_bin and options.have_zcu) {
         if (target.ofmt != .llvmbc and target.ofmt != .llvmir and !use_lib_llvm and use_llvm) {
@@ -454,10 +461,6 @@ pub fn resolve(options: Options) ResolveError!Config {
             // There is no compiler backend available for this target.
             return error.ZigLacksTargetSupport;
         }
-
-        if (options.legalize_all and !use_llvm) {
-            return error.LegalizeAllRequiresLlvm;
-        }
     }
 
     // Make a decision on whether to use LLD or our own linker.
@@ -469,7 +472,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (!target_util.hasLldSupport(target.ofmt)) {
+        if (!target_util.hasLldSupport(target.ofmt) or options.image != .none) {
             if (options.use_lld == true) return error.LldIncompatibleObjectFormat;
             break :b false;
         }
@@ -479,7 +482,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.lto != null and options.lto != .none) {
+        if (wants_lto) {
             if (options.use_lld == false) return error.LtoRequiresLld;
             break :b true;
         }
@@ -493,22 +496,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         if (options.use_lld) |x| break :b x;
 
-        // If the user didn't specify whether to use LLD but did specify to use the new linker,
-        // assume no LLD.
-        if (options.use_new_linker == true) break :b false;
-
-        if (options.use_new_linker == null and
-            target_util.preferNewLinkerOverLld(target))
-        {
-            break :b false;
-        }
-
-        // If we have no Sig code to compile, no need for the self-hosted linker.
-        if (!options.have_zcu) break :b true;
-
-        // If we do have Sig code, match the decision for whether to use the llvm backend,
-        // so that the llvm backend defaults to lld and the self-hosted backends do not.
-        break :b use_llvm;
+        // `-fllvm` alone means LLVM's code with LLVM's linker.
+        break :b use_llvm and options.use_new_linker != true;
     };
 
     switch (options.output_mode) {
@@ -523,6 +512,16 @@ pub fn resolve(options: Options) ResolveError!Config {
             if (link_mode == .dynamic) return error.DynamicLinkingWithLldRequiresSharedLibraries;
         },
         .Lib, .Obj => {},
+    }
+
+    if (options.image != .none and options.emit_bin) {
+        switch (options.output_mode) {
+            .Exe => {},
+            .Lib => if (link_mode == .static) return error.ImageOfObject,
+            .Obj => return error.ImageOfObject,
+        }
+        // The next update needs the ELF file.
+        if (options.incremental) return error.ImageIncremental;
     }
 
     const use_new_linker = b: {
@@ -540,22 +539,25 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        // Only the older ELF linker has the relocations of RISC-V.
-        if (target.cpu.arch.isRiscv() and target.ofmt == .elf) {
-            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
-            break :b false;
-        }
+        if (target.ofmt == .elf) switch (target_util.elfLinkers(target)) {
+            .none => if (options.emit_bin) return error.LinkerLacksTargetSupport else break :b false,
+            .old => {
+                if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
+                break :b false;
+            },
+            .new => {
+                if (options.use_new_linker == false) return error.OldLinkerLacksTargetSupport;
+                break :b true;
+            },
+            .both => {},
+            .prefer_new => {
+                if (options.use_new_linker) |x| break :b x;
+                // Only the older linker reads scripts.
+                break :b options.incremental or !options.any_linker_scripts;
+            },
+        };
 
         if (options.use_new_linker) |x| break :b x;
-
-        if (target_util.preferNewLinkerOverLld(target)) break :b true;
-
-        // Legacy ELF linker does not support LoongArch
-        if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) break :b true;
-        // nor 32-bit x86, nor AVR, nor 32-bit ARM, nor s390x, nor MIPS, nor PowerPC, nor SPARC,
-        // nor M68k.
-        const cpu_arch = target.cpu.arch;
-        if ((cpu_arch == .x86 or cpu_arch == .avr or cpu_arch == .s390x or cpu_arch.isSparc() or cpu_arch == .m68k or cpu_arch.isPowerpc() or cpu_arch.isArm() or cpu_arch.isMips()) and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };
@@ -621,7 +623,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     const root_strip = b: {
         if (options.root_strip) |x| break :b x;
         if (root_optimize_mode == .small) break :b true;
-        if (!target_util.hasDebugInfo(target)) break :b true;
+        if (!target_util.hasDebugInfo(target) or options.image != .none) break :b true;
         break :b false;
     };
 
@@ -729,6 +731,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .any_unwind_tables = options.any_unwind_tables,
         .any_c_source_files = options.any_c_source_files,
         .any_non_single_threaded = options.any_non_single_threaded,
+        .emulated_tls = target_util.useEmulatedTls(target) and backend != .stage2_llvm and backend != .stage2_c,
         .any_error_tracing = any_error_tracing,
         .any_sanitize_thread = options.any_sanitize_thread,
         .any_sanitize_c = options.any_sanitize_c,
@@ -756,6 +759,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .function_sections = function_sections,
         .data_sections = data_sections,
         .icf = icf,
+        .image = options.image,
     };
 }
 

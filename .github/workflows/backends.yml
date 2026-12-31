@@ -1,0 +1,106 @@
+# The language, compiler_rt, C ABI and standard library tests with Sig's own backends, linker and C front
+# end, by a compiler that they built: natively on x86-64 and, in QEMU, for the other Linux processors.
+# ARM64 runs on real machines in arm64-systems.yml.
+name: Backends
+on:
+  pull_request:
+    paths: &paths
+      - 'src/**'
+      - 'lib/**'
+      - 'test/behavior.sig'
+      - 'test/behavior/**'
+      - 'test/c_abi/**'
+      - 'ci/build-compiler.sh'
+      - 'ci/test-build-compiler.sh'
+      - 'ci/fetch-zpm.sh'
+      - 'ci/zpm.commit'
+      - 'ci/bootstrap.env'
+      - 'ci/install-bootstrap.sh'
+      - 'ci/test-backends.sh'
+      - '.github/actions/use-compiler/**'
+      - '.github/workflows/compilers.yml'
+      - '.github/workflows/backends.yml'
+  push:
+    branches: [master]
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backends-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash ci/test-build-compiler.sh
+  compilers:
+    uses: ./.github/workflows/compilers.yml
+  native:
+    needs: compilers
+    name: ${{ matrix.suite }} optimizer ${{ matrix.optimizer }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [behavior, compiler-rt, c-abi, std]
+        optimizer: ['on', 'off']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/use-compiler
+        with:
+          platform: x86_64-linux
+      - name: Test
+        env:
+          SUITE: ${{ matrix.suite }}
+          SIG_OPTIMIZER: ${{ matrix.optimizer }}
+        run: bash ci/test-backends.sh "$SIG" "$SUITE" native "$RUNNER_TEMP/work"
+  foreign:
+    needs: compilers
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86-linux-musl
+          - arm-linux-musleabihf
+          - thumb-linux-musleabihf
+          - riscv32-linux-musl
+          - riscv64-linux-musl
+          - loongarch64-linux-musl
+          - powerpc-linux-musleabihf
+          - powerpc64le-linux-musl
+          - mips-linux-musleabihf
+          - mipsel-linux-musleabihf
+          - mips64el-linux-muslabi64
+          - s390x-linux-musl
+          - sparc64-linux-gnu
+          - m68k-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
+      - uses: ./.github/actions/use-compiler
+        with:
+          platform: x86_64-linux
+      - name: Language tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash ci/test-backends.sh "$SIG" behavior "$TARGET" "$RUNNER_TEMP/work"
+      - name: compiler_rt
+        if: ${{ !cancelled() }}
+        env:
+          TARGET: ${{ matrix.target }}
+          MODES: Debug ReleaseFast
+        run: bash ci/test-backends.sh "$SIG" compiler-rt "$TARGET" "$RUNNER_TEMP/work"
+      - name: C ABI
+        if: ${{ !cancelled() && matrix.target != 'sparc64-linux-gnu' }} # glibc cannot be linked statically
+        env:
+          TARGET: ${{ matrix.target }}
+          MODES: Debug ReleaseFast
+        run: bash ci/test-backends.sh "$SIG" c-abi "$TARGET" "$RUNNER_TEMP/work"

@@ -5,7 +5,6 @@ const expect = std.testing.expect;
 
 test "@abs integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try comptime testAbsIntegers();
     try testAbsIntegers();
@@ -49,7 +48,6 @@ fn testAbsIntegers() !void {
 
 test "@abs signed C ABI integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -74,7 +72,6 @@ test "@abs signed C ABI integers" {
 
 test "@abs unsigned integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try comptime testAbsUnsignedIntegers();
     try testAbsUnsignedIntegers();
@@ -113,7 +110,6 @@ fn testAbsUnsignedIntegers() !void {
 
 test "@abs unsigned C ABI integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -138,7 +134,6 @@ test "@abs unsigned C ABI integers" {
 
 test "@abs big int <= 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try comptime testAbsSignedBigInt();
     try testAbsSignedBigInt();
@@ -196,7 +191,6 @@ fn testAbsUnsignedBigInt() !void {
 }
 
 test "@abs floats" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try comptime testAbsFloats(f16);
@@ -249,7 +243,6 @@ fn testAbsFloats(comptime T: type) !void {
 }
 
 test "@abs int vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime testAbsIntVectors(1);
@@ -312,7 +305,6 @@ fn testAbsIntVectors(comptime len: comptime_int) !void {
 }
 
 test "@abs unsigned int vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime testAbsUnsignedIntVectors(1);
@@ -367,7 +359,6 @@ fn testAbsUnsignedIntVectors(comptime len: comptime_int) !void {
 }
 
 test "@abs float vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     @setEvalBranchQuota(2000);

@@ -191,6 +191,9 @@ pub const Value = union(enum) {
             }
 
             try_float: {
+                // 1.40 is a version, not 1.4.
+                if (mem.endsWith(u8, raw, "0") and mem.findScalar(u8, raw, '.') != null and
+                    !mem.endsWith(u8, raw, ".0")) break :try_float;
                 const float = std.fmt.parseFloat(f64, raw) catch break :try_float;
                 return Value{ .float = float };
             }

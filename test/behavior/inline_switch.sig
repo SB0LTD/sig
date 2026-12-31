@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 
 test "inline scalar prongs" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: usize = 0;
     switch (x) {
@@ -18,8 +17,6 @@ test "inline scalar prongs" {
 }
 
 test "inline prong ranges" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x: usize = 0;
     _ = &x;
     switch (x) {
@@ -32,7 +29,6 @@ test "inline prong ranges" {
 
 const E = enum { a, b, c, d };
 test "inline switch enums" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     var x: E = .a;
     _ = &x;
     switch (x) {
@@ -44,7 +40,6 @@ test "inline switch enums" {
 const U = union(E) { a: void, b: u2, c: u3, d: u4 };
 test "inline switch unions" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     var x: U = .a;
     _ = &x;
     switch (x) {
@@ -69,7 +64,6 @@ test "inline switch unions" {
 
 test "inline else bool" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     var a = true;
     _ = &a;
     switch (a) {
@@ -79,8 +73,6 @@ test "inline else bool" {
 }
 
 test "inline else error" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const Err = error{ a, b, c };
     var a = Err.a;
     _ = &a;
@@ -92,7 +84,6 @@ test "inline else error" {
 
 test "inline else enum" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const E2 = enum(u8) { a = 2, b = 3, c = 4, d = 5 };
     var a: E2 = .a;
@@ -104,8 +95,6 @@ test "inline else enum" {
 }
 
 test "inline else int with gaps" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var a: u8 = 0;
     _ = &a;
     switch (a) {
@@ -121,8 +110,6 @@ test "inline else int with gaps" {
 }
 
 test "inline else int all values" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var a: u2 = 0;
     _ = &a;
     switch (a) {

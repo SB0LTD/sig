@@ -30,7 +30,6 @@ test "optional type" {
 
 test "test maybe object and get a pointer to the inner value" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var maybe_bool: ?bool = true;
 
@@ -49,7 +48,6 @@ test "rhs maybe unwrap return" {
 
 test "maybe return" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try maybeReturnImpl();
     try comptime maybeReturnImpl();
@@ -68,7 +66,6 @@ fn foo(x: ?i32) ?bool {
 
 test "test null runtime" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testTestNullRuntime(null);
 }
@@ -78,8 +75,6 @@ fn testTestNullRuntime(x: ?i32) !void {
 }
 
 test "optional void" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try optionalVoidImpl();
     try comptime optionalVoidImpl();
 }
@@ -100,8 +95,6 @@ fn bar(x: ?void) ?void {
 const Empty = struct {};
 
 test "optional struct{}" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     _ = try optionalEmptyStructImpl();
     _ = try comptime optionalEmptyStructImpl();
 }
@@ -125,7 +118,6 @@ test "null with default unwrap" {
 }
 
 test "optional pointer to 0 bit type null value at runtime" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const EmptyStruct = struct {};
@@ -136,7 +128,6 @@ test "optional pointer to 0 bit type null value at runtime" {
 
 test "if var maybe pointer" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(shouldBeAPlus1(Particle{
         .a = 14,
@@ -178,7 +169,6 @@ const here_is_a_null_literal = SillyStruct{ .context = null };
 
 test "unwrap optional which is field of global var" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     struct_with_optional.field = null;
     if (struct_with_optional.field) |payload| {

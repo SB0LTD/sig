@@ -109,6 +109,12 @@ const Text = struct {
     fn prologue(t: *Text, m: as.M) Error!void {
         switch (t.phase) {
             .first => {
+                if (m.op == .hint) {
+                    if (m.imm == as.Hint.pacibsp) try t.cfi("\t.cfi_b_key_frame\n", .{});
+                    try t.word(m);
+                    if (m.imm != as.Hint.bti_c) try t.cfi("\t.cfi_negate_ra_state\n", .{});
+                    return t.seh("\t.seh_nop\n", .{});
+                }
                 if (m.op != .stp_pre) return error.Unsupported;
                 if (t.home) try t.p("\tsub sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
                 try t.p("\tstp x29, x30, [sp, #-16]!\n", .{});
@@ -157,6 +163,10 @@ const Text = struct {
                 try t.seh("\t.seh_save_fplr_x 16\n", .{});
                 try t.cfi("\t.cfi_def_cfa sp, 0\n\t.cfi_restore x30\n\t.cfi_restore x29\n", .{});
                 if (t.home) try t.p("\tadd sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
+            },
+            .hint => {
+                try t.word(m);
+                try t.cfi("\t.cfi_negate_ra_state\n", .{});
             },
             .ret, .br => {
                 try t.seh("\t.seh_endepilogue\n", .{});
@@ -222,7 +232,10 @@ const Text = struct {
             .bl => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tbl {s}\n", .{s.text}),
+                    .direct => if (t.m.o.code_model == .large) {
+                        try t.address(16, s, 0);
+                        try t.p("\tblr x16\n", .{});
+                    } else try t.p("\tbl {s}\n", .{s.text}),
                     .indirect => {
                         try t.address(16, s, 0);
                         try t.p("\tblr x16\n", .{});
@@ -240,6 +253,22 @@ const Text = struct {
         const macho = t.m.format == .macho;
         switch (s.kind) {
             .direct => {
+                switch (t.m.o.code_model) {
+                    .tiny => {
+                        try t.p("\tadr x{d}, {s}", .{ d, s.text });
+                        try t.plus(off);
+                        return t.p("\n", .{});
+                    },
+                    .large => {
+                        for ([_][]const u8{ "g3", "g2_nc", "g1_nc", "g0_nc" }, 0..) |part, i| {
+                            try t.p("\t{s} x{d}, #:abs_{s}:{s}", .{ if (i == 0) "movz" else "movk", d, part, s.text });
+                            try t.plus(off);
+                            try t.p("\n", .{});
+                        }
+                        return;
+                    },
+                    else => {},
+                }
                 const page = if (macho) "@PAGE" else "";
                 const rest = if (macho) "@PAGEOFF" else "";
                 try t.p("\tadrp x{d}, {s}{s}", .{ d, s.text, page });
@@ -280,8 +309,16 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const conf: arm64.Config = .{
         .lse = m.lse,
         .frame = true,
-        .probe = m.format == .coff,
+        .probe = m.o.probe or m.format == .coff,
         .dynamic = l.dynamic,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
+        .sign = switch (m.o.branches.sign) {
+            .none => .none,
+            .stored => .stored,
+            .all => .all,
+        },
+        .key_b = m.o.branches.key_b,
     };
     try arm64.select(f, s);
     var r = try opt.regalloc.For(arm64.Target).run(f, s, conf);

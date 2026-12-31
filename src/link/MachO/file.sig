@@ -261,7 +261,7 @@ pub const File = union(enum) {
         const gpa = macho_file.base.comp.gpa;
 
         for (file.getSymbols(), file.getNlists(), 0..) |sym, nlist, i| {
-            if (sym.visibility != .global) continue;
+            if (sym.visibility == .local) continue;
             if (sym.flags.weak) continue;
             if (nlist.n_type.bits.type == .undf) continue;
             const ref = file.getSymbolRef(@intCast(i), macho_file);

@@ -767,6 +767,21 @@ pub fn writeFile(
     globals_end: usize,
     parts: pdb.Program,
 ) WriteError!void {
+    createFile(comp.io, dir, path, arena, globals_end, parts) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.AlreadyReported, error.TooLarge, error.Internal => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
+    };
+}
+
+/// The same for whoever has no compilation.
+pub fn createFile(
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    arena: Allocator,
+    globals_end: usize,
+    parts: pdb.Program,
+) !void {
     var whole = parts;
     const symbols = whole.symbols;
     const count = pdb.gsi.count(symbols) catch |err| return narrow(err);
@@ -784,24 +799,14 @@ pub fn writeFile(
     ) catch |err| return narrow(err);
     const scratch = try arena.alloc(u32, @max(whole.publics.entries.len, whole.modules.len));
 
-    const file = dir.createFile(comp.io, path, .{}) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
+    const file = try dir.createFile(io, path, .{});
+    defer file.close(io);
+    var file_writer = file.writer(io, try arena.alloc(u8, 1 << 16));
+    whole.write(&layout, &file_writer.interface, scratch) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        else => return narrow(err),
     };
-    defer file.close(comp.io);
-    var file_writer = file.writer(comp.io, try arena.alloc(u8, 1 << 16));
-    writing: {
-        whole.write(&layout, &file_writer.interface, scratch) catch |err| switch (err) {
-            error.WriteFailed => break :writing,
-            else => return narrow(err),
-        };
-        file_writer.interface.flush() catch break :writing;
-        return;
-    }
-    switch (file_writer.err.?) {
-        error.Canceled => |e| return e,
-        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
-    }
+    file_writer.interface.flush() catch return file_writer.err.?;
 }
 
 /// Collects the records of one output.

@@ -304,6 +304,10 @@ pub fn writeToMemory(val: Value, zcu: *const Zcu, buffer: []u8) error{
                     if (std.sig.target.compilerRtFloatAbi(target, 80) == .soft) {
                         std.mem.writeInt(u64, buffer[0..8], @truncate(bits), endian);
                         std.mem.writeInt(u16, buffer[8..10], @truncate(bits >> 64), endian);
+                    } else if (target.cpu.arch == .m68k) {
+                        // The 68881 has two bytes of nothing behind the exponent.
+                        std.mem.writeInt(u32, buffer[0..4], @as(u32, @truncate(bits >> 64)) << 16, endian);
+                        std.mem.writeInt(u64, buffer[4..12], @truncate(bits), endian);
                     } else std.mem.writeInt(u80, buffer[0..10], bits, endian);
                 },
                 128 => std.mem.writeInt(u128, buffer[0..16], @bitCast(val.toFloat(f128, zcu)), endian),

@@ -29,6 +29,8 @@ strip: ?bool,
 unwind_tables: ?std.builtin.UnwindTables,
 single_threaded: ?bool,
 stack_protector: ?bool,
+cf_protection: ?std.sig.CfProtection,
+branch_protection: ?std.sig.BranchProtection,
 stack_check: ?bool,
 sanitize_c: ?std.sig.SanitizeC,
 sanitize_thread: ?bool,
@@ -218,6 +220,12 @@ pub const CreateOptions = struct {
     dwarf_format: ?std.dwarf.Format = null,
     code_model: std.builtin.CodeModel = .default,
     stack_protector: ?bool = null,
+    /// Marks the targets of indirect branches, and says that the code works with a shadow stack. An
+    /// error if the target is not x86.
+    cf_protection: ?std.sig.CfProtection = null,
+    /// Marks the targets of indirect branches, and signs return addresses. An error if the target is
+    /// not ARM64.
+    branch_protection: ?std.sig.BranchProtection = null,
     stack_check: ?bool = null,
     sanitize_c: ?std.sig.SanitizeC = null,
     sanitize_thread: ?bool = null,
@@ -270,6 +278,8 @@ pub fn init(
                 .unwind_tables = options.unwind_tables,
                 .single_threaded = options.single_threaded,
                 .stack_protector = options.stack_protector,
+                .cf_protection = options.cf_protection,
+                .branch_protection = options.branch_protection,
                 .stack_check = options.stack_check,
                 .sanitize_c = options.sanitize_c,
                 .sanitize_thread = options.sanitize_thread,
