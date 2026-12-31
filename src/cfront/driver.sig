@@ -69,6 +69,8 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             } else if (eql(u8, args[i], "-fsyntax-only")) {
                 x.check = true;
             } else try out.appendSlice(arena, &.{ arg, args[i] });
+        } else if (try @import("cpp_modules.sig").option(job, &x.modules, arg)) {
+            // One of those for modules.
         } else if (eql(u8, arg, "-emit-pch")) {
             x.header = true;
         } else if (try word(job, args, &i, "-include-pch")) |file| {
@@ -167,6 +169,8 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             try out.append(arena, arg);
         }
     }
+    // `--precompile` goes the way of precompiled headers through the compiler, and is something else.
+    if (x.modules.only) x.header = false;
     // Headers of systems show less then.
     if (strict and (job.language == .c or job.language == .objc)) try x.text.appendSlice(arena, "#define __STRICT_ANSI__ 1\n");
     if (fast) {

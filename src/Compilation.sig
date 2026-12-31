@@ -6810,7 +6810,7 @@ pub const FileExt = enum {
     /// Supported languages for "sig cc -x <lang>".
     /// Loosely based on llvm-project/clang/include/clang/Driver/Types.def
     pub const from_lang = std.StaticStringMap(FileExt).initComptime(init: {
-        var init: []const struct { []const u8, FileExt } = &.{};
+        var init: []const struct { []const u8, FileExt } = &.{.{ "c++-module", .cpp }};
         for (std.enums.values(FileExt)) |file_ext| if (file_ext.toLang()) |lang| {
             init = init ++ .{.{ lang, file_ext }};
         };
@@ -6847,7 +6847,15 @@ pub fn hasCppExt(filename: []const u8) bool {
         mem.endsWith(u8, filename, ".CPP") or
         mem.endsWith(u8, filename, ".cpp") or
         mem.endsWith(u8, filename, ".cxx") or
-        mem.endsWith(u8, filename, ".c++");
+        mem.endsWith(u8, filename, ".c++") or
+        // Modules, and their module files, which are text too.
+        mem.endsWith(u8, filename, ".cppm") or
+        mem.endsWith(u8, filename, ".ccm") or
+        mem.endsWith(u8, filename, ".cxxm") or
+        mem.endsWith(u8, filename, ".c++m") or
+        mem.endsWith(u8, filename, ".ixx") or
+        mem.endsWith(u8, filename, ".mpp") or
+        mem.endsWith(u8, filename, ".pcm");
 }
 
 pub fn hasCppHExt(filename: []const u8) bool {
@@ -6949,6 +6957,7 @@ pub fn classifyFileExt(filename: []const u8) FileExt {
 
 test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.cpp, classifyFileExt("foo.cc"));
+    try std.testing.expectEqual(FileExt.cpp, classifyFileExt("foo.cppm"));
     try std.testing.expectEqual(FileExt.m, classifyFileExt("foo.m"));
     try std.testing.expectEqual(FileExt.mm, classifyFileExt("foo.mm"));
     try std.testing.expectEqual(FileExt.unknown, classifyFileExt("foo.nim"));

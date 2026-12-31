@@ -3233,7 +3233,11 @@ fn buildOutputType(
 
             // precompiled header syntax: "zig cc -x c-header test.h -o test.pch"
             // and "sig cc -c test.h -o test.h.gch", as GCC has it.
-            const emit_pch = switch (file_ext orelse named: {
+            // `--precompile` goes the same way: a module's file instead of its object.
+            const precompile = for (cc_argv.items) |arg| {
+                if (mem.startsWith(u8, arg, "--precompile")) break true;
+            } else false;
+            const emit_pch = precompile or switch (file_ext orelse named: {
                 const files = create_module.c_source_files.items;
                 break :named if (files.len == 1) files[0].ext orelse Compilation.classifyFileExt(files[0].src_path) else .unknown;
             }) {
@@ -3245,6 +3249,8 @@ fn buildOutputType(
             // `-gz` is for the linker too, and it writes objects anew. A cached object would have no file
             // next to it.
             for (cc_argv.items) |arg| {
+                // What lies next to an object is not in the cache.
+                if (mem.startsWith(u8, arg, "-fmodule-output") or mem.startsWith(u8, arg, "-fdeps-")) disable_c_depfile = true;
                 const how = mem.cutPrefix(u8, arg, "-g") orelse continue;
                 if (mem.eql(u8, how, "z") or mem.startsWith(u8, how, "z=")) {
                     if (linker_compress_debug_sections == null)
@@ -3642,7 +3648,9 @@ fn buildOutputType(
         .yes_default_path => emit: {
             if (output_to_cache != null) break :emit .yes_cache;
             const name = switch (clang_preprocessor_mode) {
-                .pch => try arena.print("{s}.pch", .{root_name}),
+                .pch => try arena.print("{s}.{s}", .{ root_name, if (for (cc_argv.items) |arg| {
+                    if (mem.startsWith(u8, arg, "--precompile")) break true;
+                } else false) "pcm" else "pch" }),
                 else => try std.sig.binNameAlloc(arena, .{
                     .root_name = root_name,
                     .cpu_arch = target.cpu.arch,
