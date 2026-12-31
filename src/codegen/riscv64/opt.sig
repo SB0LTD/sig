@@ -3,6 +3,7 @@
 //! ../opt.sig; inline assembly is asm.sig.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
 const codegen = @import("../../codegen.sig");
@@ -45,6 +46,8 @@ pub const Code = struct {
     vars: []const Var = &.{},
     /// Where the code behind each counting for `-ffuzz` is.
     points: []const u32 = &.{},
+    /// Nobody knows its frame: callers end there.
+    naked: bool = false,
 
     pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, hi: u32 = 0, count: bool = false };
     /// How to undo the stack frame, from `at` on.
@@ -91,6 +94,7 @@ pub const Code = struct {
 
     /// The function in the debug information, apart from its lines.
     pub fn describe(c: *const Code, dw: *link.File.Dwarf.WipNav, varargs: bool) !void {
+        if (c.naked) try dw.genCfa(0, .{ .undefined = as.ra });
         // The table's writer does not go back to the old state itself.
         var now: riscv.Unwind.Op = .{ .cfa = .{ .reg = as.sp, .off = 0 } };
         var kept = now;
@@ -244,12 +248,17 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf) == null) return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
     if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     cx.func = &func;
     var out: Code = undefined;
     front.why = "too large";
-    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out);
+        return out;
+    }
     return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: not supported: {s}", .{front.why});
 }
 

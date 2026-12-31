@@ -5,6 +5,7 @@
 //! a compile error (CodeGen.sig).
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
 const debug_vars = @import("../debug_vars.sig");
@@ -78,10 +79,17 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
         front.why = "a processor without SSE2";
         return null;
     }
-    var cx = context(pt, mod, func.ty, air.*, liveness);
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| {
+        front.why = x;
+        return null;
+    }
+    var cx = context(pt, mod, try shell.insideType(pt, &mod.resolved_target.result, func.ty), air.*, liveness);
     cx.func = &func;
     var out: ?Mir = null;
-    return if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+    if (!try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return null;
+    errdefer out.?.deinit(zcu.gpa);
+    try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out.?);
+    return out.?;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.

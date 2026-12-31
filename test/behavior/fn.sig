@@ -772,3 +772,36 @@ fn testComptimeOnlyFn(x: u32, y: u32) [2]u8 {
     const ya: [y]u8 = .{2};
     return xa ++ ya;
 }
+
+test "a calling convention that keeps most registers" {
+    const cc: std.lang.CallingConvention = switch (builtin.cpu.arch) {
+        .x86_64 => .{ .x86_64_preserve_most = .{} },
+        .aarch64 => .{ .aarch64_preserve_most = .{} },
+        .riscv64 => .{ .riscv64_preserve_most = .{} },
+        .riscv32 => .{ .riscv32_preserve_most = .{} },
+        else => return error.SkipZigTest,
+    };
+    if (builtin.zig_backend == .stage2_c or builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn mix(a: u32, b: u32) u32 {
+            var x = a;
+            for (0..b) |i| x = x *% 31 +% @as(u32, @truncate(i));
+            return x;
+        }
+        noinline fn kept(a: u32, b: u32) callconv(cc) u32 {
+            return mix(a, b) +% mix(b, a);
+        }
+        noinline fn far(p: *u32, x: f64) callconv(cc) void {
+            p.* = mix(@intFromFloat(x), 3);
+        }
+    };
+    var a: u32 = 7;
+    _ = &a;
+    try expect(S.kept(a, 9) == S.mix(7, 9) +% S.mix(9, 7));
+    const p: *const fn (u32, u32) callconv(cc) u32 = &S.kept;
+    try expect(p(a, 2) == S.mix(7, 2) +% S.mix(2, 7));
+    var out: u32 = 0;
+    S.far(&out, 5.0);
+    try expect(out == S.mix(5, 3));
+}

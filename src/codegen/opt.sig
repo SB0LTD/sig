@@ -22,6 +22,7 @@ const Arm32 = @import("arm/opt.sig");
 const X86_32 = @import("x86/opt.sig");
 const Bpf = @import("bpf/opt.sig");
 const coverage = @import("coverage.sig");
+const shell = @import("shell.sig");
 const stack_protector = @import("stack_protector.sig");
 const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
@@ -472,8 +473,13 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .riscv64_lp64 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
         .riscv32_ilp32 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
         .arm_aapcs, .arm_aapcs_vfp => cg.arch == .arm,
-        // An ordinary function to a microcontroller: the processor itself saves registers.
-        .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
+        // An ordinary function, for a microcontroller as it is and otherwise with a shell (shell.sig).
+        .arm_interrupt => cg.arch == .arm,
+        .riscv64_interrupt, .riscv64_preserve_most => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
+        .riscv32_interrupt, .riscv32_preserve_most => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
+        .aarch64_vfabi, .aarch64_preserve_most => cg.arch == .aarch64,
+        .mips_interrupt => cg.arch == .mips and cg.target.cpu.arch.isMips32(),
+        .m68k_interrupt => cg.arch == .m68k,
         .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
         .bpf_std => cg.arch == .bpf,
         .loongarch64_lp64 => cg.arch == .loongarch64,
@@ -2063,7 +2069,9 @@ pub const Build = struct {
         const c = cg.air.unwrapCall(at);
         const callee_ty = cg.typeOf(c.callee);
         const fn_ty = if (callee_ty.zigTypeTag(zcu) == .pointer) callee_ty.childType(zcu) else callee_ty;
-        const info = zcu.typeToFunc(fn_ty).?;
+        var info = zcu.typeToFunc(fn_ty).?;
+        // Such a function changes less than C lets it; its caller need not know.
+        if (info.cc == .x86_64_preserve_most) info.cc = shell.inside(cg.target, info.cc);
         if (!speaks(cg, info.cc)) return no("calling convention");
         if (c.args.len > max_args) return no("many arguments");
         var types: [max_args]Type = undefined;

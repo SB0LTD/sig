@@ -159,19 +159,22 @@ fn emitAll(
         },
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
-    const code_len = mir.prologue.len + mir.body.len + mir.epilogue.len;
+    var wrapper: shell.Shell = .{};
+    if (shell.needed(target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) wrapper = shell.make(zcu, target, func.ty, null);
+    const code_len = wrapper.n / Instruction.size + mir.prologue.len + mir.body.len + mir.epilogue.len;
     const literals_align_gap = -%code_len & (@divExact(
         @as(u5, @intCast(func_align.minStrict(.@"16").toByteUnits().?)),
         Instruction.size,
     ) - 1);
     try w.rebase(w.end, Instruction.size * (code_len + literals_align_gap + mir.literals.len));
+    w.writeAll(wrapper.bytes()) catch unreachable;
     emitInstructionsForward(w, mir.prologue) catch unreachable;
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
     switch (debug_output) {
         .code_view => |wip| {
-            wip.setPrologueEnd(Instruction.size * mir.prologue.len);
+            wip.setPrologueEnd(wrapper.n + Instruction.size * mir.prologue.len);
             var it = std.mem.reverseIterator(mir.marks);
             while (it.next()) |mark| {
                 const pc = body_end - Instruction.size * mark.label;
@@ -761,6 +764,7 @@ const Air = @import("../../Air.sig");
 const assert = std.safety.assert;
 const mir_log = std.log.scoped(.mir);
 const Far = @import("far.sig");
+const shell = @import("../shell.sig");
 const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");
 const link = @import("../../link.sig");

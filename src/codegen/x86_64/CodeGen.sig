@@ -24,6 +24,7 @@ const assembler = @import("../assembler.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
 const stack_protector = @import("../stack_protector.sig");
+const shell = @import("../shell.sig");
 const codegen_coverage = @import("../coverage.sig");
 
 const Condition = bits.Condition;
@@ -1031,8 +1032,8 @@ pub fn generate(
     const func = zcu.funcInfo(func_index);
     const func_zir = func.zir_body_inst.resolveFull(ip).?;
     const file = zcu.fileByIndex(func_zir.file);
-    const fn_type: Type = .fromInterned(func.ty);
     const mod = file.mod.?;
+    const fn_type: Type = .fromInterned(try shell.insideType(pt, &mod.resolved_target.result, func.ty));
 
     var function: CodeGen = .{
         .gpa = gpa,
@@ -1136,6 +1137,14 @@ pub fn generate(
         );
     }
 
+    if (shell.refusal(zcu, function.target, func.ty)) |what| return function.fail("not supported: {s}", .{what});
+    if (shell.needed(function.target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) {
+        const x = shell.make(zcu, function.target, func.ty, null);
+        try function.asmRawBytes(x.bytes()[0..x.call]);
+        try function.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(@intCast(x.cfa)));
+        try function.asmRawBytes(x.bytes()[x.call..]);
+        try function.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
+    }
     var optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
     var split: ?struct { air: Air, liveness: Air.Liveness } = null;
     defer if (split) |*x| {
@@ -177918,7 +177927,9 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             .cc = cg.target.cCallingConvention().?,
         }),
     };
-    const fn_info = zcu.typeToFunc(fn_ty).?;
+    var fn_info = zcu.typeToFunc(fn_ty).?;
+    // The callee changes less than it could.
+    if (fn_info.cc == .x86_64_preserve_most) fn_info.cc = shell.inside(cg.target, fn_info.cc);
 
     const ExpectedContents = extern struct {
         var_args: [32][@sizeOf(Type)]u8 align(@alignOf(Type)),

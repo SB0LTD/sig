@@ -273,6 +273,8 @@ pub fn generate(
         const mod = zcu.navFileScope(func.owner_nav).mod.?;
         if (@import("code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what|
             return zcu.codegenFail(func.owner_nav, "{s} is not supported", .{what});
+        if (@import("shell.sig").refusal(zcu, &mod.resolved_target.result, func.ty)) |what|
+            return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{what});
     }
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);

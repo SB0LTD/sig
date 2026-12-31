@@ -1304,6 +1304,7 @@ test {
     _ = aarch64;
     _ = @import("codegen/assembler.sig");
     _ = @import("codegen/code_model.sig");
+    _ = @import("codegen/shell.sig");
     _ = @import("link/global_asm.sig");
     _ = loongarch;
 }
