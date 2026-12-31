@@ -395,6 +395,16 @@ pub const all_features: Features = .complement(.initMany(&.{
     .unsplat_shift_rhs,
 }));
 
+/// `all_features` for Sig's own backends, which have instructions for floats of their own and do
+/// not take the calls that would stand for them.
+pub const all_features_own: Features = all_features.differenceWith(.initMany(&.{
+    .soft_f16,
+    .soft_f32,
+    .soft_f64,
+    .soft_f80,
+    .soft_f128,
+}));
+
 pub const Error = std.mem.Allocator.Error;
 
 pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!void {

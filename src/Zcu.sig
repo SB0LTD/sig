@@ -4880,7 +4880,8 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
     }
     const backend_ok = ok: switch (backend) {
         .stage1 => unreachable,
-        .other => unreachable,
+        // The program is only checked, see `Config.resolve`.
+        .other => break :ok true,
         _ => unreachable,
 
         .stage2_llvm => {

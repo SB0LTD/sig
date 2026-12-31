@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.safety.assert;
 
@@ -212,8 +211,7 @@ pub fn hasValgrindSupport(target: *const std.Target, backend: std.lang.CompilerB
 }
 
 /// The set of targets that LLVM has non-experimental support for.
-/// Used to select between LLVM backend and self-hosted backend when compiling in
-/// release modes.
+/// Only asked for `-fllvm`.
 pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) bool {
     switch (ofmt) {
         // LLVM does not support these object formats:
@@ -328,14 +326,42 @@ pub fn hasLldSupport(ofmt: std.Target.ObjectFormat) bool {
     };
 }
 
-pub fn preferNewLinkerOverLld(target: *const std.Target) bool {
-    return switch (target.ofmt) {
-        .elf => switch (target.cpu.arch) {
-            // Elf2 is more complete than LLD on these targets.
-            .sparc64 => true,
-            else => false,
-        },
-        else => false,
+/// Which of the two ELF linkers know the relocations of a processor.
+pub const ElfLinkers = enum {
+    /// Neither.
+    none,
+    /// Only `link/Elf.sig`.
+    old,
+    /// Only `link/Elf2.sig`.
+    new,
+    /// Both; the older one is the default, because it has all options.
+    both,
+    /// Both; the newer one is the default, except with linker scripts.
+    prefer_new,
+};
+
+pub fn elfLinkers(target: *const std.Target) ElfLinkers {
+    return switch (target.cpu.arch) {
+        .x86_64, .aarch64, .aarch64be => .both,
+        .x86, .arm, .thumb => .prefer_new,
+        .riscv32, .riscv64, .riscv32be, .riscv64be => .old,
+        .armeb,
+        .thumbeb,
+        .loongarch32,
+        .loongarch64,
+        .avr,
+        .m68k,
+        .s390x,
+        .sparc,
+        .sparc64,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .bpfel,
+        .bpfeb,
+        => .new,
+        else => |arch| if (arch.isMips()) .new else .none,
     };
 }
 
@@ -345,36 +371,6 @@ pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
         .elf, .macho => true,
         else => false,
     };
-}
-
-/// The set of targets that our own self-hosted backends have robust support for.
-/// Used to select between LLVM backend and self-hosted backend when compiling in
-/// debug mode. A given target should only return true here if it is passing greater
-/// than or equal to the number of behavior tests as the respective LLVM backend.
-pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
-    if (comptime builtin.cpu.arch.endian() == .big) return false; // https://github.com/ziglang/zig/issues/25961
-    if (target.cpu.arch.isSpirv()) return true;
-    if (target.cpu.arch == .x86_64 and target.ptrBitWidth() == 64) {
-        if (target.os.tag == .illumos) {
-            // https://github.com/ziglang/zig/issues/25699
-            return false;
-        }
-        // Self-hosted linker needs work: https://github.com/ziglang/zig/issues/24341
-        switch (target.os.tag) {
-            .dragonfly,
-            .freebsd,
-            .netbsd,
-            .openbsd,
-            => return false,
-            else => {},
-        }
-        return switch (target.ofmt) {
-            .elf => true,
-            .macho => false, // https://codeberg.org/ziglang/zig/issues/35267
-            else => false,
-        };
-    }
-    return false;
 }
 
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
@@ -558,9 +554,8 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
     // Sig, so `-fsanitize-c` checks of C code there trap instead of calling the runtime.
     if (target.os.tag == .sb0) return .no;
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_wasm => .yes,
-        .stage2_x86_64 => .yes,
-        .stage2_riscv64 => .yes,
+        .stage2_wasm, .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_arm, .stage2_x86 => .yes,
+        .stage2_bpf => .no,
         .stage2_loongarch => if (@import("codegen/loongarch.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
