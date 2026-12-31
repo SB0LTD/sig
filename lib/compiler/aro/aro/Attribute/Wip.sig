@@ -507,6 +507,12 @@ pub fn applyDeclAttrsExtra(
                     if (try wip.argCount(0)) continue;
                     try wip.add(@field(Attribute.Args, @tagName(tag)));
                 },
+                .no_sanitize => try wip.applyNoSanitize(),
+                inline .no_sanitize_coverage, .no_sanitize_thread, .no_sanitize_undefined, .returns_nonnull => |tag| {
+                    if (wip.current.node() != .function) continue;
+                    if (try wip.argCount(0)) continue;
+                    try wip.add(@field(Attribute.Args, @tagName(tag)));
+                },
                 // They help the optimizer or a checker, and change nothing about the program.
                 .access,
                 .alloc_align,
@@ -525,11 +531,7 @@ pub fn applyDeclAttrsExtra(
                 .no_instrument_function,
                 .no_profile_instrument_function,
                 .no_reorder,
-                .no_sanitize,
                 .no_sanitize_address,
-                .no_sanitize_coverage,
-                .no_sanitize_thread,
-                .no_sanitize_undefined,
                 .no_split_stack,
                 .no_stack_limit,
                 .no_stack_protector,
@@ -539,7 +541,6 @@ pub fn applyDeclAttrsExtra(
                 .nothrow,
                 .optimize,
                 .pure,
-                .returns_nonnull,
                 .sentinel,
                 .stack_protect,
                 .target,
@@ -572,8 +573,8 @@ pub fn applyDeclAttrsExtra(
                 },
                 .@"noinline" => try wip.add(.@"noinline"),
                 .optnone => try wip.add(.optnone),
+                .no_sanitize => try wip.applyNoSanitize(),
                 .availability,
-                .no_sanitize,
                 .no_sanitize_address,
                 .no_sanitize_memory,
                 .no_stack_protector,
@@ -1082,6 +1083,15 @@ fn applySection(wip: *Wip) !void {
 }
 
 /// The name of another symbol, or of something outside of the module.
+/// `no_sanitize("a", "b")`; of a variable it means nothing here.
+fn applyNoSanitize(wip: *Wip) !void {
+    if (wip.current.node() != .function) return;
+    for (0..wip.current.attr.args_len) |_| {
+        const name = (try wip.arg([]const u8)) orelse return;
+        try wip.add(.{ .no_sanitize = name });
+    }
+}
+
 fn applyString(wip: *Wip, comptime tag: Attribute.Tag) !void {
     if (try wip.checkTarget(&.{ .function, .variable })) return;
     if (try wip.argCount(1)) return;

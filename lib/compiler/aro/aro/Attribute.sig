@@ -137,7 +137,8 @@ pub const Args = union(enum) {
     no_instrument_function,
     no_profile_instrument_function,
     no_reorder,
-    no_sanitize: []const Value,
+    /// One for each of its strings.
+    no_sanitize: []const u8,
     no_sanitize_address,
     no_sanitize_coverage,
     no_sanitize_thread,

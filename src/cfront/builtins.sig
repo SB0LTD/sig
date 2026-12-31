@@ -132,6 +132,11 @@ fn objectSize(l: *Lower, node: Node.Index, kind: i64) i64 {
     const left = if (kind & 1 != 0) r.part -| r.part_off else r.size -| r.off;
     return if (r.off < 0 or r.part_off < 0 or left < 0) 0 else left;
 }
+/// How many bytes the object still has from `node`, an lvalue, on; null: nobody knows.
+pub fn bytesAt(l: *Lower, node: Node.Index) ?u64 {
+    const r = placeOf(l, node, 0) orelse return null;
+    return if (r.off < 0) 0 else @intCast(@max(0, r.size -| r.off));
+}
 fn entire(l: *Lower, qt: QualType) ?Room {
     if (qt.is(l.comp, .func)) return null;
     const n = std.math.cast(i64, qt.sizeofOrNull(l.comp) orelse return null) orelse return null;
@@ -300,7 +305,8 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return v;
     }
     if (eql(u8, name, "unreachable")) {
-        if (l.m.o.trap_undefined) try l.stop(.trap) else try l.stop(.unreach);
+        l.at_node = node;
+        try opt.ubsan.never(l, .@"unreachable");
         return .none;
     }
     if (eql(u8, name, "trap") or eql(u8, name, "verbose_trap")) {
@@ -308,6 +314,12 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return .none;
     }
     if (eql(u8, name, "debugtrap")) return try breakpoint(l);
+    if (eql(u8, name, "assume") and opt.ubsan.on(l, .builtin) and l.isPure(args[0])) {
+        const v = try l.truth(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)));
+        l.at_node = node;
+        try opt.ubsan.assumption(l, try l.binc(.xor, .i8, v, 1));
+        return .none;
+    }
     if (is(name, &.{ "assume", "assume_separate_storage", "assume_dereferenceable" })) return .none;
     if (is(name, &.{ "prefetch", "va_end" })) {
         try effects(l, args);
@@ -320,7 +332,11 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     }
     if (eql(u8, name, "classify_type")) return try number(l, qt, classify(l, args[0].qt(l.tree)));
     if (is(name, &.{ "offsetof", "bitoffsetof" })) {
+        // No object is there, and none is used.
+        const before = l.san;
+        l.san.on = .none;
         const r = try l.lval(args[0]);
+        l.san = before;
         const bytes = try l.addr(r.ref);
         if (name[0] == 'o') return try result(l, qt, bytes, l.ptr);
         return try result(l, qt, try l.binc(.add, l.ptr, try l.binc(.shl, l.ptr, bytes, 3), if (r.bits) |b| (if (l.isBig() and b.unit != .void) b.unit.bits() - b.shift - b.width else b.shift) else 0), l.ptr);

@@ -18,6 +18,7 @@ const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
+const sanitize = @import("sanitize.sig");
 
 const Module = @This();
 
@@ -39,8 +40,12 @@ pub const Options = struct {
     /// The command line names them: ARM, where C has none otherwise.
     unwind_asked: bool = false,
     debug_lines: bool = false,
-    /// -fsanitize=undefined with traps.
-    trap_undefined: bool = false,
+    /// -fsanitize=undefined
+    ubsan: opt.ubsan.Options = .{},
+    /// -fsanitize=thread
+    tsan: bool = false,
+    /// -fsanitize-coverage=
+    coverage: opt.coverage.Options = .{},
     wrapv: bool = false,
     builtins: bool = true,
     strict_align: bool = false,
@@ -178,6 +183,12 @@ pub const Global = struct {
     /// `asm("name")` gives the whole name of the assembler.
     labelled: bool = false,
     returns_twice: bool = false,
+    /// Checks its `no_sanitize` attributes leave out.
+    no_ubsan: opt.ubsan.Set = .{},
+    no_tsan: bool = false,
+    no_coverage: bool = false,
+    /// Where it says so.
+    returns_nonnull: ?Tree.TokenIndex = null,
     naked: bool = false,
     interrupt: bool = false,
     visibility: ?Visibility = null,
@@ -211,6 +222,8 @@ pub const Global = struct {
 
 pub const Problem = struct { tok: Tree.TokenIndex, text: []const u8 };
 
+/// Some function has places that coverage counts.
+counted: bool = false,
 gpa: Allocator,
 /// Lives as long as the module.
 arena: Allocator,
@@ -648,6 +661,18 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .no_sanitize => |name| {
+                if (std.mem.eql(u8, name, "thread") or std.mem.eql(u8, name, "all")) g.no_tsan = true;
+                if (std.mem.eql(u8, name, "coverage") or std.mem.eql(u8, name, "all")) g.no_coverage = true;
+                switch (opt.ubsan.named(name)) {
+                    .set => |s| g.no_ubsan = g.no_ubsan.with(s),
+                    else => {},
+                }
+            },
+            .no_sanitize_undefined => g.no_ubsan = .all,
+            .no_sanitize_thread => g.no_tsan = true,
+            .no_sanitize_coverage => g.no_coverage = true,
+            .returns_nonnull => g.returns_nonnull = a.tok,
             .interrupt, .interrupt_handler => {
                 if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
@@ -728,6 +753,7 @@ pub fn run(m: *Module) Error!void {
             } else if (g.used and g.needed and g.def != null) try m.print("\t.no_dead_strip {s}\n", .{try m.quoted(g.link)});
         }
     }
+    try sanitize.finish(m, m.counted);
     if (m.o.debug_lines) try m.debugEnd();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
     switch (m.format) {

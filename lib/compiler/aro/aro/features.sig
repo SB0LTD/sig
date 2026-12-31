@@ -50,6 +50,7 @@ pub fn hasFeature(comp: *Compilation, ext_raw: []const u8) bool {
         .c_attributes = comp.langopts.standard.atLeast(.c23),
         .c_fixed_enum = comp.langopts.standard.atLeast(.c23),
         .bounds_attributes = comp.langopts.bounds_safety == .clang,
+        .thread_sanitizer = comp.langopts.thread_sanitizer,
     };
     inline for (@typeInfo(@TypeOf(list)).@"struct".field_names) |f_name| {
         if (std.mem.eql(u8, f_name, ext)) return @field(list, f_name);

@@ -5474,11 +5474,21 @@ fn compileWithoutClang(
     const cfront = @import("cfront/cfront.sig");
     const gpa = comp.gpa;
     const mod = c_object.src.owner;
-    // This one has no runtime for either; `full` traps too.
-    if (mod.sanitize_thread) return comp.failCObj(c_object, "-fsanitize-thread needs Clang for C files", .{});
-    if (mod.fuzz) return comp.failCObj(c_object, "-ffuzz needs Clang for C files", .{});
-    // In front, so that the flags of the file can switch it off.
-    const undefined_traps: []const []const u8 = if (mod.sanitize_c != .off) &.{"-fsanitize=undefined"} else &.{};
+    // In front, so that the flags of the file can switch them off.
+    var sanitizers: std.ArrayList([]const u8) = .empty;
+    if (mod.sanitize_c != .off) {
+        try sanitizers.append(arena, "-fsanitize=undefined");
+        // Without the library that writes the message there is nothing to call.
+        const has_messages = switch (target_util.canBuildLibUbsanRt(comp.getTarget())) {
+            .no => false,
+            .yes => true,
+            .llvm_only, .llvm_lld_only => build_options.have_llvm,
+        };
+        if (mod.sanitize_c == .trap or !has_messages) try sanitizers.append(arena, "-fsanitize-trap=undefined");
+    }
+    if (mod.sanitize_thread) try sanitizers.append(arena, "-fsanitize=thread");
+    if (mod.fuzz) try sanitizers.append(arena, "-fsanitize=fuzzer-no-link");
+    if (comp.config.san_cov_trace_pc_guard) try sanitizers.append(arena, "-fsanitize-coverage=trace-pc-guard");
     var job: cfront.Job = .{
         .gpa = gpa,
         .arena = arena,
@@ -5493,7 +5503,7 @@ fn compileWithoutClang(
             .cpp => .cpp,
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
-        .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+        .args = try std.mem.concat(arena, []const u8, &.{ sanitizers.items, args }),
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,
