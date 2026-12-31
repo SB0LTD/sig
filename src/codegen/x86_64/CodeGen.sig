@@ -2582,12 +2582,8 @@ fn genBodyBlock(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 }
 
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
-    @setEvalBranchQuota(31_000);
-    const pt = cg.pt;
-    const zcu = pt.zcu;
-    const ip = &zcu.intern_pool;
+    const ip = &cg.pt.zcu.intern_pool;
     const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
 
     for (body) |inst| {
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
@@ -2596,6 +2592,68 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
+        switch (air_tags[@backingInt(inst)]) {
+            .block => try cg.genBlock(inst),
+            .loop => try cg.genLoop(inst),
+            .dbg_inline_block => try cg.genInlined(inst),
+            .cond_br => try cg.airCondBr(inst),
+            .switch_br => try cg.airSwitchBr(inst),
+            .loop_switch_br => try cg.airLoopSwitchBr(inst),
+            .@"try", .try_cold => try cg.airTry(inst),
+            .try_ptr, .try_ptr_cold => try cg.airTryPtr(inst),
+            else => try cg.genInst(inst),
+        }
+        try cg.resetTemps(@fromBackingInt(@intCast(0)));
+        cg.checkInvariantsAfterAirInst();
+    }
+    verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
+}
+
+fn genBlock(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const block = cg.air.unwrapBlock(inst);
+    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
+    try cg.lowerBlock(inst, block.body);
+    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
+}
+
+fn genLoop(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const block = cg.air.unwrapBlock(inst);
+    try cg.loops.putNoClobber(cg.gpa, inst, .{
+        .state = try cg.saveState(),
+        .target = @intCast(cg.mir_instructions.len),
+    });
+    defer assert(cg.loops.remove(inst));
+    try cg.genBodyBlock(block.body);
+}
+
+fn genInlined(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    const dbg_inline_block = cg.air.unwrapDbgBlock(inst);
+    const old_inline_func = cg.inline_func;
+    defer cg.inline_func = old_inline_func;
+    cg.inline_func = dbg_inline_block.func;
+    if (!cg.mod.strip) _ = try cg.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_dbg_enter_inline_func,
+        .data = .{ .ip_index = dbg_inline_block.func },
+    });
+    try cg.lowerBlock(inst, dbg_inline_block.body);
+    if (!cg.mod.strip) _ = try cg.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_dbg_leave_inline_func,
+        .data = .{ .ip_index = old_inline_func },
+    });
+}
+
+/// An instruction without bodies. Apart from `genBody`: the values this keeps on the stack are many,
+/// and not needed once for every level of nested blocks.
+noinline fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+    @setEvalBranchQuota(31_000);
+    const pt = cg.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+    {
         switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
@@ -66603,21 +66661,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .union_from_enum,
             => try cg.airBitCast(inst),
             .bit_cast_safe => unreachable,
-            .block => {
-                const block = cg.air.unwrapBlock(inst);
-                if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
-                try cg.lowerBlock(inst, block.body);
-                if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
-            },
-            .loop => {
-                const block = cg.air.unwrapBlock(inst);
-                try cg.loops.putNoClobber(cg.gpa, inst, .{
-                    .state = try cg.saveState(),
-                    .target = @intCast(cg.mir_instructions.len),
-                });
-                defer assert(cg.loops.remove(inst));
-                try cg.genBodyBlock(block.body);
-            },
             .repeat => {
                 const repeat = air_datas[@backingInt(inst)].repeat;
                 const loop = cg.loops.get(repeat.loop_inst).?;
@@ -88089,12 +88132,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ vector_cmp.lhs, vector_cmp.rhs }, &ops, cg);
             },
-            .cond_br => try cg.airCondBr(inst),
-            .switch_br => try cg.airSwitchBr(inst),
-            .loop_switch_br => try cg.airLoopSwitchBr(inst),
             .switch_dispatch => try cg.airSwitchDispatch(inst),
-            .@"try", .try_cold => try cg.airTry(inst),
-            .try_ptr, .try_ptr_cold => try cg.airTryPtr(inst),
             .dbg_stmt => if (!cg.mod.strip) {
                 const dbg_stmt = air_datas[@backingInt(inst)].dbg_stmt;
                 _ = try cg.addInst(.{
@@ -88113,23 +88151,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         prev_mir_op.* = .pseudo_dbg_line_stmt_line_column;
                 }
                 try cg.asmOpOnly(.{ ._, .nop });
-            },
-            .dbg_inline_block => {
-                const dbg_inline_block = cg.air.unwrapDbgBlock(inst);
-                const old_inline_func = cg.inline_func;
-                defer cg.inline_func = old_inline_func;
-                cg.inline_func = dbg_inline_block.func;
-                if (!cg.mod.strip) _ = try cg.addInst(.{
-                    .tag = .pseudo,
-                    .ops = .pseudo_dbg_enter_inline_func,
-                    .data = .{ .ip_index = dbg_inline_block.func },
-                });
-                try cg.lowerBlock(inst, dbg_inline_block.body);
-                if (!cg.mod.strip) _ = try cg.addInst(.{
-                    .tag = .pseudo,
-                    .ops = .pseudo_dbg_leave_inline_func,
-                    .data = .{ .ip_index = old_inline_func },
-                });
             },
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| if (!cg.mod.strip) {
                 const pl_op = air_datas[@backingInt(inst)].pl_op;
@@ -175360,11 +175381,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .legalize_compiler_rt_call => unreachable,
 
             .work_item_id, .work_group_size, .work_group_id, .spirv_runtime_array_len => unreachable,
+
+            // `genBody` has them.
+            .block, .loop, .dbg_inline_block, .cond_br, .switch_br, .loop_switch_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold => unreachable,
         }
-        try cg.resetTemps(@fromBackingInt(@intCast(0)));
-        cg.checkInvariantsAfterAirInst();
     }
-    verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
 }
 
 fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {

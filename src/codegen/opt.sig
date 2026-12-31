@@ -2898,7 +2898,21 @@ pub const Build = struct {
                 // Parameters are counted.
                 if (b.cg.air.instructions.items(.tag)[@backingInt(i)] != .arg) continue;
             }
-            try b.inst(i);
+            const data = b.cg.air.instructions.items(.data)[@backingInt(i)];
+            switch (b.cg.air.instructions.items(.tag)[@backingInt(i)]) {
+                .block => {
+                    const x = b.cg.air.unwrapBlock(i);
+                    try b.block(i, x.ty, x.body);
+                },
+                .dbg_inline_block => try b.inlinedBlock(i),
+                .loop => try b.loop(i),
+                .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), b.cg.typeOf(data.pl_op.operand)),
+                .loop_switch_br => try b.loopSwitch(i),
+                .cond_br => try b.condBr(i),
+                .@"try", .try_cold => try b.tryBr(i),
+                .try_ptr, .try_ptr_cold => try b.tryPtr(i),
+                else => try b.inst(i),
+            }
         }
         if (!b.done) {
             _ = try b.add(.{ .op = .unreach });
@@ -4927,7 +4941,101 @@ pub const Build = struct {
         try b.set(i, &.{try b.cmp(cc, t, v, try b.con(t, 0))});
     }
 
-    fn inst(b: *Build, i: Air.Inst.Index) Error!void {
+    fn inlinedBlock(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapDbgBlock(i);
+        const loc = b.loc;
+        const scope = b.scope;
+        const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
+        if (inner) |to| b.scope = to else b.inlined += 1;
+        defer {
+            if (inner == null) b.inlined -= 1;
+            b.scope = scope;
+            b.loc = loc;
+        }
+        try b.block(i, x.ty, x.body);
+    }
+
+    fn loop(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapBlock(i);
+        const head = try b.newBlock();
+        b.target[@backingInt(i)] = .{ .block = head, .slot = none };
+        try b.goto(head);
+        b.enter(head);
+        try b.body(x.body);
+    }
+
+    fn loopSwitch(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const data = cg.air.instructions.items(.data)[@backingInt(i)];
+        const ty = cg.typeOf(data.pl_op.operand);
+        const s = try b.slotOf(ty);
+        const head = try b.newBlock();
+        b.target[@backingInt(i)] = .{ .block = head, .slot = s };
+        try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
+        try b.goto(head);
+        b.enter(head);
+        try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
+    }
+
+    fn condBr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapCondBr(i);
+        const t = try b.newBlock();
+        const e = try b.newBlock();
+        const h = x.branch_hints;
+        const rare = h.true == .unlikely or h.true == .cold or h.false == .likely;
+        const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
+        try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
+        b.enter(t);
+        if (h.then_cov == .poi) try b.point();
+        try b.body(x.then_body);
+        b.enter(e);
+        if (h.else_cov == .poi) try b.point();
+        try b.body(x.else_body);
+        b.done = true;
+    }
+
+    fn tryBr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const zcu = cg.pt.zcu;
+        const x = cg.air.unwrapTry(i);
+        const e = try b.errPart(x.error_union);
+        const bad = try b.newBlock();
+        const ok = try b.newBlock();
+        try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
+        b.enter(bad);
+        try b.point();
+        try b.body(x.else_body);
+        b.enter(ok);
+        const ty = cg.typeOf(x.error_union);
+        const p = ty.errorUnionPayload(zcu);
+        try b.sub(i, ty, try b.get(x.error_union), p, 0, codegen.errUnionPayloadOffset(p, zcu));
+    }
+
+    fn tryPtr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const zcu = cg.pt.zcu;
+        const x = cg.air.unwrapTryPtr(i);
+        const ty = cg.typeOf(x.error_union_ptr).childType(zcu);
+        const p = ty.errorUnionPayload(zcu);
+        const et = try b.one(ty.errorUnionSet(zcu));
+        const at = try b.get1(x.error_union_ptr);
+        const e = try b.load(et, at, @intCast(codegen.errUnionErrorOffset(p, zcu)));
+        const bad = try b.newBlock();
+        const ok = try b.newBlock();
+        try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
+        b.enter(bad);
+        try b.point();
+        try b.body(x.else_body);
+        b.enter(ok);
+        try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
+    }
+
+    /// An instruction without bodies. Apart from `body`: the values this keeps on the stack are many,
+    /// and not needed once for every level of nested blocks.
+    noinline fn inst(b: *Build, i: Air.Inst.Index) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const tag = cg.air.instructions.items(.tag)[@backingInt(i)];
@@ -5094,31 +5202,6 @@ pub const Build = struct {
                 if (b.flat(to) == null) return no("union");
                 try b.cast(i, to, data.ty_op.operand);
             },
-            .block => {
-                const x = cg.air.unwrapBlock(i);
-                try b.block(i, x.ty, x.body);
-            },
-            .dbg_inline_block => {
-                const x = cg.air.unwrapDbgBlock(i);
-                const loc = b.loc;
-                const scope = b.scope;
-                const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
-                if (inner) |to| b.scope = to else b.inlined += 1;
-                defer {
-                    if (inner == null) b.inlined -= 1;
-                    b.scope = scope;
-                    b.loc = loc;
-                }
-                try b.block(i, x.ty, x.body);
-            },
-            .loop => {
-                const x = cg.air.unwrapBlock(i);
-                const head = try b.newBlock();
-                b.target[@backingInt(i)] = .{ .block = head, .slot = none };
-                try b.goto(head);
-                b.enter(head);
-                try b.body(x.body);
-            },
             .repeat => try b.goto(b.target[@backingInt(data.repeat.loop_inst)].block),
             .br => {
                 const t = b.target[@backingInt(data.br.block_inst)];
@@ -5129,17 +5212,6 @@ pub const Build = struct {
                     }
                 }
                 try b.goto(t.block);
-            },
-            .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
-            .loop_switch_br => {
-                const ty = cg.typeOf(data.pl_op.operand);
-                const s = try b.slotOf(ty);
-                const head = try b.newBlock();
-                b.target[@backingInt(i)] = .{ .block = head, .slot = s };
-                try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
-                try b.goto(head);
-                b.enter(head);
-                try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
             },
             .switch_dispatch => {
                 const t = b.target[@backingInt(data.br.block_inst)];
@@ -5337,52 +5409,6 @@ pub const Build = struct {
             .cmp_gte, .cmp_gte_optimized => try b.compare(i, .gte),
             .cmp_gt, .cmp_gt_optimized => try b.compare(i, .gt),
             .cmp_neq, .cmp_neq_optimized => try b.compare(i, .neq),
-            .cond_br => {
-                const x = cg.air.unwrapCondBr(i);
-                const t = try b.newBlock();
-                const e = try b.newBlock();
-                const h = x.branch_hints;
-                const rare = h.true == .unlikely or h.true == .cold or h.false == .likely;
-                const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
-                try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
-                b.enter(t);
-                if (h.then_cov == .poi) try b.point();
-                try b.body(x.then_body);
-                b.enter(e);
-                if (h.else_cov == .poi) try b.point();
-                try b.body(x.else_body);
-                b.done = true;
-            },
-            .@"try", .try_cold => {
-                const x = cg.air.unwrapTry(i);
-                const e = try b.errPart(x.error_union);
-                const bad = try b.newBlock();
-                const ok = try b.newBlock();
-                try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
-                b.enter(bad);
-                try b.point();
-                try b.body(x.else_body);
-                b.enter(ok);
-                const ty = cg.typeOf(x.error_union);
-                const p = ty.errorUnionPayload(zcu);
-                try b.sub(i, ty, try b.get(x.error_union), p, 0, codegen.errUnionPayloadOffset(p, zcu));
-            },
-            .try_ptr, .try_ptr_cold => {
-                const x = cg.air.unwrapTryPtr(i);
-                const ty = cg.typeOf(x.error_union_ptr).childType(zcu);
-                const p = ty.errorUnionPayload(zcu);
-                const et = try b.one(ty.errorUnionSet(zcu));
-                const at = try b.get1(x.error_union_ptr);
-                const e = try b.load(et, at, @intCast(codegen.errUnionErrorOffset(p, zcu)));
-                const bad = try b.newBlock();
-                const ok = try b.newBlock();
-                try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
-                b.enter(bad);
-                try b.point();
-                try b.body(x.else_body);
-                b.enter(ok);
-                try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
-            },
             .dbg_stmt => if (b.inlined == 0) {
                 const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
                 if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
@@ -5845,6 +5871,8 @@ pub const Build = struct {
                 for ([_]Type{ data.ty_op.ty, cg.typeOf(data.ty_op.operand) }) |ty| if (!b.isPlain(ty.scalarType(zcu).ptrAddressSpace(zcu))) return no("address space");
                 try b.set(i, try b.get(data.ty_op.operand));
             },
+            // `body` has them.
+            .block, .dbg_inline_block, .loop, .switch_br, .loop_switch_br, .cond_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold => unreachable,
             else => return no(@tagName(tag)),
         }
     }
