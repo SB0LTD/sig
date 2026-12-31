@@ -18,6 +18,7 @@ const ubsan = @import("ubsan.sig");
 const big_atomics = @import("big_atomics.sig");
 const more_builtins = @import("more_builtins.sig");
 const msvc = @import("msvc.sig");
+const ms_intrinsics = @import("ms_intrinsics.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -41,6 +42,7 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     // Nothing is reordered around it that would change the result.
     if (eql(u8, name, "__arithmetic_fence")) return l.expr(x.args[0]);
     if (eql(u8, name, "alloca") or eql(u8, name, "_alloca")) return (try own(l, node, x, "alloca")).?;
+    if (try ms_intrinsics.code(l, name, node, x.args, x.qt)) |v| return v;
     if (try msvc.call(l, name, x.args, x.qt)) |v| return v;
     if (starts(u8, name, "__") or starts(u8, name, "_Interlocked")) return l.no(node, name);
     // A function of the library that the program did not declare.
@@ -55,6 +57,7 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
         return .{ .v = try l.allocate(n, 16) };
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
+    if (l.comp.target.abi == .msvc) if (try ms_intrinsics.code(l, name, node, c.args, node.qt(l.tree))) |v| return v;
     if (l.m.format == .coff) if (try msvc.call(l, name, c.args, c.qt)) |v| return v;
     if (l.m.isKernel() and c.args.len == 3 and (eql(u8, name, "memcmp") or eql(u8, name, "bcmp"))) return .{ .v = try compared(l, node, c.args) };
     const params: []const aro.Type.Func.Param = if (c.callee.qt(l.tree).get(l.comp, .pointer)) |p| if (p.child.get(l.comp, .func)) |f| f.params else &.{} else &.{};
@@ -370,7 +373,7 @@ fn number(l: *Lower, qt: QualType, x: i64) Error!Value {
     if (r == .none) return .none;
     return l.convert(.{ .v = try l.con(.i64, x) }, .{ .int = .{ .ty = .i64, .bits = 64, .signed = true } }, r);
 }
-fn result(l: *Lower, qt: QualType, x: V, ty: Ty) Error!Value {
+pub fn result(l: *Lower, qt: QualType, x: V, ty: Ty) Error!Value {
     return l.convert(.{ .v = x }, .{ .int = .{ .ty = ty, .bits = @intCast(ty.bits()), .signed = false } }, l.repOf(qt));
 }
 

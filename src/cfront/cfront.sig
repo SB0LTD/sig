@@ -473,7 +473,7 @@ const without_effect = [_][]const u8{
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
     "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", 
-    "ms-compatibility", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
+    "ms-compatibility", "msc-version=", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
     "char8_t",       "coroutines",      "gnu-keywords",  "gnu-inline-asm", "asm",         "integrated-",  "verbose-asm", "temp-file",
     "reorder-",      "align-",          "gcse",          "ipa-",          "code-hoisting", "schedule-",   "cse-",        "caller-saves",
     "peephole",      "ivopts",          "web",           "split-",        "move-",        "partial-",     "prefetch-",   "crossjumping",
@@ -2588,6 +2588,31 @@ test "C: functions of other files are copied with -flto" {
         // And damaged ones are an error.
         list.items[30] ^= 1;
         try testing.expectError(error.Failed, testCompileWith(&c, user, .c, &.{ "-O2", "-S" }, list.items));
+    }
+}
+
+test "C for Visual C++: the functions it knows itself" {
+    const source =
+        \\long _InterlockedExchangeAdd(long volatile *, long);
+        \\void *_InterlockedCompareExchangePointer(void *volatile *, void *, void *);
+        \\unsigned char _BitScanReverse(unsigned long *, unsigned long);
+        \\unsigned char _interlockedbittestandset(long volatile *, long);
+        \\unsigned int _rotl(unsigned int, int);
+        \\void _ReadWriteBarrier(void);
+        \\long add(long volatile *p) { return _InterlockedExchangeAdd(p, 3) + _InterlockedIncrement(p) + _InterlockedOr(p, 8); }
+        \\void *swap(void *volatile *p, void *a, void *b) { return _InterlockedCompareExchangePointer(p, a, b); }
+        \\unsigned long high(unsigned long x) { unsigned long n; return _BitScanReverse(&n, x) ? n : 32; }
+        \\int lock(long volatile *p) { _ReadWriteBarrier(); return _interlockedbittestandset(p, 40); }
+        \\unsigned turn(unsigned x) { return _rotl(x, 5); }
+        \\
+    ;
+    for ([_][]const u8{ "x86_64-windows-msvc", "x86-windows-msvc", "aarch64-windows-msvc" }) |triple| {
+        errdefer std.debug.print("for {s}\n", .{triple});
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-O2", "-S" });
+        try testing.expect(std.mem.find(u8, text, "Interlocked") == null);
+        try testing.expect(std.mem.find(u8, text, "interlockedbit") == null and std.mem.find(u8, text, "BitScan") == null and std.mem.find(u8, text, "Barrier") == null);
     }
 }
 

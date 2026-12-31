@@ -1605,7 +1605,7 @@ fn floatBit(loc: Loc) u32 {
     const n = if (loc.n >= 32) (loc.n - 32) / 2 else loc.n;
     return @as(u32, 1) << @intCast(n);
 }
-fn touch(l: *Lower, loc: u32) void {
+pub fn touch(l: *Lower, loc: u32) void {
     const x: Loc = @bitCast(loc);
     switch (x.kind) {
         .gp => l.touched_gp |= @as(u32, 1) << @intCast(x.n),
