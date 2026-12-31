@@ -232,6 +232,8 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
         if (s.o.objc) s.o.exceptions = on;
     } else if (eql(u8, name, "blocks")) {
         s.o.blocks = on;
+    } else if (eql(u8, name, "ms-extensions")) {
+        s.o.ms_extensions = on;
     } else if (eql(u8, name, "access-control")) {
         s.o.access_control = on;
     } else if (eql(u8, name, "rtti")) {

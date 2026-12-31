@@ -3194,6 +3194,10 @@ fn lvalFor(l: *Lower, node: Node.Index, used: bool) Error!LVal {
         .generic_expr => |x| return l.lvalFor(x.chosen, used),
         .generic_association_expr => |x| return l.lvalFor(x.expr, used),
         .generic_default_expr => |x| return l.lvalFor(x.expr, used),
+        .builtin_choose_expr => |x| {
+            const c = l.tree.value_map.get(x.cond) orelse return l.no(node, "this condition");
+            return l.lvalFor(if (c.toBool(l.comp)) x.then_expr else x.else_expr, used);
+        },
         .decl_ref_expr => |x| return .{ .ref = try l.declRef(node, x.decl), .qt = qt },
         .deref_expr => |x| return .{ .ref = .{ .p = (try l.expr(x.operand)).v }, .qt = qt },
         .member_access_expr => |x| {

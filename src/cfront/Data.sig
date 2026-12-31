@@ -277,6 +277,10 @@ fn place(m: *Module, node: Node.Index) Error!?Address {
         .generic_expr => |x| return place(m, x.chosen),
         .generic_association_expr => |x| return place(m, x.expr),
         .generic_default_expr => |x| return place(m, x.expr),
+        .builtin_choose_expr => |x| {
+            const c = m.tree.value_map.get(x.cond) orelse return null;
+            return place(m, if (c.toBool(m.comp)) x.then_expr else x.else_expr);
+        },
         .decl_ref_expr => |x| switch (x.decl.get(m.tree)) {
             .function => return named(m, (try m.globalOf(x.decl)) orelse return null),
             .variable => |v| {

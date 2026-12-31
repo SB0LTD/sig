@@ -3314,7 +3314,7 @@ pub fn isLvalExtra(tree: *const Tree, node: Node.Index, is_const: *bool) bool {
             }
             return true;
         },
-        .paren_expr => |un| {
+        .paren_expr, .real_expr, .imag_expr => |un| {
             return tree.isLvalExtra(un.operand, is_const);
         },
         .builtin_choose_expr => |conditional| {

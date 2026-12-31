@@ -7262,6 +7262,15 @@ pub const Result = struct {
         }
     }
 
+    /// The operand of `__real__` and `__imag__`: a part of a complex variable is a variable too.
+    fn partConversion(res: *Result, p: *Parser) Error!void {
+        if (p.tree.isLval(res.node)) {
+            const kind = res.qt.scalarKind(p.comp);
+            if (kind.isArithmetic() and !kind.isReal()) return;
+        }
+        return res.lvalConversion(p);
+    }
+
     fn castToBool(res: *Result, p: *Parser, bool_qt: QualType, tok: TokenIndex) Error!void {
         if (res.qt.isInvalid()) return;
         std.debug.assert(!bool_qt.isInvalid());
@@ -8849,6 +8858,8 @@ fn builtinChooseExpr(p: *Parser) Error!Result {
         try p.err(cond_tok, .builtin_choose_cond, .{});
         return error.ParsingFailed;
     }
+    // What it is asks for the value later.
+    try cond.putValue(p);
 
     _ = try p.expectToken(.comma);
 
@@ -9490,7 +9501,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
             p.tok_i += 1;
 
             var operand = try p.expectResult(try p.unExpr(eval));
-            try operand.lvalConversion(p);
+            try operand.partConversion(p);
             if (operand.qt.isInvalid()) return operand;
 
             const scalar_kind = operand.qt.scalarKind(p.comp);
@@ -9520,7 +9531,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
             p.tok_i += 1;
 
             var operand = try p.expectResult(try p.unExpr(eval));
-            try operand.lvalConversion(p);
+            try operand.partConversion(p);
             if (operand.qt.isInvalid()) return operand;
             if (!operand.qt.isInt(p.comp) and !operand.qt.isFloat(p.comp)) {
                 try p.err(real_tok, .invalid_real, .{operand.qt});
