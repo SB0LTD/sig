@@ -1428,6 +1428,20 @@ pub const panic: type = p: {
     };
 };
 
+/// What `__emutls_get_address` wants to know about a thread-local variable, on systems without
+/// another way: the compiler calls that function wherever such a variable is used. `first` is what
+/// it holds when a thread begins.
+pub fn emulatedTls(comptime first: *const anyopaque, comptime size: usize, comptime alignment: usize) *anyopaque {
+    return &struct {
+        var about: extern struct { size: usize, alignment: usize, number: usize, first: *const anyopaque } = .{
+            .size = size,
+            .alignment = alignment,
+            .number = 0,
+            .first = first,
+        };
+    }.about;
+}
+
 pub noinline fn returnError() void {
     @branchHint(.unlikely);
     @setRuntimeSafety(false);

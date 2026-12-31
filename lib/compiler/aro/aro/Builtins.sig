@@ -43,6 +43,24 @@ const wasm = @import("Builtins/wasm.sig").with(BuiltinTarget);
 const x86_64 = @import("Builtins/x86_64.sig").with(BuiltinTarget);
 const x86 = @import("Builtins/x86.sig").with(BuiltinTarget);
 const xcore = @import("Builtins/xcore.sig").with(BuiltinBase);
+/// What the headers of Clang name and the table of x86, which is made from an older one, has not.
+const x86_more = struct {
+    pub const Tag = enum {
+        __builtin_ia32_bmacor16x16x16_v16hi,
+        __builtin_ia32_bmacor16x16x16_v32hi,
+        __builtin_ia32_bmacxor16x16x16_v16hi,
+        __builtin_ia32_bmacxor16x16x16_v32hi,
+    };
+    pub const data = [_]BuiltinTarget{
+        .{ .param_str = "V16sV16sV16sV16s", .features = "avx512bmm,avx512vl", .attributes = .{ .@"const" = true } },
+        .{ .param_str = "V32sV32sV32sV32s", .features = "avx512bmm", .attributes = .{ .@"const" = true } },
+        .{ .param_str = "V16sV16sV16sV16s", .features = "avx512bmm,avx512vl", .attributes = .{ .@"const" = true } },
+        .{ .param_str = "V32sV32sV32sV32s", .features = "avx512bmm", .attributes = .{ .@"const" = true } },
+    };
+    fn tagFromName(name: []const u8) ?x86_more.Tag {
+        return std.meta.stringToEnum(x86_more.Tag, name);
+    }
+};
 
 pub const Tag = union(enum) {
     aarch64: aarch64.Tag,
@@ -62,6 +80,7 @@ pub const Tag = union(enum) {
     wasm: wasm.Tag,
     x86_64: x86_64.Tag,
     x86: x86.Tag,
+    x86_more: x86_more.Tag,
     xcore: xcore.Tag,
 };
 
@@ -359,8 +378,12 @@ pub fn fromName(comp: *Compilation, name: []const u8) ?FromName {
         .x86_64 => {
             if (fromNameExtra(name, .x86_64)) |found| return found;
             if (fromNameExtra(name, .x86)) |found| return found;
+            if (fromNameExtra(name, .x86_more)) |found| return found;
         },
-        .x86 => if (fromNameExtra(name, .x86)) |found| return found,
+        .x86 => {
+            if (fromNameExtra(name, .x86)) |found| return found;
+            if (fromNameExtra(name, .x86_more)) |found| return found;
+        },
         else => {},
     }
     return null;
@@ -391,7 +414,7 @@ test "all builtins" {
                 while (it.next()) |_| {}
             }
             if (@hasField(@TypeOf(builtin), "features")) {
-                const corrected_name = comptime if (std.mem.eql(u8, list_name, "x86_64")) "x86" else if (std.mem.eql(u8, list_name, "neon")) "aarch64" else list_name;
+                const corrected_name = comptime if (std.mem.startsWith(u8, list_name, "x86_")) "x86" else if (std.mem.eql(u8, list_name, "neon")) "aarch64" else list_name;
                 const features = &@field(std.Target, corrected_name).all_features;
 
                 const feature_string = builtin.features orelse continue;

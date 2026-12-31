@@ -7,9 +7,11 @@
 //! somebody else may have compiled through $t9 all the same, because those want it there.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -108,11 +110,16 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: the linker {t} is not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
     if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
-    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, mod, func.ty, &out);
+        return out;
+    }
     return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: not supported: {s}", .{front.why});
 }
 
@@ -578,7 +585,7 @@ const Job = struct {
         const halves: ir.Halves = if (abi.wide) .{} else try halvesOf(&b, abi);
         if (!abi.wide) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        try opt.optimize(&f, &s, .{ .bytes = 0, .off = front.passesOff(zcu.comp) });
         if (!abi.wide) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);
@@ -667,11 +674,12 @@ const Job = struct {
             .varargs = if (!zcu.typeToFunc(cx.fn_type).?.is_var_args) .no else if (abi.wide) .above else .home,
             .gp = if (!pic) .none else if (abi.wide) .kept else .lost,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, j.func.owner_nav, f.places, &sink, syms, texts, cc == .naked);
+        j.out.* = try finish(cx, j.func.owner_nav, &f, &sink, syms, texts, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -1004,11 +1012,11 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
-fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.Place, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, func: *const ir.Func, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     // As much as it can be: a branch around a long jump is the most.
     var most: usize = 0;
@@ -1078,20 +1086,15 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
                     .self => .{ .nav = self },
                 }, x.off + @as(i64, if (x.target == .self) r.at else 0));
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(mips.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -1101,7 +1104,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

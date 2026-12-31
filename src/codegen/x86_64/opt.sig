@@ -15,6 +15,7 @@ const Lower = @import("Lower.sig");
 const abi = @import("abi.sig");
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
+const debug_places = @import("../debug_places.sig");
 const bits = @import("bits.sig");
 const Register = bits.Register;
 
@@ -36,10 +37,15 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
         .mod = cg.mod,
         .target = cg.target,
         .fn_type = cg.fn_type,
+        .follows = cg.mod.optimize_mode != .debug,
         .can = .{
             .wide = cg.hasFeature(.avx2),
             .mul32 = cg.hasFeature(.sse4_1),
             .small = cg.hasFeature(.avx2),
+            .masks = true,
+            .eq64 = cg.hasFeature(.sse4_1),
+            .cmp64 = cg.hasFeature(.sse4_2),
+            .ends = cg.hasFeature(.sse4_1),
             .round = cg.hasFeature(.sse4_1),
             .fma = cg.hasFeature(.fma),
             .clz = cg.hasFeature(.lzcnt),
@@ -62,7 +68,7 @@ fn traceReg() Register {
 
 /// Whether `cg`'s function has been generated.
 pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues) std.mem.Allocator.Error!bool {
-    if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, cg.air.instructions.len)) return false;
+    if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, &cg.air)) return false;
     var cx = context(cg, call_info);
     cx.func = func;
     return front.drive(&cx, func, Job{ .cg = cg, .cx = &cx, .func = func, .call_info = call_info });
@@ -258,13 +264,20 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     var b = try front.start(cx, &s, &f, insts);
     const cc = b.cc;
     if (cg.pt.zcu.inliner) |*in| try in.run(&b, func.owner_nav, &s);
+    const branches = cg.mod.branches();
     try opt.optimize(&f, &s, .{
         .bytes = if (cg.mod.optimize_mode == .small) 0 else if (cg.hasFeature(.avx2)) 32 else 16,
         .mul32 = cg.hasFeature(.sse4_1),
         .small = cg.hasFeature(.avx2),
-        .tables = true,
+        // Jumps through tables would need marks at their targets too.
+        .tables = !branches.landing,
         .masks = true,
         .cmp64 = cg.hasFeature(.sse4_2),
+        .unaligned = true,
+        .widen = true,
+        .dot = true,
+        .fma = cg.hasFeature(.fma),
+        .off = front.passesOff(cg.pt.zcu.comp),
     });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
@@ -285,7 +298,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
             .bmi = cg.hasFeature(.bmi),
         },
         .in_align = @intCast(call_info.stack_align.toByteUnits().?),
-        .call_align = b.call_align,
+        .call_align = b.callAlign(),
+        .landing = branches.landing,
     };
     front.why = "selection";
     try opt.select.run(&f, &s, conf.feat);
@@ -305,13 +319,16 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .fix = try s.take(Sink.Fix, 2 * @as(usize, f.nb) + entries + 8),
         .avx = avx,
         .avx2 = cg.hasFeature(.avx2),
-        .addresses = !cg.pt.zcu.comp.config.pic and cg.target.ofmt == .elf,
+        .addresses = !cg.pt.zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large,
         .first_entry = cg.mir_table.items.len,
         .line = .{ .line = func.rbrace_line, .column = func.rbrace_column },
         .saves = if (saved_sse == 0) null else .{ .regs = lostLow(&f), .exits = try s.take(Mir.Inst.Index, f.nb) },
     };
+    defer sink.points.deinit(cg.gpa);
     _ = try emit.run(&f, &s, conf, &r, &sink);
     try sink.patch();
+    // The last thing that can fail.
+    if (b.follow) cg.mir_places = try debug_places.collect(cg.gpa, cg.pt.zcu, &f, b.vars[0..b.nvar], sink.points.items);
 }
 
 /// Machine instructions to Mir.
@@ -339,6 +356,8 @@ const Sink = struct {
         n: usize = 0,
     },
     scope: u32 = 0,
+    /// Those of `ir.Func.vars`. They are no instructions: these are the same without them.
+    points: std.ArrayList(debug_places.Places.Point) = .empty,
 
     const Fix = struct { inst: Mir.Inst.Index, to: B };
     const Tag = Mir.Inst.FixedTag;
@@ -441,6 +460,7 @@ const Sink = struct {
     pub fn begin(s: *Sink, fr: emit.Frame) !void {
         const cg = s.cg;
         s.frame = fr;
+        if (cg.mod.branches().landing) try cg.asmOpOnly(.{ ._64, .endbr });
         try cg.asmRegister(.{ ._, .push }, .rbp);
         try cg.asmPseudoImmediate(.pseudo_cfi_adjust_cfa_offset_i_s, .s(8));
         try cg.asmPseudoRegisterImmediate(.pseudo_cfi_rel_offset_ri_s, .rbp, .s(0));
@@ -462,6 +482,9 @@ const Sink = struct {
     }
     pub fn label(s: *Sink, b: B) !void {
         s.labels[b] = @intCast(s.cg.mir_instructions.len);
+    }
+    pub fn point(s: *Sink, _: u32, less: bool) !void {
+        try s.points.append(s.cg.gpa, .{ .at = @intCast(s.cg.mir_instructions.len), .less = less });
     }
     fn jump(s: *Sink, i: Mir.Inst.Index, to: B) !void {
         if (s.nfix == s.fix.len) return error.NoSpace;
@@ -542,7 +565,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -564,6 +587,7 @@ const Sink = struct {
                     else => try cg.asmRegisterRegister(tag, r(m.d, ty), .cl),
                 }
             },
+            .ror => try cg.asmRegisterImmediate(.{ ._r, .ro }, r(m.d, ty), .u(@intCast(m.b.imm))),
             .shlx => try cg.asmRegisterRegisterRegister(.{ ._lx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .shrx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .sarx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sa }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
@@ -631,7 +655,10 @@ const Sink = struct {
                 .cas16 => try cg.asmMemory(.{ .@"lock _16b", .cmpxchg }, .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .xword } } }),
                 .count => {
                     const counters = r(opt.regalloc.scratch_gp, .i64);
-                    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{ .base = .{ .extern_func = try cg.addString(coverage.counters_name) } });
+                    try cg.asmRegisterMemory(.{ ._, .lea }, counters, if (cg.pt.zcu.coverage.counters) |x|
+                        .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }
+                    else
+                        .{ .base = .{ .extern_func = try cg.addString(coverage.counters_name) } });
                     // `Emit` adds the number of the function's first one.
                     const nr = cg.mir_coverage.items.len;
                     try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
@@ -641,10 +668,24 @@ const Sink = struct {
                     }, .u(1));
                 },
                 .guard => try cg.asmRegisterMemory(.{ ._, .mov }, .rax, switch (stack_protector.guard(cg.target)) {
-                    .thread => |offset| .{ .base = .{ .reg = .fs }, .mod = .{ .rm = .{ .size = .qword, .disp = offset } } },
+                    .thread => |offset| .{ .base = .{ .reg = if (cg.mod.code_model == .kernel) .gs else .fs }, .mod = .{ .rm = .{ .size = .qword, .disp = offset } } },
                     .symbol => |name| .{ .base = .{ .extern_func = try cg.addString(name) }, .mod = .{ .rm = .{ .size = .qword } } },
                 }),
                 .pause => try cg.asmOpOnly(.{ ._, .pause }),
+                .prefetch => |how| {
+                    const at: bits.Memory = .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .byte } } };
+                    if (how.write and how.locality <= 2 and cg.hasFeature(.prefetchwt1))
+                        try cg.asmMemory(.{ ._wt1, .prefetch }, at)
+                    else if (how.write and cg.hasFeature(.prfchw))
+                        try cg.asmMemory(.{ ._w, .prefetch }, at)
+                    else
+                        try cg.asmMemory(.{ switch (how.locality) {
+                            0 => ._nta,
+                            1 => ._t2,
+                            2 => ._t1,
+                            3 => ._t0,
+                        }, .prefetch }, at);
+                },
                 .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
@@ -688,6 +729,9 @@ const Sink = struct {
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(16));
             },
             .ud2 => try cg.asmOpOnly(.{ ._2, .ud }),
+            .endbr => try cg.asmOpOnly(.{ ._64, .endbr }),
+            // Only C has these.
+            .bytes => return error.Unsupported,
             .fmov => try cg.asmRegisterRegister(if (s.avx) .{ .v_ps, .mova } else .{ ._ps, .mova }, r(m.d, ty), r(m.b.reg, ty)),
             .fload => try cg.asmRegisterMemory(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), r(m.d, ty), mem(m.b.mem, ty)),
             .fstore => try cg.asmMemoryRegister(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), mem(m.b.mem, ty), r(m.a, ty)),
@@ -715,7 +759,13 @@ const Sink = struct {
                 try cg.asmRegisterRegisterRegisterImmediate(s.fl(.round, ty), r(m.d, ty), r(m.b.reg, ty), r(m.b.reg, ty), .u(@intCast(m.imm)))
             else
                 try cg.asmRegisterRegisterImmediate(s.fl(.round, ty), r(m.d, ty), r(m.b.reg, ty), .u(@intCast(m.imm))),
-            .fma213 => try cg.asmRegisterRegisterRegister(s.fl(.fmadd213, ty), r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
+            .fma213 => try cg.asmRegisterRegisterRegister(switch (m.imm) {
+                0 => s.fl(.fmadd213, ty),
+                1 => s.fl(.fnmadd213, ty),
+                2 => s.fl(.fmsub213, ty),
+                3 => s.fl(.fnmsub213, ty),
+                else => return error.Unsupported,
+            }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .fcmp => try s.rx(s.fl(.ucomi, ty), r(m.a, ty), m.b, ty),
             .cvt_int_float => {
                 const x = r(m.b.reg, m.from);
@@ -732,6 +782,7 @@ const Sink = struct {
             .vadd => try s.three(s.ints(.add, ty), &m),
             .vsub => try s.three(s.ints(.sub, ty), &m),
             .vmul => try s.three(s.ints(.mull, ty), &m),
+            .vpairs => try s.three(s.ints(.maddw, ty), &m),
             .vand => try s.three(if (s.avx) .{ .vp_, .@"and" } else .{ .p_, .@"and" }, &m),
             .vor => try s.three(if (s.avx) .{ .vp_, .@"or" } else .{ .p_, .@"or" }, &m),
             .vxor => try s.three(if (s.avx) .{ .vp_, .xor } else .{ .p_, .xor }, &m),
@@ -741,6 +792,22 @@ const Sink = struct {
             .vmaxu => try s.three(s.ints(.maxu, ty), &m),
             .vcmpeq => try s.three(s.ints(.cmpeq, ty), &m),
             .vcmpgt => try s.three(s.ints(.cmpgt, ty), &m),
+            .lengthen => {
+                const d = r(m.d, ty);
+                const x = r(m.b.reg, .v4i32);
+                const tag: Tag = switch (m.from) {
+                    .i8 => if (m.imm != 0) s.ints(.movsxb, ty) else s.ints(.movzxb, ty),
+                    .i16 => if (m.imm != 0) s.ints(.movsxw, ty) else s.ints(.movzxw, ty),
+                    .i32 => if (m.imm != 0) s.ints(.movsxd, ty) else s.ints(.movzxd, ty),
+                    else => return error.Unsupported,
+                };
+                try cg.asmRegisterRegister(tag, d, x);
+            },
+            .unpack => try s.three(if (s.avx) return error.Unsupported else switch (ty.elem()) {
+                .i8 => .{ .p_, .unpcklbw },
+                .i16 => .{ .p_, .unpcklwd },
+                else => .{ .p_, .unpckldq },
+            }, &m),
             .vandn => try s.three(if (s.avx) .{ .vp_, .andn } else .{ .p_, .andn }, &m),
             .vcmp => {
                 const by: bits.Immediate = .u(@intCast(m.imm));
@@ -749,6 +816,17 @@ const Sink = struct {
                 else
                     try cg.asmRegisterRegisterImmediate(s.fl(.cmp, ty), r(m.d, ty), r(m.b.reg, ty), by);
             },
+            .vbits => {
+                const d = r(m.d, .i32);
+                const a = r(m.a, m.from);
+                switch (m.from.elem()) {
+                    .i8 => try cg.asmRegisterRegister(if (s.avx) .{ .vp_b, .movmsk } else .{ .p_b, .movmsk }, d, a),
+                    .i32, .f32 => try cg.asmRegisterRegister(if (s.avx) .{ .v_ps, .movmsk } else .{ ._ps, .movmsk }, d, a),
+                    .i64, .f64 => try cg.asmRegisterRegister(if (s.avx) .{ .v_pd, .movmsk } else .{ ._pd, .movmsk }, d, a),
+                    else => return error.Unsupported,
+                }
+            },
+            .vpack => try s.three(if (s.avx) .{ .vp_b, .ackssw } else .{ .p_b, .ackssw }, &m),
             .vblend => try cg.asmRegisterRegisterRegisterRegister(.{ .vp_b, .blendv }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty), r(@intCast(m.imm), ty)),
             .splat => {
                 const x = r(m.b.reg, .v4f32);

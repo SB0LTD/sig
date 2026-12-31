@@ -89,7 +89,6 @@ pub const LNS = struct {
 };
 
 pub const LNE = struct {
-    pub const padding = 0x00;
     pub const end_sequence = 0x01;
     pub const set_address = 0x02;
     pub const define_file = 0x03;
@@ -98,6 +97,9 @@ pub const LNE = struct {
     pub const hi_user = 0xff;
 
     // Sig extensions
+    /// Does nothing. It has to be in the range of the vendors: gdb gives up on a whole line table at
+    /// the first operation that it does not know and that is not one of theirs.
+    pub const ZIG_padding = 0xeb;
     pub const ZIG_set_decl_ref = 0xec;
     pub const ZIG_set_source_decl_ref = 0xed;
     pub const ZIG_set_decl = 0xee;

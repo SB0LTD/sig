@@ -9,14 +9,49 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return &all_features;
 }
 
-/// Whether a program finds its thread-local variables at fixed offsets from the thread pointer.
-/// Shared libraries do not: the linker reports that.
+/// Whether a program finds its own thread-local variables at fixed offsets from the thread pointer.
+/// For others see `hasTlsDescriptor`.
 pub fn hasLocalExecTls(target: *const std.Target) bool {
     return switch (target.ofmt) {
-        .elf => target.os.tag == .linux,
+        .elf => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd => !target_util.useEmulatedTls(target),
+            else => false,
+        },
         else => target.os.tag == .sb0,
     };
 }
+
+/// The offset of a thread-local variable that may be in a shared library: `tlsDescriptorCode`.
+pub fn hasTlsDescriptor(zcu: *const Zcu, nav: InternPool.Nav.Index) bool {
+    const target = zcu.getTarget();
+    if (target.ofmt != .elf or !hasLocalExecTls(target)) return false;
+    const config = &zcu.comp.config;
+    return (config.pic and config.output_mode != .Exe) or zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) != null;
+}
+
+/// The address of a thread-local variable in the general register `d`. The function that its
+/// descriptor names keeps all registers but x0, x1 and the link register, which are saved here.
+/// Linkers replace the four instructions with relocations when they know the offset: these have to
+/// use the registers they use.
+pub fn tlsDescriptorCode(d: u5) [13]u32 {
+    return .{
+        0xa9be_07e0, // stp x0, x1, [sp, #-32]!
+        0xf900_0bfe, // str x30, [sp, #16]
+        0x9000_0000, // adrp x0, :tlsdesc:
+        0xf940_0001, // ldr x1, [x0, #:tlsdesc_lo12:]
+        0x9100_0000, // add x0, x0, #:tlsdesc_lo12:
+        0xd63f_0020, // blr x1
+        0xd53b_d041, // mrs x1, tpidr_el0
+        0x8b01_0000, // add x0, x0, x1
+        0xf900_0fe0, // str x0, [sp, #24]
+        0xf940_0bfe, // ldr x30, [sp, #16]
+        0xa940_07e0, // ldp x0, x1, [sp]
+        0xf940_0fe0 | @as(u32, d), // ldr d, [sp, #24]
+        0x9100_83ff, // add sp, sp, #32
+    };
+}
+/// The instructions of `tlsDescriptorCode` with relocations: from the first to before the second.
+pub const tls_descriptor_relocs = [2]usize{ 2, 6 };
 
 /// Thread-local variables of the program itself work.
 pub fn hasThreadLocal(target: *const std.Target) bool {
@@ -38,12 +73,20 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
     const mod = zcu.navFileScope(nav).mod.?;
-    return mod.sanitize_thread or @import("opt.sig").Inliner.usable(mod);
+    return mod.sanitize_thread or zcu.coverage.guards != null or @import("opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
     var set = all_features;
     for ([_]Air.Legalize.Feature{
         .expand_loop_switch_br,
+        .expand_vector_splat,
+        .scalarize_cmp_vector,
+        .scalarize_cmp_vector_optimized,
+        .scalarize_select,
+        .scalarize_shr,
+        .scalarize_shr_exact,
+        .scalarize_shl,
+        .scalarize_shl_exact,
         .scalarize_bit_cast_array,
         .scalarize_bit_cast_padded_elems,
         .scalarize_add,
@@ -73,10 +116,17 @@ pub const vector_features: *const Air.Legalize.Features = features: {
         .scalarize_reduce,
         .scalarize_reduce_optimized,
         .scalarize_mul_add,
+        .scalarize_add_safe,
+        .scalarize_sub_safe,
     }) |x| set.remove(x);
+    // The optimizer knows the check and the call by themselves.
+    set.insert(.expand_add_safe);
+    set.insert(.expand_sub_safe);
     const final = set;
     break :features &final;
 };
+
+const checks: Air.Legalize.Features = .initMany(&.{ .expand_add_safe, .expand_sub_safe });
 
 const all_features: Air.Legalize.Features = .initMany(&.{
     .expand_loop_switch_br,
@@ -226,18 +276,33 @@ pub fn generate(
     const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
     const func_type = ip.indexToKey(func.ty).func_type;
     assert(liveness.* == null);
+    {
+        const mod = zcu.navFileScope(func.owner_nav).mod.?;
+        if (@import("code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what|
+            return zcu.codegenFail(func.owner_nav, "{s} is not supported", .{what});
+        if (@import("shell.sig").refusal(zcu, &mod.resolved_target.result, func.ty)) |what|
+            return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{what});
+    }
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
     const air = air: {
         if (!Zcu.have_optimizer) break :air whole;
-        if (!keepsVectors(zcu, func.owner_nav)) break :air whole;
         const opt = @import("aarch64/opt.sig");
+        const front = @import("opt.sig");
+        const jumps = front.mustJump(whole);
+        if (!keepsVectors(zcu, func.owner_nav)) {
+            if (!jumps) break :air whole;
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &checks);
+            if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+            return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+        }
         if (try opt.generate(pt, func_index, whole)) |mir| return mir;
         split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
         try split.?.legalize(pt, &all_features);
         // Nothing was a vector: it would be refused again.
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
-        const front = @import("opt.sig");
+        if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
             return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;
@@ -423,6 +488,8 @@ pub fn generate(
     // The arguments are not in these registers.
     if (isel.counts) try isel.coveragePoint(.ip0, .ip1);
     if (guarded) try isel.saveStackGuard();
+    // The body is written from its end.
+    if (func_type.cc == .naked and mod.branches().landing) try isel.emit(.hint(34)); // bti c
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
     // its own body (typically inline asm), with no register saves, no stack
@@ -468,6 +535,7 @@ pub fn generate(
 
 test {
     _ = Assemble;
+    _ = @import("aarch64/far.sig");
     _ = @import("aarch64/assembler.sig");
 }
 
@@ -477,6 +545,7 @@ const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const stack_protector = @import("stack_protector.sig");
 const std = @import("std");
+const target_util = @import("../target.sig");
 const tracking_log = std.log.scoped(.tracking);
 const Type = @import("../Type.sig");
 const Zcu = @import("../Zcu.sig");

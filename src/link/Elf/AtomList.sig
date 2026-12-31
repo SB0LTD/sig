@@ -89,9 +89,10 @@ pub fn allocate(list: *AtomList, elf_file: *Elf) !void {
     list.dirty = false;
 }
 
-pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype, elf_file: *Elf) !void {
+pub const Undefs = std.array_hash_map.Auto(Elf.SymbolResolver.Index, std.ArrayList(Elf.Ref));
+
+pub fn write(list: *const AtomList, buffer: *std.Io.Writer.Allocating, undefs: *Undefs, elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
-    const gpa = comp.gpa;
     const io = comp.io;
     const osec = elf_file.sections.items(.shdr)[list.output_section_index];
     assert(osec.type != .NOBITS);
@@ -102,6 +103,12 @@ pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype,
     const list_size = math.cast(usize, list.size) orelse return error.Overflow;
     try buffer.writer.splatByteAll(0, list_size);
 
+    if (!osec.flags.shf.ALLOC) {
+        defer buffer.clearRetainingCapacity();
+        try list.writeNonAlloc(buffer.written(), undefs, elf_file);
+        return elf_file.base.file.?.writePositionalAll(io, buffer.written(), list.offset(elf_file));
+    }
+
     for (list.atoms.keys()) |ref| {
         const atom_ptr = elf_file.atom(ref).?;
         assert(atom_ptr.alive);
@@ -111,22 +118,102 @@ pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype,
 
         log.debug("  atom({f}) at 0x{x}", .{ ref, list.offset(elf_file) + off });
 
-        const object = atom_ptr.file(elf_file).?.object;
         // A linker script can put zero-initialized data between other data.
         if (atom_ptr.inputShdr(elf_file).type == .NOBITS) continue;
-        const code = try object.codeDecompressAlloc(elf_file, ref.index);
-        defer gpa.free(code);
         const out_code = buffer.written()[off..][0..size];
-        @memcpy(out_code, code);
-
-        if (!osec.flags.shf.ALLOC)
-            try atom_ptr.resolveRelocsNonAlloc(elf_file, out_code, undefs)
-        else
-            try atom_ptr.resolveRelocsAlloc(elf_file, out_code);
+        try copyCode(ref, out_code, elf_file);
+        try atom_ptr.resolveRelocsAlloc(elf_file, out_code);
     }
 
     try elf_file.base.file.?.writePositionalAll(io, buffer.written(), list.offset(elf_file));
     buffer.clearRetainingCapacity();
+}
+
+fn copyCode(ref: Elf.Ref, out: []u8, elf_file: *Elf) !void {
+    const object = elf_file.file(ref.file).?.object;
+    const code = try object.codeDecompressAlloc(elf_file, ref.index);
+    defer elf_file.base.comp.gpa.free(code);
+    @memcpy(out, code);
+}
+
+fn writeNonAllocAtom(ref: Elf.Ref, out: []u8, undefs: *Undefs, elf_file: *Elf) !void {
+    try copyCode(ref, out, elf_file);
+    try elf_file.atom(ref).?.resolveRelocsNonAlloc(elf_file, out, undefs);
+}
+
+/// Several atoms of a section that is not loaded, mostly debug information. Their relocations have no
+/// effect outside of their own bytes, so the parts are written at the same time.
+const Part = struct {
+    atoms: []const Elf.Ref,
+    undefs: Undefs = .empty,
+    err: ?anyerror = null,
+
+    /// Bytes for which another task is worth it.
+    const min_size = 1024 * 1024;
+
+    fn run(part: *Part, list: *const AtomList, out: []u8, elf_file: *Elf) void {
+        for (part.atoms) |ref| {
+            const atom_ptr = elf_file.atom(ref).?;
+            assert(atom_ptr.alive);
+            // A linker script can put zero-initialized data between other data.
+            if (atom_ptr.inputShdr(elf_file).type == .NOBITS) continue;
+            const off: usize = @intCast(atom_ptr.value - list.value);
+            const size: usize = @intCast(atom_ptr.size);
+            writeNonAllocAtom(ref, out[off..][0..size], &part.undefs, elf_file) catch |err| switch (err) {
+                // The message is there already; the others may have more to say.
+                error.RelocFailure => part.err = err,
+                else => {
+                    part.err = err;
+                    return;
+                },
+            };
+        }
+    }
+};
+
+/// `out` is the space of the whole list, which fits into memory.
+fn writeNonAlloc(list: *const AtomList, out: []u8, undefs: *Undefs, elf_file: *Elf) !void {
+    const comp = elf_file.base.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+
+    var parts: std.ArrayList(Part) = .empty;
+    defer {
+        for (parts.items) |*part| {
+            for (part.undefs.values()) |*refs| refs.deinit(gpa);
+            part.undefs.deinit(gpa);
+        }
+        parts.deinit(gpa);
+    }
+    const refs = list.atoms.keys();
+    var first: usize = 0;
+    var part_size: u64 = 0;
+    for (refs, 1..) |ref, end| {
+        part_size += elf_file.atom(ref).?.size;
+        if (part_size < Part.min_size and end < refs.len) continue;
+        try parts.append(gpa, .{ .atoms = refs[first..end] });
+        first = end;
+        part_size = 0;
+    }
+
+    var group: std.Io.Group = .init;
+    for (parts.items) |*part| group.async(io, Part.run, .{ part, list, out, elf_file });
+    try group.await(io);
+
+    // In the order of the atoms, so that messages do not depend on which task was faster.
+    var failure: ?anyerror = null;
+    for (parts.items) |*part| {
+        if (part.err) |err| {
+            if (err != error.RelocFailure) return err;
+            failure = err;
+        }
+        for (part.undefs.keys(), part.undefs.values()) |index, part_refs| {
+            const gop = try undefs.getOrPut(gpa, index);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.appendSlice(gpa, part_refs.items);
+        }
+    }
+    if (failure) |err| return err;
 }
 
 pub fn writeRelocatable(list: AtomList, allocator: Allocator, buffer: *std.ArrayList(u8), elf_file: *Elf) !void {

@@ -12,6 +12,9 @@ error_tracing: bool,
 valgrind: bool,
 sanitize_thread: bool,
 fuzz: bool,
+/// Without LLVM: arrays of codegen/coverage.sig.
+coverage_counters: bool,
+coverage_guards: bool,
 pic: bool,
 pie: bool,
 strip: bool,
@@ -297,6 +300,22 @@ pub fn append(opts: @This(), gpa: Allocator, buffer: *std.ArrayList(u8)) Allocat
         try buffer.appendSlice(gpa,
             \\pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later
             \\pub var fuzz_points: []const *const anyopaque = &.{}; // overwritten later, without LLVM
+            \\
+        );
+    }
+    // As long as the program needs them in the end.
+    if (opts.coverage_counters) {
+        const segment = if (target.ofmt == .macho) "__DATA," else "";
+        try buffer.print(gpa,
+            \\pub var coverage_counters: [1]u8 linksection("{s}__sancov_cntrs") = .{{0}};
+            \\pub var coverage_points: [1]*const anyopaque linksection("{s}__sancov_pcs1") = .{{&coverage_counters}};
+            \\
+        , .{ segment, segment });
+    }
+    if (opts.coverage_guards) {
+        try buffer.appendSlice(gpa,
+            \\pub var coverage_guards: [1]u32 = .{0};
+            \\pub var coverage_guard_count: usize = 0;
             \\
         );
     }

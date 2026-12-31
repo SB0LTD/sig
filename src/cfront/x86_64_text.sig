@@ -38,6 +38,9 @@ const Text = struct {
         if (t.m.format == .coff) try t.m.print(fmt, args);
     }
 
+    pub fn point(t: *Text, _: u32, less: bool) Error!void {
+        return t.l.point(less);
+    }
     pub fn guardBegin(t: *Text) Error!void {
         const x = t.l.pads orelse return error.Unsupported;
         return x.mark(t.m, t.number, false);
@@ -64,6 +67,7 @@ const Text = struct {
     pub fn begin(t: *Text, fr: emit.Frame) Error!void {
         t.frame = fr;
         const windows = t.m.format == .coff;
+        if (t.m.o.branches.landing) try t.p("\tendbr64\n", .{});
         try t.p("\tpushq %rbp\n", .{});
         try t.cfi("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n", .{});
         try t.seh("\t.seh_pushreg %rbp\n", .{});
@@ -80,10 +84,10 @@ const Text = struct {
         };
         const total = t.extra + fr.size;
         if (total != 0) {
-            if (!windows or total <= 4096) {
+            if (!(windows or t.m.o.probe) or total <= 4096) {
                 try t.p("\tsubq ${d}, %rsp\n", .{total});
             } else if (total <= 5 * 4096) {
-                // Windows gives the stack out page by page.
+                // Windows gives the stack out page by page, and elsewhere that is asked for.
                 for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
                 if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
             } else {
@@ -220,17 +224,87 @@ const Text = struct {
     pub fn inst(t: *Text, m: emit.M) Error!void {
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
         const ty = m.ty;
         t.open = switch (m.op) {
-            .jmp, .ret, .ud2 => false,
+            .jmp, .ret, .ud2, .jump_table, .jump_entry => false,
             else => true,
         };
         switch (m.op) {
-            // Nobody asks for tables or masks here (`Options`).
-            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
+            .jump_table => {
+                // Every entry is a jump of five bytes: nothing among the code that is no code, and
+                // nothing for the linker.
+                const to = gp(opt.regalloc.scratch_gp, .i64);
+                const at = gp(m.a, .i64);
+                try t.p("\tleaq 1f(%rip), {s}\n\tleaq ({s},{s},4), {s}\n\taddq {s}, {s}\n\tjmpq *{s}\n1:\n", .{ to, to, at, to, at, to, to });
+            },
+            .jump_entry => {
+                try t.p("\t.byte 0xe9\n\t.long ", .{});
+                try t.block(m.aux);
+                try t.p("-.-4\n", .{});
+            },
+            .vmins, .vmaxs => {
+                const least = m.op == .vmins;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminsb" else "pmaxsb",
+                    .i16 => if (least) "pminsw" else "pmaxsw",
+                    .i32 => if (least) "pminsd" else "pmaxsd",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vminu, .vmaxu => {
+                const least = m.op == .vminu;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminub" else "pmaxub",
+                    .i16 => if (least) "pminuw" else "pmaxuw",
+                    .i32 => if (least) "pminud" else "pmaxud",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vcmpeq => try t.ints("pcmpeq", &m),
+            .vcmpgt => try t.ints("pcmpgt", &m),
+            .lengthen => {
+                if (m.b != .reg) return error.Unsupported;
+                const name: []const u8 = switch (m.from) {
+                    .i8 => switch (ty.elem()) {
+                        .i16 => "bw",
+                        .i32 => "bd",
+                        else => "bq",
+                    },
+                    .i16 => if (ty.elem() == .i32) "wd" else "wq",
+                    .i32 => "dq",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}pmov{s}{s} {f}, {f}\n", .{ t.v(), if (m.imm != 0) "sx" else "zx", name, Reg{ .n = m.b.reg, .ty = .v4i32 }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .unpack => try t.three(switch (ty.elem()) {
+                .i8 => "punpcklbw",
+                .i16 => "punpcklwd",
+                else => "punpckldq",
+            }, &m, ty),
+            .vandn => try t.three("pandn", &m, ty),
+            .vcmp => {
+                if (m.b != .reg or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}cmp{s} ${d}, {f}", .{ t.v(), switch (ty) {
+                    .v2f64, .v4f64 => "pd",
+                    .v4f32, .v8f32 => "ps",
+                    else => return error.Unsupported,
+                }, m.imm, Reg{ .n = m.b.reg, .ty = ty } });
+                if (t.avx) try t.p(", {f}", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
+            .vblend => {
+                if (m.b != .reg or !t.avx) return error.Unsupported;
+                try t.p("\tvpblendvb {f}, {f}, {f}, {f}\n", .{ Reg{ .n = @intCast(m.imm), .ty = ty }, Reg{ .n = m.b.reg, .ty = ty }, Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .vbits => try t.p("\t{s}{s} {f}, {s}\n", .{ t.v(), switch (m.from.elem()) {
+                .i8 => "pmovmskb",
+                .i32, .f32 => "movmskps",
+                .i64, .f64 => "movmskpd",
+                else => return error.Unsupported,
+            }, Reg{ .n = m.a, .ty = m.from }, gp(m.d, .i32) }),
+            .vpack => try t.three("packsswb", &m, ty),
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;
@@ -253,8 +327,9 @@ const Text = struct {
             .lea => try t.sized("lea", m.b, m.d, if (ty == .i32) .i32 else .i64),
             .lea_sym => {
                 const s = &t.m.syms.items[m.aux];
+                const far = t.m.o.code_model == .medium or t.m.o.code_model == .large;
                 switch (s.kind) {
-                    .direct => try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
+                    .direct => if (far) try t.p("\tmovabsq ${s}, {s}\n", .{ s.text, gp(m.d, .i64) }) else try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
                     .indirect => try t.p("\tmovq {s}{s}(%rip), {s}\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL", gp(m.d, .i64) }),
                     .blob => return error.Unsupported,
                 }
@@ -293,6 +368,10 @@ const Text = struct {
             .shl, .shr, .sar => {
                 const name = @tagName(m.op);
                 if (m.b == .imm) try t.p("\t{s}{c} ${d}, {s}\n", .{ name, letter(ty), m.b.imm & 63, gp(m.d, ty) }) else try t.p("\t{s}{c} %cl, {s}\n", .{ name, letter(ty), gp(m.d, ty) });
+            },
+            .ror => {
+                if (m.b != .imm) return error.Unsupported;
+                try t.p("\tror{c} ${d}, {s}\n", .{ letter(ty), m.b.imm, gp(m.d, ty) });
             },
             .shlx, .shrx, .sarx => {
                 if (m.b != .reg) return error.Unsupported;
@@ -358,7 +437,10 @@ const Text = struct {
             .call_sym => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
+                    .direct => if (t.m.o.code_model == .large)
+                        try t.p("\tmovabsq ${s}, {s}\n\tcallq *{s}\n", .{ s.text, gp(opt.regalloc.scratch_gp, .i64), gp(opt.regalloc.scratch_gp, .i64) })
+                    else
+                        try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
                     .indirect => try t.p("\tcallq *{s}{s}(%rip)\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL" }),
                     .blob => try writeBlob(t.m, s.text, t.l.f.out_args),
                 }
@@ -366,6 +448,11 @@ const Text = struct {
             .call_reg => try t.p("\tcallq *{s}\n", .{gp(m.a, .i64)}),
             .ret => try t.leave(m),
             .ud2 => try t.p("\tud2\n", .{}),
+            .endbr => try t.p("\tendbr64\n", .{}),
+            .bytes => {
+                var buf: [400]u8 = undefined;
+                try t.p("{s}", .{try opt.x86_vector.text(m.bytes.?.slice(), &buf)});
+            },
             .fmov => try t.two(if (t.avx) "vmovaps" else "movaps", m.b, ty, m.d, ty),
             .fload => try t.two(t.move(ty), m.b, ty, m.d, ty),
             .fstore => {
@@ -397,12 +484,19 @@ const Text = struct {
             .fsqrt => try t.alone("sqrt", null, &m),
             .fround => try t.alone("round", m.imm, &m),
             .fma213 => {
-                try t.p("\tvfmadd213{s} ", .{switch (ty) {
+                const form = switch (m.imm) {
+                    0 => "vfmadd213",
+                    1 => "vfnmadd213",
+                    2 => "vfmsub213",
+                    3 => "vfnmsub213",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}{s} ", .{ form, switch (ty) {
                     .f32 => "ss",
                     .f64 => "sd",
                     .v2f64, .v4f64 => "pd",
                     else => "ps",
-                }});
+                } });
                 try t.arg(m.b, ty);
                 try t.p(", {f}, {f}\n", .{ Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
             },
@@ -430,6 +524,7 @@ const Text = struct {
             .vadd => try t.ints("padd", &m),
             .vsub => try t.ints("psub", &m),
             .vmul => try t.ints("pmull", &m),
+            .vpairs => try t.three("pmaddwd", &m, ty),
             .vand => try t.three("pand", &m, ty),
             .vor => try t.three("por", &m, ty),
             .vxor => try t.three("pxor", &m, ty),
@@ -462,7 +557,21 @@ const Text = struct {
                 const d: Reg = .{ .n = m.d, .ty = .v4f32 };
                 if (t.avx) try t.p("\tvxorps {f}, {f}, {f}\n", .{ d, d, d }) else try t.p("\txorps {f}, {f}\n", .{ d, d });
             },
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (m.b != .imm or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}{s}{c} ${d}, ", .{ t.v(), switch (m.op) {
+                    .vshl => "psll",
+                    .vshr => "psrl",
+                    else => "psra",
+                }, @as(u8, switch (ty.elem()) {
+                    .i16 => 'w',
+                    .i32 => 'd',
+                    .i64 => if (m.op == .vsar) return error.Unsupported else 'q',
+                    else => return error.Unsupported,
+                }), m.b.imm });
+                if (t.avx) try t.p("{f}, ", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p("{f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
         }
     }
     /// op b, a
@@ -550,7 +659,7 @@ pub const Around = struct {
         const name = try m.quoted(g.link);
         try enter(l, name);
         const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
-        const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
+        const al: u32 = @max(g.alignment, @as(u32, if (m.arch.isBpf()) 8 else if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
         try m.alignTo(al);
         switch (m.format) {
@@ -570,10 +679,9 @@ pub const Around = struct {
             p.last = x.last;
             try m.print("{s}", .{p.head});
         }
-        if (l.first_loc != 0) {
-            const s = l.locs.items[l.first_loc - 1];
-            try m.print("\t.loc {d} {d} 0\n", .{ try m.fileNumber(s.file), s.line });
-        }
+        // Functions have the number of their place in `ranges`, which is that in debug.sig too.
+        if (m.o.debug_lines and m.o.codeview) try m.print("\t.cv_func_id {d}\n", .{m.ranges.items.len});
+        if (l.first_loc != 0) try l.line(l.first_loc);
         return x;
     }
     /// The section of the function.
@@ -595,7 +703,7 @@ pub const Around = struct {
         if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
         try m.print("{s}:\n", .{x.last});
         if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
-        if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });
+        if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .start = x.first, .end = x.last });
         if (l.ehabi != .none) {
             if (l.ehabi == .ends) try m.print("\t.cantunwind\n", .{});
             // The table follows what the unwinder does with the registers, in one section.
@@ -621,6 +729,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .in_align = 16,
         .call_align = 16,
         .dynamic = l.dynamic,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
     };
     try opt.select.run(f, s, conf.feat);
     var r = try opt.regalloc.run(f, s, conf.regs);

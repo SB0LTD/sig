@@ -209,8 +209,6 @@ inline fn copyBackwards(
 }
 
 test memmoveFast {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
-
     const max_len = 1024;
     var buffer: [max_len + @alignOf(Element) - 1]u8 = undefined;
     for (&buffer, 0..) |*b, i| {

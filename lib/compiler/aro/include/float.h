@@ -2,6 +2,11 @@
 
 #pragma once
 
+/* What the C library of Windows has there: the control word of the processor. */
+#if (defined(__MINGW32__) || defined(_MSC_VER)) && __STDC_HOSTED__ && __has_include_next(<float.h>)
+#include_next <float.h>
+#endif
+
 #undef FLT_RADIX
 #define FLT_RADIX __FLT_RADIX__
 

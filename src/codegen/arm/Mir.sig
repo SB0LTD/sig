@@ -5,6 +5,7 @@ const link = @import("../../link.sig");
 const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const Dwarf2 = link.File.Dwarf2;
 
@@ -26,8 +27,7 @@ vars: debug_vars.Vars = .{},
 
 /// Without the optimizer's module nothing is ever put there.
 const Unwind = if (Zcu.have_optimizer) @import("sig_opt").arm32.Unwind else noreturn;
-/// The code from here on comes from there. Lines are relative to the function's declaration.
-pub const Line = struct { at: u32, line: u32, column: u32 };
+pub const Line = debug_lines.Line;
 
 /// What the linker writes. S: the target, A: the addend, P: the place.
 pub const Ref = struct {
@@ -104,7 +104,7 @@ pub fn emit(
         .dwarf2 => |d| {
             try mir.unwinding(&d.wip_func);
             try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
-            try mir.positions(d, func.lbrace_line, func.lbrace_column);
+            try debug_lines.describe(mir.lines, d, func_index, 1, mir.code.len, null);
         },
         // The linker does not ask for `eh_frame` on this processor, nor for the older tables.
         .eh_frame, .dwarf, .code_view, .none => {},
@@ -140,23 +140,6 @@ fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
             },
         }
     }
-}
-
-/// The line table. It begins at the function's opening brace.
-fn positions(mir: *const Mir, d: *Dwarf2.WipFunc.Debug, first_line: u32, first_column: u32) link.Error!void {
-    var line = first_line;
-    var column = first_column;
-    var at: u32 = 0;
-    for (mir.lines, 0..) |x, k| {
-        // What the prologue does has no place of its own.
-        if (k == 0) try d.setPrologueEnd();
-        if (x.column != column) try d.setColumn(x.column);
-        try d.advanceLineAndPc(@as(i33, x.line) - line, x.at - at, false);
-        line = x.line;
-        column = x.column;
-        at = x.at;
-    }
-    try d.advanceLineAndPc(0, mir.code.len - at, true);
 }
 
 /// Writes the code and gives the linker its relocations.

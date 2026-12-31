@@ -64,13 +64,18 @@ pub const cpu = struct {
     };
 
     // MANUAL ADDITION (not emitted by tools/update_cpu_features.sig): the Solana
-    // sBPF CPU models. These expose Solana loader/ABI versions (sBPFv1/2/3) as
+    // sBPF CPU models. These expose Solana loader/ABI versions (sBPFv0/1/2/3) as
     // selectable `-mcpu` values whose `llvm_name` maps back to the known-good
     // upstream BPF ISA generation (`v1`/`v2`/`v3`) so LLVM codegen is driven by
     // the verified instruction set. A future `update_cpu_features.sig` regen MUST
-    // preserve these three definitions. No synthetic `static_syscalls` feature is
+    // preserve these four definitions. No synthetic `static_syscalls` feature is
     // added: the PC-SYS reference capture confirmed static syscalls are a
     // codegen `call imm` lowering (FEAT-004), not a codegen-visible LLVM feature.
+    pub const sbpfv0: CpuModel = .{
+        .name = "sbpfv0",
+        .llvm_name = "v1",
+        .features = featureSet(&[_]Feature{}),
+    };
     pub const sbpfv1: CpuModel = .{
         .name = "sbpfv1",
         .llvm_name = "v1",

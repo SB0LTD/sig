@@ -31,6 +31,10 @@ options: link.File.OpenOptions,
 /// Makes the image from an object file and the inputs. This file then only produces that object file,
 /// at the place of the image. Null for images that change in place, and for objects and archives.
 image: ?*Image,
+/// For an object file: other objects, which become a part of it at the end. For a static library that
+/// is written once: its members. This file then only produces the object file with the Sig code, at the
+/// place of the library.
+object_inputs: ?*Image,
 mf: MappedFile,
 nodes: std.MultiArrayList(Node),
 members: std.ArrayList(Member),
@@ -1761,6 +1765,7 @@ fn create(
         },
         .options = options,
         .image = if (makes_image) try .create(arena, comp.gpa) else null,
+        .object_inputs = if (comp.config.output_mode == .Obj or Image.wantsLibrary(comp, &options)) try .create(arena, comp.gpa) else null,
         .mf = .init,
         .nodes = .empty,
         .members = .empty,
@@ -1874,6 +1879,7 @@ fn create(
 pub fn deinit(coff: *Coff) void {
     const gpa = coff.base.comp.gpa;
     if (coff.image) |image| image.deinit();
+    if (coff.object_inputs) |image| image.deinit();
     coff.mf.deinit(gpa);
     coff.nodes.deinit(gpa);
     coff.pending_members.deinit(gpa);
@@ -1937,7 +1943,9 @@ fn isImage(coff: *const Coff) bool {
     };
 }
 
+/// Whether this file writes a static library itself. See also `isLibrary`.
 fn isArchive(coff: *const Coff) bool {
+    if (coff.object_inputs != null) return false;
     const comp = coff.base.comp;
     return switch (comp.config.output_mode) {
         .Exe => false,
@@ -1947,6 +1955,11 @@ fn isArchive(coff: *const Coff) bool {
         },
         .Obj => false,
     };
+}
+
+/// Whether the output is a static library that is written as a whole at the end.
+fn isLibrary(coff: *const Coff) bool {
+    return coff.object_inputs != null and coff.base.comp.config.output_mode == .Lib;
 }
 
 fn isExe(coff: *const Coff) bool {
@@ -3312,10 +3325,8 @@ fn addMemberAssumeCapacity(coff: *Coff, kind: std.coff.ArchiveMemberHeader.Kind,
         .second_linker,
         .coff,
         => {
-            try coff.pending_members.ensureTotalCapacity(
-                gpa,
-                coff.pending_members.capacity() + 1,
-            );
+            // Every member is in there once at most.
+            try coff.pending_members.ensureTotalCapacity(gpa, coff.members.items.len);
             coff.member_prog_node.increaseEstimatedTotalItems(1);
         },
     }
@@ -4198,7 +4209,14 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
     const gop = try coff.inputs.getOrPut(comp.gpa, path);
     if (gop.found_existing) return;
     errdefer _ = coff.inputs.swapRemove(path);
-    if (coff.image) |image| return image.loadInput(comp, input);
+    if (coff.isLibrary()) switch (input) {
+        .object, .res => {},
+        // Whoever links with this library also links with that one.
+        .archive => return,
+        .dso => return comp.link_diags.failParse(path, "a DLL cannot be a part of a static library", .{}),
+        .tbd => unreachable,
+    };
+    if (coff.image orelse coff.object_inputs) |image| return image.loadInput(comp, input);
 
     var buf: [4096]u8 = undefined;
     switch (input) {
@@ -4215,7 +4233,10 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
             coff.loadArchive(archive.path, &fr) catch |err|
                 return coff.failLoadInput(err, &fr, archive.path);
         },
-        .res => return comp.link_diags.failParse(path, "resources go into images made without -fincremental", .{}),
+        .res => {
+            if (coff.isImage()) return comp.link_diags.failParse(path, "resources go into images made without -fincremental", .{});
+            log.warn("{f} is left out: a program does not get the resources of a static library, and needs the file itself", .{path});
+        },
         .dso => return comp.link_diags.failParse(path, "only images made without -fincremental link with a DLL itself; use its import library", .{}),
         .tbd => unreachable,
     }
@@ -6198,6 +6219,9 @@ pub fn flush(
 
     const comp = coff.base.comp;
 
+    // Nothing of what this file has is needed then.
+    if (coff.mergesObjects() and !coff.hasOwnObject()) return coff.finishObject(coff.object_inputs.?);
+
     while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
@@ -6247,6 +6271,11 @@ pub fn flush(
     if (coff.isImage()) if (coff.code_view) |code_view| try code_view.finish(coff, arena);
 
     if (coff.image) |image| return coff.finishImage(image);
+    if (coff.mergesObjects()) return coff.finishObject(coff.object_inputs.?);
+    if (comp.win32_resources.items.len > 0) {
+        if (coff.isImage()) return comp.link_diags.fail("resources go into images made without -fincremental", .{});
+        log.warn("the resources of this static library are left out: a program does not get them from there, and needs the files itself", .{});
+    }
 
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
@@ -6268,8 +6297,7 @@ pub fn flush(
 fn finishImage(coff: *Coff, image: *Image) link.Error!void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
-    // The object file of LLVM is one of the inputs.
-    const has_code = comp.zcu != null and !comp.config.use_llvm;
+    const has_code = comp.zcu != null;
     if (has_code) for (coff.globals.keys(), coff.globals.values()) |name, global| switch (global.lib_name) {
         .any, .lib_c => {},
         .explicit => |lib_name| {
@@ -6284,6 +6312,36 @@ fn finishImage(coff: *Coff, image: *Image) link.Error!void {
     // The image takes the place of the object in the file, with another size.
     coff.mf.unmap();
     try image.finish(&coff.base, &coff.options, object);
+}
+
+/// Whether this file has an object with the Sig code.
+fn hasOwnObject(coff: *const Coff) bool {
+    return coff.base.comp.zcu != null;
+}
+
+/// Whether there is more for an object file than the Sig code, or a static library around it.
+fn mergesObjects(coff: *const Coff) bool {
+    const image = coff.object_inputs orelse return false;
+    if (coff.isLibrary()) return true;
+    return image.inputs.items.len > 0 or coff.base.comp.win32_resources.items.len > 0;
+}
+
+/// Puts one object file of the code and of all inputs, or a static library, in the place of the one
+/// with the code.
+fn finishObject(coff: *Coff, image: *Image) link.Error!void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    // The next update would look for the object of the code alone.
+    if (comp.config.incremental) return comp.link_diags.fail("other objects go into an object file made without -fincremental", .{});
+    const has_code = coff.hasOwnObject();
+    _, const object_size = Node.known.file.location(&coff.mf).resolve(&coff.mf);
+    const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory[0..@intCast(object_size)]) else null;
+    defer if (object) |bytes| gpa.free(bytes);
+    coff.mf.unmap();
+    if (coff.isLibrary())
+        try image.finishLibrary(&coff.base, object, if (comp.zcu) |zcu| zcu.main_mod.fully_qualified_name else comp.root_name)
+    else
+        try image.finishObject(&coff.base, object);
 }
 
 /// A section of an object file without an alignment has this one.
@@ -7754,8 +7812,8 @@ fn compactInner(coff: *Coff) !void {
         const records = @as(u64, count) + @intFromBool(count >= Section.relocation_overflow);
         try coff.mf.trim(gpa, table_ni, records * std.coff.Relocation.sizeOf());
     }
-    // What `finishImage` reads is not the file but its copy in memory.
-    try coff.mf.compact(gpa, coff.image == null);
+    // What `finishImage` and `finishObject` read is not the file but its copy in memory.
+    try coff.mf.compact(gpa, coff.image == null and !coff.mergesObjects());
     while (try coff.idle()) {}
     // The last member goes to the end of the file, which is somewhere else now.
     if (coff.isArchive() and coff.members.items.len > 0)

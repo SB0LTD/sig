@@ -165,8 +165,7 @@ const Text = struct {
             const m = &list[k];
             if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                 t.loc = m.loc;
-                const at = t.l.locs.items[m.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+                try t.l.line(m.loc);
             }
             open = switch (m.op) {
                 .b => m.cc != .al,
@@ -292,7 +291,9 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const cpu = m.arm;
     const changed = machine.clobbers(m.arch, m.abi);
     const saved = machine.saved(m.arch);
-    const lib_sse: u32 = if (cpu.fpu == .none) 0 else changed.sse;
+    // No call, and no inline assembly, gives the registers of 16 bytes back.
+    const quads: u32 = if (cpu.neon) 0x00ff_0000 else 0;
+    const lib_sse: u32 = if (cpu.fpu == .none) 0 else changed.sse | quads;
     var soft: arm32.softfloat.Lib = .{
         .gp_clobber = changed.gp,
         .sse_clobber = lib_sse,
@@ -315,8 +316,10 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
             .single => .single,
             .double => .double,
         },
+        .neon = cpu.neon,
         .frame = true,
         .varargs = l.va.on,
+        .probe = m.o.probe or m.format == .coff,
         .udiv = try m.library("__aeabi_uidiv"),
         .sdiv = try m.library("__aeabi_idiv"),
         .udivmod = try m.library("__aeabi_uidivmod"),
@@ -325,9 +328,14 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .lib_sse = lib_sse,
         .soft = &soft,
     };
+    if (conf.neon) for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call) {
+        f.call(@intCast(v)).sse_clobber |= quads;
+    };
     try arm32.narrow(f, s, conf);
     try arm32.select(f, s, conf);
+    const slots = f.ns;
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic).run(f, s, conf) else try opt.regalloc.For(arm32.Target).run(f, s, conf);
+    if (conf.neon) arm32.spilled(f, slots);
     r.used_gp |= l.touched_gp & saved.gp;
     r.used_sse |= l.touched_sse & saved.sse;
     if (l.dynamic) {

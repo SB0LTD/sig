@@ -7,6 +7,7 @@ const Node = Tree.Node;
 const QualType = aro.QualType;
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const recipes = @import("recipes.sig");
 const Error = Module.Error;
 
 const Data = @This();
@@ -87,6 +88,8 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
         .array_filler_expr => return,
         .array_init_expr => |x| {
             const elem = x.container_qt.childType(comp);
+            // One bit for each.
+            if (x.container_qt.is(comp, .vector) and elem.is(comp, .bool)) return d.no(node);
             const size = elem.sizeof(comp);
             var at = off;
             for (x.items) |i| {
@@ -274,6 +277,10 @@ fn place(m: *Module, node: Node.Index) Error!?Address {
         .generic_expr => |x| return place(m, x.chosen),
         .generic_association_expr => |x| return place(m, x.expr),
         .generic_default_expr => |x| return place(m, x.expr),
+        .builtin_choose_expr => |x| {
+            const c = m.tree.value_map.get(x.cond) orelse return null;
+            return place(m, if (c.toBool(m.comp)) x.then_expr else x.else_expr);
+        },
         .decl_ref_expr => |x| switch (x.decl.get(m.tree)) {
             .function => return named(m, (try m.globalOf(x.decl)) orelse return null),
             .variable => |v| {
@@ -320,6 +327,7 @@ fn place(m: *Module, node: Node.Index) Error!?Address {
     }
 }
 fn named(m: *Module, g: *Module.Global) Error!?Address {
+    if (recipes.of(g) != null) return m.fail(g.tok, "'{s}' has no address: it is no function but instructions", .{g.name});
     try m.need(g);
     return .{ .name = if (g.weakref) |x| try m.linkName(x) else g.link, .off = 0 };
 }

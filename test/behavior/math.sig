@@ -11,7 +11,6 @@ const math = std.math;
 
 test "assignment operators" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var i: u32 = 0;
     i += 5;
@@ -63,7 +62,6 @@ fn assertFalse(b: bool) !void {
 }
 
 test "@clz small" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testClzSmall();
@@ -79,7 +77,6 @@ fn testClzSmall() !void {
 }
 
 test "@clz big ints" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testClzBigInts();
@@ -96,7 +93,6 @@ fn testOneClz(comptime T: type, x: T) u32 {
 }
 
 test "@clz vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testClzVectors();
@@ -134,7 +130,6 @@ fn expectVectorsEqual(a: anytype, b: anytype) !void {
 }
 
 test "@ctz small" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCtzSmall();
@@ -155,7 +150,6 @@ fn testOneCtz(comptime T: type, x: T) u32 {
 }
 
 test "@ctz 128-bit integers" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCtz128();
@@ -170,7 +164,6 @@ fn testCtz128() !void {
 }
 
 test "@ctz vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCtzVectors();
@@ -205,8 +198,6 @@ test "const number literal" {
 const ten = 10;
 
 test "float equality" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const x: f64 = 0.012;
     const y: f64 = x + 1.0;
 
@@ -410,7 +401,6 @@ test "binary not" {
 
 test "binary not big int <= 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(not(u65, 1) == 0x1_FFFFFFFF_FFFFFFFE);
     try expect(not(u65, 0x1_FFFFFFFF_FFFFFFFE) == 1);
@@ -441,7 +431,6 @@ test "binary not big int <= 128 bits" {
 
 test "division" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     try testIntDivision();
@@ -613,7 +602,6 @@ fn testFloatDivision() !void {
 }
 
 test "large integer division" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     {
@@ -632,7 +620,6 @@ test "large integer division" {
 
 test "division half-precision floats" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     try testDivisionFP16();
@@ -733,7 +720,6 @@ fn negateWrap(comptime T: type, x: T) T {
 
 test "unsigned 64-bit division" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try test_u64_div();
     try comptime test_u64_div();
@@ -771,7 +757,6 @@ fn testShrTrunc(x: u16) !void {
 }
 
 test "f128" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try test_f128();
@@ -853,7 +838,6 @@ test "umax wrapped squaring" {
 
 test "128-bit multiplication" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on anv
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     {
         var a: i128 = 3;
@@ -884,7 +868,6 @@ fn testAddWithOverflow(comptime T: type, a: T, b: T, add: T, bit: u1) !void {
 
 test "@addWithOverflow" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testAddWithOverflow(u8, 250, 100, 94, 1);
     try testAddWithOverflow(u8, 100, 150, 250, 0);
@@ -901,7 +884,6 @@ test "@addWithOverflow" {
 
 test "@addWithOverflow <= 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testAddWithOverflow(u65, 4, 105, 109, 0);
     try testAddWithOverflow(u65, 1000, 100, 1100, 0);
@@ -941,7 +923,6 @@ test "@addWithOverflow <= 128 bits" {
 }
 
 test "@addWithOverflow > 128 bits" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     try testAddWithOverflow(u129, 4, 105, 109, 0);
@@ -983,7 +964,6 @@ test "@addWithOverflow > 128 bits" {
 
 test "small int addition" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u2 = 0;
     try expect(x == 0);
@@ -1057,7 +1037,6 @@ test "extensive @mulWithOverflow" {
 
 test "@mulWithOverflow bitsize > 32" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testMulWithOverflow(u40, 3, 0x55_5555_5555, 0xff_ffff_ffff, 0);
     try testMulWithOverflow(u40, 3, 0x55_5555_5556, 2, 1);
@@ -1091,7 +1070,6 @@ fn testMutiplyUnwrap(comptime T: type, wrapped_a: anyerror!T, comptime b: T, exp
 
 test "Multiply unwrap error * immediate" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     try testMutiplyUnwrap(i8, 3, -1, -3);
     try testMutiplyUnwrap(i16, 3, -1, -3);
@@ -1100,7 +1078,6 @@ test "Multiply unwrap error * immediate" {
 }
 
 test "@mulWithOverflow bitsize 128 bits" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     try testMulWithOverflow(u128, 3, 0x5555555555555555_5555555555555555, 0xffffffffffffffff_ffffffffffffffff, 0);
@@ -1149,7 +1126,6 @@ fn testWideMulOverflow(comptime T: type) !void {
 }
 
 test "wide multiplication notices every overflow" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     try testWideMulOverflow(u128);
@@ -1233,7 +1209,6 @@ fn testSubWithOverflow(comptime T: type, a: T, b: T, sub: T, bit: u1) !void {
 
 test "@subWithOverflow" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testSubWithOverflow(u8, 1, 2, 255, 1);
     try testSubWithOverflow(u8, 1, 1, 0, 0);
@@ -1249,7 +1224,6 @@ test "@subWithOverflow" {
 
 test "@subWithOverflow <= 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testSubWithOverflow(u65, 4, 105, maxInt(u65) - 100, 1);
     try testSubWithOverflow(u65, 1000, 100, 900, 0);
@@ -1287,7 +1261,6 @@ test "@subWithOverflow <= 128 bits" {
 }
 
 test "@subWithOverflow > 128 bits" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     try testSubWithOverflow(u129, 4, 105, maxInt(u129) - 100, 1);
@@ -1332,7 +1305,6 @@ fn testShlWithOverflow(comptime T: type, a: T, b: math.Log2Int(T), shl: T, bit: 
 }
 
 test "@shlWithOverflow" {
-
     try testShlWithOverflow(u4, 2, 1, 4, 0);
     try testShlWithOverflow(u4, 2, 3, 0, 1);
 
@@ -1959,7 +1931,6 @@ test "allow signed integer division/remainder when values are comptime-known and
 }
 
 test "quad hex float literal parsing accurate" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const a: f128 = 0x1.1111222233334444555566667777p+0;
@@ -2114,7 +2085,6 @@ test "comptime float rem int" {
 }
 
 test "remainder division" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_x86_64 and builtin.object_format == .coff and builtin.abi != .gnu) return error.SkipZigTest;
@@ -2145,7 +2115,6 @@ fn remdivOne(comptime T: type, a: T, b: T, c: T) !void {
 }
 
 test "float remainder division using @rem" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime frem(f16);
@@ -2184,7 +2153,6 @@ fn fremOne(comptime T: type, a: T, b: T, c: T, epsilon: T) !void {
 }
 
 test "float modulo division using @mod" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_x86_64 and builtin.object_format == .coff and builtin.abi != .gnu) return error.SkipZigTest;
@@ -2228,15 +2196,11 @@ fn fmodOne(comptime T: type, a: T, b: T, c: T, epsilon: T) !void {
 }
 
 test "@round f16" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testRound(f16, 12.0);
     try comptime testRound(f16, 12.0);
 }
 
 test "@round f32/f64" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testRound(f64, 12.0);
     try comptime testRound(f64, 12.0);
     try testRound(f32, 12.0);
@@ -2249,7 +2213,6 @@ test "@round f32/f64" {
 }
 
 test "@round f80" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testRound(f80, 12.0);
@@ -2257,7 +2220,6 @@ test "@round f80" {
 }
 
 test "@round f128" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testRound(f128, 12.0);
@@ -2271,7 +2233,6 @@ fn testRound(comptime T: type, x: T) !void {
 }
 
 test "vector integer addition" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -2290,7 +2251,6 @@ test "vector integer addition" {
 }
 
 test "NaN comparison" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testNanEqNan(f16);
@@ -2304,7 +2264,6 @@ test "NaN comparison" {
 }
 
 test "NaN comparison f80" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testNanEqNan(f80);
@@ -2324,7 +2283,6 @@ fn testNanEqNan(comptime F: type) !void {
 }
 
 test "vector comparison" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -2352,7 +2310,6 @@ test "compare undefined literal with comptime_int" {
 }
 
 test "signed zeros are represented properly" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -2380,8 +2337,6 @@ test "signed zeros are represented properly" {
 }
 
 test "absFloat" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testAbsFloat();
     try comptime testAbsFloat();
 }
@@ -2409,7 +2364,6 @@ test "mod lazy values" {
 }
 
 test "@clz works on both vector and scalar inputs" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var x: u32 = 0x1;
@@ -2423,7 +2377,6 @@ test "@clz works on both vector and scalar inputs" {
 }
 
 test "runtime comparison to NaN is comptime-known" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -2449,8 +2402,6 @@ test "runtime comparison to NaN is comptime-known" {
 }
 
 test "runtime int comparison to inf is comptime-known" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn doTheTest(comptime F: type, x: u32) void {
             const inf = math.inf(F);
@@ -2474,7 +2425,6 @@ test "runtime int comparison to inf is comptime-known" {
 }
 
 test "float divide by zero" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_x86_64 and builtin.object_format == .coff and builtin.abi != .gnu) return error.SkipZigTest;
@@ -2506,7 +2456,6 @@ test "float divide by zero" {
 }
 
 test "partially-runtime integer vector division would be illegal if vector elements were reordered" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
 
     var lhs: @Vector(2, i8) = .{ -128, 5 };
@@ -2531,7 +2480,6 @@ test "partially-runtime integer vector division would be illegal if vector eleme
 
 test "float vector division of comptime zero by runtime nan is nan" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const ct_zero: @Vector(1, f32) = .{0};
     var rt_nan: @Vector(1, f32) = .{math.nan(f32)};
@@ -2544,7 +2492,6 @@ test "float vector division of comptime zero by runtime nan is nan" {
 }
 
 test "float vector multiplication of comptime zero by runtime nan is nan" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     const ct_zero: @Vector(1, f32) = .{0};
@@ -2557,8 +2504,6 @@ test "float vector multiplication of comptime zero by runtime nan is nan" {
 }
 
 test "comptime float vector division of zero by nan is nan" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const ct_zero: @Vector(1, f32) = .{0};
     const ct_nan: @Vector(1, f32) = .{math.nan(f32)};
 
@@ -2568,8 +2513,6 @@ test "comptime float vector division of zero by nan is nan" {
 }
 
 test "comptime float vector multiplication of zero by nan is nan" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const ct_zero: @Vector(1, f32) = .{0};
     const ct_nan: @Vector(1, f32) = .{math.nan(f32)};
 
@@ -2631,8 +2574,6 @@ test "zero returned from @mod matches zero in switch" {
 }
 
 test "u80 shifts and products under register pressure" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -2667,8 +2608,6 @@ test "u80 shifts and products under register pressure" {
 }
 
 test "checked u256 addition and subtraction" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {

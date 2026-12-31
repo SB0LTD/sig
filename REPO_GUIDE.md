@@ -322,7 +322,6 @@ SB0-specific probes (exercising the zero-alloc AArch64 backend):
 |---|---|
 | `tools/gen_spirv_spec.sig` | Generates the SPIR-V spec from the registry |
 | `tools/gen_loongarch_encoding.sig` | LoongArch instruction encoding |
-| `tools/gen_outline_atomics.sig` | Outline atomics generation |
 | `tools/gen_parser_oracle.sig` | Parser oracle generation |
 | `tools/gen_stubs.sig` | Stub generation |
 | `tools/update_cpu_features.sig` | CPU feature database updater, a maintainer's tool: it needs `llvm-tblgen` |

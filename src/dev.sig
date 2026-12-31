@@ -26,48 +26,48 @@ pub const Env = enum {
     sema,
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target aarch64-linux --listen=-`
+    /// - `zig build-* -fincremental -target aarch64-linux --listen=-`
     /// - native `zig build-exe -target aarch64-sb0` (SB0X/SB0K containers)
-    /// - `zig build-exe -fno-llvm -fno-lld` for ARM64 Windows and macOS
+    /// - `zig build-exe` for ARM64 Windows and macOS
     @"aarch64-linux",
 
     /// - `zig build-* -ofmt=c`
     cbe,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -target sbf-solana-solana`
+    /// - `zig build-* -target sbf-solana-solana`
     @"bpf-solana",
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target loongarch(32/64)-linux --listen=-`
+    /// - `zig build-* -fincremental -target loongarch(32/64)-linux --listen=-`
     @"loongarch-linux",
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target powerpc(64)(le)-linux --listen=-`
+    /// - `zig build-* -fincremental -target powerpc(64)(le)-linux --listen=-`
     @"powerpc-linux",
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target riscv64-linux`
+    /// - `zig build-* -target riscv64-linux`
     @"riscv64-linux",
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target spirv(32/64)-* --listen=-`
+    /// - `zig build-* -target spirv(32/64)-* --listen=-`
     spirv,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target spork8-* --listen=-`
+    /// - `zig build-* -target spork8-* --listen=-`
     spork8,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target wasm32-* --listen=-`
+    /// - `zig build-* -target wasm32-* --listen=-`
     wasm,
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target x86_64-linux --listen=-`
+    /// - `zig build-* -fincremental -target x86_64-linux --listen=-`
     @"x86_64-linux",
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target x86_64-windows --listen=-`
+    /// - `zig build-* -fincremental -target x86_64-windows --listen=-`
     @"x86_64-windows",
 
     pub inline fn supports(comptime dev_env: Env, comptime feature: Feature) bool {

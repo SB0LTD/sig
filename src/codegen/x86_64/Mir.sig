@@ -14,6 +14,8 @@ locals: []const Local,
 table: []const Inst.Index,
 /// The instructions that count for `-ffuzz`, in order. Their address lacks the number of the first.
 coverage: []const Inst.Index = &.{},
+/// Where variables are in optimized code. A point is in front of the instruction with that index.
+places: @import("../debug_places.sig").Places = .{},
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
@@ -1289,6 +1291,12 @@ pub const Inst = struct {
         /// Fused multiply-add of packed double-precision floating-point values
         /// Fused multiply-add of scalar double-precision floating-point values
         fmadd231,
+        /// Fused multiply-subtract of floating-point values
+        fmsub213,
+        /// Fused negated multiply-add of floating-point values
+        fnmadd213,
+        /// Fused negated multiply-subtract of floating-point values
+        fnmsub213,
 
         // AVX2
         /// Permute packed doubleword elements
@@ -1738,9 +1746,9 @@ pub const Inst = struct {
             assert(@sizeOf(Data) == 8);
         }
         const Mnemonic = @import("Encoding.sig").Mnemonic;
-        if (@typeInfo(Mnemonic).@"enum".field_names.len != 978 or
+        if (@typeInfo(Mnemonic).@"enum".field_names.len != 990 or
             @typeInfo(Fixes).@"enum".field_names.len != 231 or
-            @typeInfo(Tag).@"enum".field_names.len != 251)
+            @typeInfo(Tag).@"enum".field_names.len != 254)
         {
             const cond_src = (struct {
                 fn src() std.lang.SourceLocation {
@@ -1972,6 +1980,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.locals);
     gpa.free(mir.table);
     gpa.free(mir.coverage);
+    mir.places.deinit(gpa);
     gpa.free(mir.memoized_encodings);
     mir.frame_locs.deinit(gpa);
     mir.* = undefined;

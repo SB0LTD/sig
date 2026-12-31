@@ -11,6 +11,10 @@
 #ifndef __ARM_SVE_H
 #define __ARM_SVE_H
 
+#error "arm_sve.h: vectors without a fixed size are not supported yet"
+/* The declarations of Clang, for whoever writes ours. */
+#if 0
+
 #if !defined(__LITTLE_ENDIAN__)
 #error "Big endian is currently not supported for arm_sve.h"
 #endif
@@ -32695,4 +32699,5 @@ svint64_t svcompact(svbool_t, svint64_t);
 
 #undef __aio
 
+#endif /* 0 */
 #endif /* __ARM_SVE_H */

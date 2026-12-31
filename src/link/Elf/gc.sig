@@ -81,7 +81,7 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
                 const name = atom.name(ef);
                 const is_gc_root = blk: {
                     if (shdr.flags.shf.OS.GNU.RETAIN) break :blk true;
-                    if (shdr.type == .NOTE) break :blk true;
+                    if (shdr.type == .NOTE or mem.startsWith(u8, name, ".note.")) break :blk true;
                     if (shdr.type == .PREINIT_ARRAY) break :blk true;
                     if (shdr.type == .INIT_ARRAY) break :blk true;
                     if (shdr.type == .FINI_ARRAY) break :blk true;
@@ -90,6 +90,8 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
                     if (mem.startsWith(u8, name, ".init")) break :blk true;
                     if (mem.startsWith(u8, name, ".fini")) break :blk true;
                     if (Elf.isCIdentifier(name)) break :blk true;
+                    // An atom of ours has the name of its symbol, not of its section.
+                    if (file == .zig_object and Elf.isCIdentifier(ef.getShString(shdr.name))) break :blk true;
                     break :blk false;
                 };
                 if (is_gc_root and markAtom(atom)) try rs.append(allocator, atom);

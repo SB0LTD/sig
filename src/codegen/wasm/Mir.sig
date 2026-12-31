@@ -789,6 +789,8 @@ pub const NavRefOff = struct {
 
 /// Maps a source line with wasm bytecode
 pub const DbgLineColumn = struct {
+    /// The function whose text it is, which may be inlined.
+    func: InternPool.Index,
     line: u32,
     column: u32,
 };

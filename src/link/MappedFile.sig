@@ -431,6 +431,22 @@ pub const Node = extern struct {
                 .prev = parent_ni.lastHeader(mf),
             });
         }
+        /// Adds an empty floating leaf node to `parent_ni` right after its child `prev_ni`, which is
+        /// a header or floating. `compactGrown` has to follow before any other change of the
+        /// layout: with a size, a node could go elsewhere.
+        pub fn addEmptyChildAfter(
+            parent_ni: Node.Index,
+            gpa: Allocator,
+            mf: *MappedFile,
+            prev_ni: Node.Index,
+        ) Error!Node.Index {
+            return mf.addNode(gpa, .{
+                .add_options = .{},
+                .position = .floating,
+                .parent = parent_ni,
+                .prev = .wrap(prev_ni),
+            });
+        }
         /// Adds a header child node to `parent_ni`. Returns the index of the new child.
         ///
         /// Asserts that `parent_ni` has no existing header children.
@@ -2435,7 +2451,7 @@ fn maybeCompact(mf: *MappedFile, gpa: Allocator) Error!void {
     _, const old_size = Node.Index.root.location(mf).resolve(mf);
     if (old_size <= mf.compact_limit) return;
 
-    var plan: Plan = try .init(gpa, mf, true);
+    var plan: Plan = try .init(gpa, mf, true, null);
     defer plan.deinit(gpa);
     const used = plan.sizes[@backingInt(Node.Index.root)];
     const limit = used +| used / 2 +| compact_slack;
@@ -2457,7 +2473,7 @@ fn maybeCompact(mf: *MappedFile, gpa: Allocator) Error!void {
 /// `truncate` says whether the file is to be cut to its new size.
 pub fn compact(mf: *MappedFile, gpa: Allocator, truncate: bool) Error!void {
     {
-        var plan: Plan = try .init(gpa, mf, false);
+        var plan: Plan = try .init(gpa, mf, false, null);
         defer plan.deinit(gpa);
         try mf.applyPlan(gpa, &plan);
     }
@@ -2480,6 +2496,22 @@ pub fn compact(mf: *MappedFile, gpa: Allocator, truncate: bool) Error!void {
     mf.updateWriters();
 }
 
+/// Leaf nodes and the sizes they get.
+pub const Grown = std.array_hash_map.Auto(Node.Index, u64);
+
+/// `compact` that also makes leaf nodes longer. All nodes stay in their order, which no other way to
+/// grow promises. What is new in these nodes is zero.
+pub fn compactGrown(mf: *MappedFile, gpa: Allocator, grown: *const Grown, alignment: Alignment) Error!void {
+    for (grown.keys()) |ni| {
+        assert(ni.first(mf) == .none);
+        const flags = &ni.get(mf).flags;
+        flags.alignment = flags.alignment.max(alignment);
+    }
+    var plan: Plan = try .init(gpa, mf, false, grown);
+    defer plan.deinit(gpa);
+    try mf.applyPlan(gpa, &plan);
+}
+
 /// Gives up what the leaf node `ni` has after its first `used_size` bytes, if `compacts` is set.
 /// To be called when its content is complete.
 pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Error!void {
@@ -2487,6 +2519,17 @@ pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Err
     _, const old_size = ni.location(mf).resolve(mf);
     const new_size = ni.alignment(mf).forward(used_size);
     if (new_size < old_size) try ni.resizeLeaf(gpa, mf, new_size);
+}
+
+/// Takes everything out of the leaf node `ni` and lets it be anywhere, if `compacts` is set. The
+/// nodes after it do not move: `compact` has to follow before any other change of the layout.
+pub fn empty(mf: *MappedFile, gpa: Allocator, ni: Node.Index) Error!void {
+    mf.nodes_lock.assertUnlocked();
+    assert(mf.compacts);
+    assert(ni.first(mf) == .none);
+    const offset, _ = ni.location(mf).resolve(mf);
+    ni.get(mf).flags.alignment = .@"1";
+    try ni.setLocation(gpa, mf, offset, 0);
 }
 
 /// A new layout for all nodes, in their present order.
@@ -2497,13 +2540,14 @@ const Plan = struct {
     sizes: []u64,
     /// Whether nodes that contain leaf nodes get some room for more.
     room: bool,
+    grown: ?*const Grown,
 
-    fn init(gpa: Allocator, mf: *const MappedFile, room: bool) Allocator.Error!Plan {
+    fn init(gpa: Allocator, mf: *const MappedFile, room: bool, grown: ?*const Grown) Allocator.Error!Plan {
         const offsets = try gpa.alloc(u64, mf.nodes.items.len);
         errdefer gpa.free(offsets);
         const sizes = try gpa.alloc(u64, mf.nodes.items.len);
         errdefer comptime unreachable;
-        var plan: Plan = .{ .offsets = offsets, .sizes = sizes, .room = room };
+        var plan: Plan = .{ .offsets = offsets, .sizes = sizes, .room = room, .grown = grown };
         offsets[@backingInt(Node.Index.root)] = 0;
         plan.place(mf, .root);
         return plan;
@@ -2519,6 +2563,10 @@ const Plan = struct {
     fn place(plan: *Plan, mf: *const MappedFile, ni: Node.Index) void {
         if (ni.first(mf) == .none) {
             _, plan.sizes[@backingInt(ni)] = ni.location(mf).resolve(mf);
+            if (plan.grown) |grown| if (grown.get(ni)) |size| {
+                assert(size >= plan.sizes[@backingInt(ni)]);
+                plan.sizes[@backingInt(ni)] = ni.alignment(mf).forward(size);
+            };
             return;
         }
         var end: u64 = 0;
@@ -2585,8 +2633,8 @@ fn applyPlan(mf: *MappedFile, gpa: Allocator, plan: *const Plan) Error!void {
     _, const old_size = Node.Index.root.location(mf).resolve(mf);
     const new_size = plan.sizes[@backingInt(Node.Index.root)];
     if (new_size > old_size) {
-        // Only the room to grow can need more than there is.
-        assert(plan.room);
+        // Only these can need more than there is.
+        assert(plan.room or plan.grown != null);
         try mf.growFile(new_size);
         try mf.ensureTotalCapacityPrecise(@intCast(new_size));
     }
@@ -2638,7 +2686,7 @@ fn collectPieces(
     _, const old_size = ni.location(mf).resolve(mf);
     const new_size = plan.sizes[@backingInt(ni)];
     if (ni.first(mf) == .none) {
-        assert(old_size == new_size);
+        assert(old_size == new_size or plan.grown != null);
         return Piece.append(pieces, gpa, .{ .old = old_file_offset, .new = new_file_offset, .len = old_size });
     }
     var old_end: u64 = 0;
@@ -3265,7 +3313,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .compact => if (smith.value(bool)) {
             try mf.compact(gpa, smith.value(bool));
         } else {
-            var plan: Plan = try .init(gpa, &mf, true);
+            var plan: Plan = try .init(gpa, &mf, true, null);
             defer plan.deinit(gpa);
             try mf.applyPlan(gpa, &plan);
         },

@@ -27,7 +27,6 @@ test "this refer to module call private fn" {
 
 test "this refer to container" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var pt: Point(i32) = undefined;
     pt.x = 12;
@@ -47,7 +46,6 @@ fn prev(p: ?State) void {
 }
 
 test "this used as optional function parameter" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var global: State = undefined;

@@ -1,4 +1,4 @@
-/* As the compiler has it: LLVM and Sig use 64 bits on every one of these. */
+/* As the compiler has it: 80 bits with the 68881 (or in a 68040 or 68060), 64 without. */
 #if __LDBL_MANT_DIG__ == 64
 
 #define FLT_EVAL_METHOD 2

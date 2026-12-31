@@ -79,12 +79,15 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
 
 pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*const Air.Legalize.Features {
     const zcu = pt.zcu;
-    if (zcu.comp.config.legalize_all) {
-        return &Air.Legalize.all_features;
-    }
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    if (zcu.comp.config.legalize_all) {
+        // 32-bit LoongArch computes floats in the library, whatever else is asked for.
+        if (target.cpu.arch != .loongarch32) return &Air.Legalize.all_features_own;
+    }
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
+        // No code is generated, see `Config.resolve`.
+        .other => return null,
         inline .stage2_c,
         .stage2_wasm,
         .stage2_x86_64,
@@ -105,7 +108,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         => |backend| {
             dev.check(devFeatureForBackend(backend));
             const Backend = importBackend(backend);
-            if (backend == .stage2_aarch64 and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
+            if ((backend == .stage2_aarch64 or backend == .stage2_x86_64) and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
             return Backend.legalizeFeatures(target);
         },
     }
@@ -114,7 +117,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
 pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const zcu = pt.zcu;
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
-    return switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    return switch (std.sig.compilerBackend(target)) {
         else => true,
         .stage2_aarch64 => false,
         .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
@@ -168,7 +171,7 @@ pub const AnyMir = union {
 
     pub fn deinit(mir: *AnyMir, zcu: *const Zcu) void {
         const gpa = zcu.gpa;
-        const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);
+        const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result);
         switch (backend) {
             else => unreachable,
             inline .stage2_aarch64,
@@ -208,7 +211,7 @@ pub fn generateFunction(
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const target = &zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result;
-    switch (std.sig.compilerBackend(target, false)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_aarch64,
         .stage2_arm,
@@ -261,7 +264,7 @@ pub fn emitFunction(
     tracy_trace.addText(zcu.intern_pool.getNav(func.owner_nav).fqn.toSlice(&zcu.intern_pool));
     tracy_trace.addTextFmt("func_ip_index={d}", .{func_index});
 
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_aarch64,
         .stage2_arm,
@@ -297,7 +300,7 @@ pub fn generateLazyFunction(
         &zcu.fileByIndex(inst_index.resolveFile(&zcu.intern_pool)).mod.?.resolved_target.result
     else
         zcu.getTarget();
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_arm, .stage2_avr, .stage2_loongarch, .stage2_m68k, .stage2_mips, .stage2_powerpc, .stage2_sparc64, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
@@ -508,8 +511,13 @@ pub fn generateSymbol(
                     // The structure that compiler_rt has for it, the same for both byte orders.
                     try w.writeInt(u64, @truncate(bits), endian);
                     try w.writeInt(u16, @truncate(bits >> 64), endian);
+                } else if (target.cpu.arch == .m68k) {
+                    // The 68881 has two bytes of nothing behind the exponent.
+                    try w.writeInt(u16, @truncate(bits >> 64), endian);
+                    try w.writeInt(u16, 0, endian);
+                    try w.writeInt(u64, @truncate(bits), endian);
                 } else try w.writeInt(u80, bits, endian);
-                try w.splatByteAll(0, abi_size - 10);
+                try w.splatByteAll(0, abi_size - @as(u64, if (target.cpu.arch == .m68k) @min(abi_size, 12) else 10));
             },
             .f128 => |f128_val| switch (Type.fromInterned(float.ty).floatBits(target)) {
                 else => unreachable,
@@ -1298,6 +1306,10 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 test {
     _ = aarch64;
     _ = @import("codegen/assembler.sig");
+    _ = @import("codegen/debug_places.sig");
+    _ = @import("link/Wasm/Debug.sig");
+    _ = @import("codegen/code_model.sig");
+    _ = @import("codegen/shell.sig");
     _ = @import("link/global_asm.sig");
     _ = loongarch;
 }

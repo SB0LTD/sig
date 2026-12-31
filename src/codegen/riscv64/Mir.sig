@@ -187,7 +187,7 @@ fn emitAll(
                         column = 0;
                     }
                 }
-                try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
+                try dw.advanceLineAndPc(0, w.end - start - pc, true);
             },
             .code_view, .eh_frame, .none => {},
         }

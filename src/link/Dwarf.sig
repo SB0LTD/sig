@@ -746,29 +746,10 @@ const Unit = struct {
         const len: usize = @intCast(end - start);
         assert(len >= unit.trailer_len);
         if (sec == &dwarf.debug_line.section) {
-            var buf: [1 + uleb128Bytes(std.math.maxInt(u32)) + 1]u8 = undefined;
-            var fw: Writer = .fixed(&buf);
-            fw.writeByte(DW.LNS.extended_op) catch unreachable;
-            const extended_op_bytes = fw.end;
-            var op_len_bytes: u5 = 1;
-            while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << (7 * op_len_bytes))) {
-                .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                .eq => {
-                    // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                    op_len_bytes += 1;
-                    std.leb.writeExtended(
-                        fw.writableSlice(op_len_bytes) catch unreachable,
-                        .unsigned,
-                        len - extended_op_bytes - op_len_bytes,
-                    );
-                    break;
-                },
-                .gt => op_len_bytes += 1,
-            };
-            assert(fw.end == extended_op_bytes + op_len_bytes);
-            fw.writeByte(DW.LNE.padding) catch unreachable;
-            assert(fw.end >= unit.trailer_len and fw.end <= len);
-            return dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
+            var buf: [line_padding_max]u8 = undefined;
+            const padding = linePadding(&buf, @intCast(len));
+            assert(padding.len >= unit.trailer_len and padding.len <= len);
+            return dwarf.getFile().?.writePositionalAll(io, padding, sec.off(dwarf) + start);
         }
         var trailer_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
         defer trailer_aw.deinit();
@@ -824,13 +805,60 @@ const Unit = struct {
         } else if (sec == &dwarf.debug_rnglists.section) fill: {
             tw.writeByte(DW.RLE.end_of_list) catch unreachable;
             break :fill DW.RLE.end_of_list;
-        } else unreachable;
+        } else if (sec == &dwarf.debug_loclists.section) DW.LLE.end_of_list else unreachable;
         assert(tw.end == unit.trailer_len);
         tw.splatByteAll(fill_byte, len - unit.trailer_len) catch unreachable;
         assert(tw.end == len);
         try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
     }
 };
+
+const line_padding_max = 1 + uleb128Bytes(std.math.maxInt(u32)) + 1;
+
+/// The start of `len` bytes of a line number program that do nothing. What follows it up to `len`
+/// belongs to the operation and can be anything.
+fn linePadding(buffer: *[line_padding_max]u8, len: u32) []const u8 {
+    var fw: Writer = .fixed(buffer);
+    switch (len) {
+        // Nothing reads the basic blocks. An extended operation has at least three bytes: gdb and
+        // LLVM do not accept one of length zero.
+        0, 1, 2 => fw.splatByteAll(DW.LNS.set_basic_block, len) catch unreachable,
+        else => {
+            fw.writeByte(DW.LNS.extended_op) catch unreachable;
+            var length_size: u5 = 1;
+            // A length that needs one byte more than its own size allows gets a longer encoding.
+            while (length_size < 5 and len - 1 - length_size >= @as(u64, 1) << (7 * @as(u6, length_size))) length_size += 1;
+            std.leb.writeExtended(
+                fw.writableSlice(length_size) catch unreachable,
+                .unsigned,
+                len - 1 - length_size,
+            );
+            fw.writeByte(DW.LNE.ZIG_padding) catch unreachable;
+        },
+    }
+    return fw.buffered();
+}
+
+test linePadding {
+    // 128 to 131 and 16385 to 16389 are where the length gets one byte longer.
+    for ([_]u32{ 0, 1, 2, 3, 4, 128, 129, 130, 131, 132, 16384, 16385, 16386, 16387, 16388, 16389, 1 << 28, std.math.maxInt(u32) }) |len| {
+        var buffer: [line_padding_max]u8 = undefined;
+        const padding = linePadding(&buffer, len);
+        try std.testing.expect(padding.len <= len);
+        if (len < 3) {
+            for (padding) |byte| try std.testing.expectEqual(DW.LNS.set_basic_block, byte);
+            try std.testing.expectEqual(@as(usize, len), padding.len);
+            continue;
+        }
+        var reader: std.Io.Reader = .fixed(padding);
+        try std.testing.expectEqual(DW.LNS.extended_op, try reader.takeByte());
+        const op_len = try reader.takeLeb128(u64);
+        // The operation ends exactly where the next one starts.
+        try std.testing.expectEqual(@as(u64, len), reader.seek + op_len);
+        const op = try reader.takeByte();
+        try std.testing.expect(op >= DW.LNE.lo_user and op <= DW.LNE.hi_user);
+    }
+}
 
 /// An indivisible entry within a `Unit` containing section-specific data.
 const Entry = struct {
@@ -934,30 +962,16 @@ const Entry = struct {
                 };
                 assert(fw.end == abbrev_code_bytes + block_len_bytes);
             },
-        } else if (sec == &dwarf.debug_line.section) switch (len) {
-            0 => {},
-            1 => fw.writeByte(DW.LNS.const_add_pc) catch unreachable,
-            else => {
-                fw.writeByte(DW.LNS.extended_op) catch unreachable;
-                const extended_op_bytes = fw.end;
-                var op_len_bytes: u5 = 1;
-                while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << (7 * op_len_bytes))) {
-                    .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                    .eq => {
-                        // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                        op_len_bytes += 1;
-                        std.leb.writeExtended(
-                            fw.writableSlice(op_len_bytes) catch unreachable,
-                            .unsigned,
-                            len - extended_op_bytes - op_len_bytes,
-                        );
-                        break;
-                    },
-                    .gt => op_len_bytes += 1,
-                };
-                assert(fw.end == extended_op_bytes + op_len_bytes);
-                if (len > 2) fw.writeByte(DW.LNE.padding) catch unreachable;
-            },
+        } else if (sec == &dwarf.debug_line.section) {
+            var line_buf: [line_padding_max]u8 = undefined;
+            fw.writeAll(linePadding(&line_buf, len)) catch unreachable;
+        } else if (sec == &dwarf.debug_loclists.section) {
+            // Every list is found by its own offset; what an entry leaves behind looks like empty ones.
+            comptime assert(DW.LLE.end_of_list == 0);
+            const zeros = try dwarf.gpa.alloc(u8, len);
+            defer dwarf.gpa.free(zeros);
+            @memset(zeros, 0);
+            return dwarf.getFile().?.writePositionalAll(io, zeros, sec.off(dwarf) + unit.off + unit.header_len + start);
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
         try dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
@@ -1519,6 +1533,35 @@ pub const WipNav = struct {
         if (opt_name) |name| try wip_nav.strp(name);
         try wip_nav.refType(ty);
         try wip_nav.infoExprLoc(loc);
+        wip_nav.any_children = true;
+    }
+
+    /// The same for a variable that moves. `list`: the entries of a list of locations whose
+    /// addresses count from the start of the function, and its end.
+    pub fn genLocalVarLocations(wip_nav: *WipNav, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) UpdateError!void {
+        wip_nav.genLocalVarLocationsWriterError(tag, name, ty, list) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
+    }
+    fn genLocalVarLocationsWriterError(wip_nav: *WipNav, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) (UpdateError || Writer.Error)!void {
+        assert(wip_nav.func != .none);
+        const dwarf = wip_nav.dwarf;
+        const llw = &wip_nav.debug_loclists.writer;
+        try wip_nav.abbrevCode(switch (tag) {
+            .arg => .arg_locations,
+            .local_var => .local_var_locations,
+        });
+        try wip_nav.strp(name);
+        try wip_nav.refType(ty);
+        try wip_nav.infoSectionOffset(.debug_loclists, wip_nav.unit, wip_nav.entry, @intCast(llw.end));
+        try llw.writeByte(DW.LLE.base_address);
+        try wip_nav.externalReloc(&dwarf.debug_loclists.section, .{
+            .source_off = @intCast(llw.end),
+            .target_sym = wip_nav.func_sym_index,
+        });
+        try llw.splatByteAll(0, @backingInt(dwarf.address_size));
+        try llw.writeAll(list);
         wip_nav.any_children = true;
     }
 
@@ -2804,6 +2847,8 @@ fn initWipNavInner(
             const ty: Type = nav_val.typeOf(zcu);
             const addr: Loc = .{ .addr_reloc = sym_index };
             const loc: Loc = if (decl.is_threadlocal) loc: {
+                // A function finds it, which no debugger calls.
+                if (zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls) break :loc .empty;
                 const target = zcu.comp.root_mod.resolved_target.result;
                 // In Mach-O this is the address of the descriptor, which is an ordinary address.
                 if (dwarf.bin_file.cast(.macho) != null) break :loc .{ .form_tls_address = &addr };
@@ -5055,6 +5100,28 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
         dwarf.debug_line_str.section.dirty = false;
     }
     if (dwarf.debug_loclists.section.dirty) {
+        for (dwarf.debug_loclists.section.units.items) |*unit| {
+            header_aw.clearRetainingCapacity();
+            try header_aw.ensureTotalCapacity(unit.header_len);
+            const unit_len = (if (unit.next.unwrap()) |next_unit|
+                dwarf.debug_loclists.section.getUnit(next_unit).off
+            else
+                dwarf.debug_loclists.section.len) - unit.off - dwarf.unitLengthBytes();
+            switch (dwarf.format) {
+                .@"32" => hw.writeInt(u32, @intCast(unit_len), dwarf.endian) catch unreachable,
+                .@"64" => {
+                    hw.writeInt(u32, std.math.maxInt(u32), dwarf.endian) catch unreachable;
+                    hw.writeInt(u64, unit_len, dwarf.endian) catch unreachable;
+                },
+            }
+            hw.writeInt(u16, 5, dwarf.endian) catch unreachable;
+            hw.writeByte(@backingInt(dwarf.address_size)) catch unreachable;
+            hw.writeByte(0) catch unreachable;
+            // Lists are not counted: each is found by its offset in the section.
+            hw.writeInt(u32, 0, dwarf.endian) catch unreachable;
+            try unit.replaceHeader(&dwarf.debug_loclists.section, dwarf, header_aw.written());
+            try unit.writeTrailer(&dwarf.debug_loclists.section, dwarf);
+        }
         dwarf.debug_loclists.section.dirty = false;
     }
     if (dwarf.debug_rnglists.section.dirty) {
@@ -5323,6 +5390,8 @@ const AbbrevCode = enum {
     comptime_value_field_comptime_state,
     comptime_value_elem_runtime_bits,
     comptime_value_elem_comptime_state,
+    arg_locations,
+    local_var_locations,
 
     const decl_bytes = uleb128Bytes(@backingInt(AbbrevCode.decl_instance_extern_func));
     comptime {
@@ -6213,6 +6282,22 @@ const AbbrevCode = enum {
                 .{ .name, .strp },
                 .{ .type, .ref_addr },
                 .{ .location, .exprloc },
+            },
+        },
+        .arg_locations = .{
+            .tag = .formal_parameter,
+            .attrs = &.{
+                .{ .name, .strp },
+                .{ .type, .ref_addr },
+                .{ .location, .sec_offset },
+            },
+        },
+        .local_var_locations = .{
+            .tag = .variable,
+            .attrs = &.{
+                .{ .name, .strp },
+                .{ .type, .ref_addr },
+                .{ .location, .sec_offset },
             },
         },
         .unnamed_arg = .{

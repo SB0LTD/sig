@@ -5,7 +5,6 @@ const assert = std.safety.assert;
 
 test "while loop" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var i: i32 = 0;
     while (i < 4) {
@@ -24,8 +23,6 @@ fn whileLoop2() i32 {
 }
 
 test "static eval while" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try expect(static_eval_while_number == 1);
 }
 const static_eval_while_number = staticWhileLoop1();
@@ -108,7 +105,6 @@ fn testBreakOuter() void {
 
 test "while copies its payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -146,7 +142,6 @@ fn runContinueAndBreakTest() !void {
 
 test "while with optional as condition" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -158,7 +153,6 @@ test "while with optional as condition" {
 
 test "while with optional as condition with else" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -175,7 +169,6 @@ test "while with optional as condition with else" {
 
 test "while with error union condition" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -206,7 +199,6 @@ test "while on bool with else result follow break prong" {
 
 test "while on optional with else result follow else prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnNull()) |value| {
         break value;
@@ -216,7 +208,6 @@ test "while on optional with else result follow else prong" {
 
 test "while on optional with else result follow break prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnOptional(10)) |value| {
         break value;
@@ -254,7 +245,6 @@ fn returnWithImplicitCastFromWhileLoopTest() anyerror!void {
 
 test "while on error union with else result follow else prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnError()) |value| {
         break value;
@@ -264,7 +254,6 @@ test "while on error union with else result follow else prong" {
 
 test "while on error union with else result follow break prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnSuccess(10)) |value| {
         break value;
@@ -289,7 +278,6 @@ test "while bool 2 break statements and an else" {
 
 test "while optional 2 break statements and an else" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry(opt_t: ?bool, f: bool) !void {
@@ -307,7 +295,6 @@ test "while optional 2 break statements and an else" {
 
 test "while error 2 break statements and an else" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry(opt_t: anyerror!bool, f: bool) !void {
@@ -370,7 +357,6 @@ test "while loop with comptime true condition needs no else block to return valu
 
 test "int returned from switch in while" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u32 = 3;
     const val: usize = while (true) switch (x) {
@@ -382,7 +368,6 @@ test "int returned from switch in while" {
 
 test "breaking from a loop in an if statement" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn retOpt() ?u32 {

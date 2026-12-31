@@ -16,7 +16,6 @@ fn addressToFunction() void {
 }
 
 test "mutate through ptr initialized with constant ptrFromInt value" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     forceCompilerAnalyzeBranchHardCodedPtrDereference(false);
@@ -32,15 +31,12 @@ fn forceCompilerAnalyzeBranchHardCodedPtrDereference(x: bool) void {
 }
 
 test "@ptrFromInt creates null pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const ptr = @as(?*u32, @ptrFromInt(0));
     try expect(@as(?*u32, null) == ptr);
 }
 
 test "@ptrFromInt creates allowzero zero pointer" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const ptr = @as(*allowzero u32, @ptrFromInt(0));
     try expect(@as(usize, 0) == @intFromPtr(ptr));

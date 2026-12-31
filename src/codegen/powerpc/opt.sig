@@ -12,6 +12,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -19,6 +20,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 const link = @import("../../link.sig");
@@ -528,7 +530,7 @@ const Job = struct {
         const halves: ir.Halves = if (long) .{} else try halvesOf(&b, cx.arch.ppc);
         if (!long) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
         if (!long) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);
@@ -554,6 +556,10 @@ const Job = struct {
             more.* = how.isTable();
             m.* = if (long and leaves(cx, x)) 8 else 4;
             switch (x) {
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, syms, if (naked) j.func.owner_nav else null);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -600,11 +606,12 @@ const Job = struct {
         var conf = configOf(cx.target);
         conf.frame = !naked and !cx.mod.omit_frame_pointer;
         conf.naked = naked;
+        conf.probe = cx.mod.stack_check;
         try ppc.generate(&f, &s, conf, &sink);
         front.why = "a far jump, or a place far behind a symbol";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, f.places, &sink, syms, texts, naked, toc);
+        j.out.* = try finish(cx, &f, &sink, syms, texts, naked, toc);
         j.out.vars = vars;
     }
 };
@@ -953,7 +960,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
@@ -966,7 +973,7 @@ fn isThread(kind: u32, long: bool) bool {
     };
 }
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool, toc: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *ppc.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool, toc: bool) Error!Mir {
     const gpa = cx.gpa;
     const long = is64(cx.target);
     // As much as it can be: an opposite branch over a long jump is the most.
@@ -1025,20 +1032,20 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
                     },
                 }, x.off);
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..text.len], text);
+            },
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(ppc.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -1048,7 +1055,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .toc = toc, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .toc = toc, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

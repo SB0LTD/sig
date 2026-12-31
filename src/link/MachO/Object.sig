@@ -61,6 +61,8 @@ eh_frame_data: std.ArrayList(u8) = .empty,
 unwind_records: std.ArrayList(UnwindInfo.Record) = .empty,
 unwind_records_indexes: std.ArrayList(UnwindInfo.Record.Index) = .empty,
 data_in_code: std.ArrayList(macho.data_in_code_entry) = .empty,
+/// Load commands of type `LC_LINKER_OPTION`, see `linker_options.sig`.
+linker_options: std.ArrayList([]const u8) = .empty,
 
 alive: bool = true,
 hidden: bool = false,
@@ -95,6 +97,8 @@ pub fn deinit(self: *Object, allocator: Allocator) void {
     }
     self.stab_files.deinit(allocator);
     self.data_in_code.deinit(allocator);
+    for (self.linker_options.items) |command| allocator.free(command);
+    self.linker_options.deinit(allocator);
 }
 
 pub fn parse(self: *Object, macho_file: *MachO) !void {
@@ -139,10 +143,17 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
         if (amt != self.header.?.sizeofcmds) return error.InputOutput;
     }
 
-    var it = LoadCommandIterator.init(&self.header.?, lc_buffer) catch |err| std.debug.panic("bad object: {t}", .{err});
-    while (it.next() catch |err| std.debug.panic("bad object: {t}", .{err})) |lc| switch (lc.hdr.cmd) {
+    var it = LoadCommandIterator.init(&self.header.?, lc_buffer) catch return self.badLoadCommands(macho_file);
+    while (it.next() catch return self.badLoadCommands(macho_file)) |lc| switch (lc.hdr.cmd) {
         .SEGMENT_64 => {
+            const segment = lc.cast(macho.segment_command_64) orelse return self.badLoadCommands(macho_file);
+            if (segment.nsects > (lc.data.len - @sizeOf(macho.segment_command_64)) / @sizeOf(macho.section_64))
+                return self.badLoadCommands(macho_file);
             const sections = lc.getSections();
+            if (self.sections.len + sections.len > max_sections) {
+                try macho_file.reportParseError2(self.index, "more than {d} sections", .{max_sections});
+                return error.MalformedObject;
+            }
             try self.sections.ensureUnusedCapacity(gpa, sections.len);
             for (sections) |sect| {
                 const index = try self.sections.addOne(gpa);
@@ -156,14 +167,17 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
             }
         },
         .SYMTAB => {
-            const cmd = lc.cast(macho.symtab_command).?;
+            const cmd = lc.cast(macho.symtab_command) orelse return self.badLoadCommands(macho_file);
             try self.strtab.resize(gpa, cmd.strsize);
             {
                 const amt = try handle.readPositionalAll(io, self.strtab.items, cmd.stroff + self.offset);
                 if (amt != self.strtab.items.len) return error.InputOutput;
             }
 
-            const symtab_buffer = try gpa.alloc(u8, cmd.nsyms * @sizeOf(macho.nlist_64));
+            // So that the last name ends.
+            if (self.strtab.items.len == 0 or self.strtab.last().? != 0) try self.strtab.append(gpa, 0);
+
+            const symtab_buffer = try gpa.alloc(u8, @as(usize, cmd.nsyms) * @sizeOf(macho.nlist_64));
             defer gpa.free(symtab_buffer);
             {
                 const amt = try handle.readPositionalAll(io, symtab_buffer, cmd.symoff + self.offset);
@@ -180,7 +194,8 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
             }
         },
         .DATA_IN_CODE => {
-            const cmd = lc.cast(macho.linkedit_data_command).?;
+            const cmd = lc.cast(macho.linkedit_data_command) orelse return self.badLoadCommands(macho_file);
+            if (cmd.datasize % @sizeOf(macho.data_in_code_entry) != 0) return self.badLoadCommands(macho_file);
             const buffer = try gpa.alloc(u8, cmd.datasize);
             defer gpa.free(buffer);
             {
@@ -196,11 +211,22 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
         .VERSION_MIN_IPHONEOS,
         .VERSION_MIN_TVOS,
         .VERSION_MIN_WATCHOS,
-        => if (self.platform == null) {
-            self.platform = MachO.Platform.fromLoadCommand(lc);
+        => {
+            // Objects for a Mac and Mac Catalyst name both.
+            const platform = MachO.Platform.fromLoadCommand(lc) orelse {
+                try macho_file.reportParseError2(self.index, "invalid platform: not known", .{});
+                return error.InvalidTarget;
+            };
+            if (self.platform == null or macho_file.platform.eqlTarget(platform)) self.platform = platform;
+        },
+        .LINKER_OPTION => {
+            if (lc.data.len % 8 != 0) return self.badLoadCommands(macho_file);
+            try self.linker_options.ensureUnusedCapacity(gpa, 1);
+            self.linker_options.appendAssumeCapacity(try gpa.dupe(u8, lc.data));
         },
         else => {},
     };
+    try self.checkSymtab(macho_file);
 
     const NlistIdx = struct {
         nlist: macho.nlist_64,
@@ -299,6 +325,53 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
 
     // Finally, we do a post-parse check for -ObjC to see if we need to force load this member anyhow.
     self.alive = self.alive or (macho_file.force_load_objc and self.hasObjC());
+}
+
+fn badLoadCommands(self: *Object, macho_file: *MachO) error{ OutOfMemory, MalformedObject } {
+    macho_file.reportParseError2(self.index, "invalid load commands", .{}) catch |err| return err;
+    return error.MalformedObject;
+}
+
+fn checkNames(self: *Object, macho_file: *MachO) error{ OutOfMemory, MalformedObject }!void {
+    for (self.symtab.items(.nlist), 0..) |nlist, i| {
+        if (nlist.n_strx < self.strtab.items.len) continue;
+        try macho_file.reportParseError2(self.index, "invalid name of symbol {d}", .{i});
+        return error.MalformedObject;
+    }
+}
+
+/// What the rest of the linker takes for granted.
+fn checkSymtab(self: *Object, macho_file: *MachO) error{ OutOfMemory, MalformedObject }!void {
+    try self.checkNames(macho_file);
+    for (self.symtab.items(.nlist)) |nlist| {
+        if (nlist.n_type.bits.is_stab != 0) continue;
+        const name = self.getNStrx(nlist.n_strx);
+        switch (nlist.n_type.bits.type) {
+            .undf, .abs, .pbud => {},
+            .sect => {
+                const is_valid = nlist.n_sect > 0 and nlist.n_sect <= self.sections.len and valid: {
+                    const sect = self.sections.items(.header)[nlist.n_sect - 1];
+                    break :valid nlist.n_value >= sect.addr and nlist.n_value - sect.addr <= sect.size;
+                };
+                if (!is_valid) {
+                    try macho_file.reportParseError2(self.index, "symbol {s} is not in its section", .{name});
+                    return error.MalformedObject;
+                }
+                if (nlist.n_desc.symbol_resolver) {
+                    try macho_file.reportParseError2(self.index, "unsupported: function {s} chooses its implementation when the program starts", .{name});
+                    return error.MalformedObject;
+                }
+            },
+            .indr => {
+                try macho_file.reportParseError2(self.index, "unsupported: symbol {s} is an alias of a symbol of another object", .{name});
+                return error.MalformedObject;
+            },
+            _ => {
+                try macho_file.reportParseError2(self.index, "symbol {s} has an unknown type", .{name});
+                return error.MalformedObject;
+            },
+        }
+    }
 }
 
 pub fn isCstringLiteral(sect: macho.section_64) bool {
@@ -467,6 +540,7 @@ fn initSections(self: *Object, allocator: Allocator, nlists: anytype) !void {
 
         var idx: usize = nlist_start;
         while (idx < nlist_end) {
+            const alias_start = idx;
             const nlist = nlists[idx];
 
             while (idx < nlist_end and
@@ -478,7 +552,7 @@ fn initSections(self: *Object, allocator: Allocator, nlists: anytype) !void {
             else
                 sect.addr + sect.size - nlist.nlist.n_value;
 
-            for (nlist_start..idx) |i| {
+            for (alias_start..idx) |i| {
                 self.symtab.items(.size)[nlists[i].idx] = size;
             }
         }
@@ -684,9 +758,6 @@ pub fn resolveLiterals(self: *Object, lp: *MachO.LiteralPool, macho_file: *MachO
     const gpa = comp.gpa;
     const file = macho_file.getFileHandle(self.file_handle);
 
-    var buffer: std.ArrayList(u8) = .empty;
-    defer buffer.deinit(gpa);
-
     var sections_data: std.AutoHashMap(u32, []const u8) = .empty;
     try sections_data.ensureTotalCapacity(gpa, @intCast(self.sections.items(.header).len));
     defer {
@@ -708,7 +779,7 @@ pub fn resolveLiterals(self: *Object, lp: *MachO.LiteralPool, macho_file: *MachO
                 const atom_off = try macho_file.cast(usize, atom.off);
                 const atom_size = try macho_file.cast(usize, atom.size);
                 const atom_data = data[atom_off..][0..atom_size];
-                const res = try lp.insert(gpa, header.type(), atom_data);
+                const res = try lp.insert(gpa, header, .contents, atom_data);
                 if (!res.found_existing) {
                     res.ref.* = .{ .index = atom.getExtra(macho_file).literal_symbol_index, .file = self.index };
                 } else {
@@ -723,24 +794,61 @@ pub fn resolveLiterals(self: *Object, lp: *MachO.LiteralPool, macho_file: *MachO
             for (subs.items) |sub| {
                 const atom = self.getAtom(sub.atom).?;
                 const relocs = atom.getRelocs(macho_file);
-                assert(relocs.len == 1);
-                const rel = relocs[0];
-                const target = switch (rel.tag) {
-                    .local => rel.getTargetAtom(atom.*, macho_file),
-                    .@"extern" => rel.getTargetSymbol(atom.*, macho_file).getAtom(macho_file).?,
-                };
-                const addend = try macho_file.cast(u32, rel.addend);
-                const target_size = try macho_file.cast(usize, target.size);
-                try buffer.resize(gpa, target_size);
-                const gop = try sections_data.getOrPut(gpa, target.n_sect);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = try self.readSectionData(gpa, io, file, @intCast(target.n_sect));
+                if (relocs.len != 1 or !relocs[0].isPointer()) {
+                    try macho_file.reportParseError2(self.index, "{s},{s}: 0x{x}: a pointer to a literal must have one relocation", .{
+                        header.segName(), header.sectName(), atom.off,
+                    });
+                    return error.AlreadyReported;
                 }
-                const data = gop.value_ptr.*;
-                const target_off = try macho_file.cast(usize, target.off);
-                @memcpy(buffer.items, data[target_off..][0..target_size]);
-                const res = try lp.insert(gpa, header.type(), buffer.items[addend..]);
-                buffer.clearRetainingCapacity();
+                const rel = relocs[0];
+                const target: struct { ref: MachO.Ref, atom: ?*Atom, offset: i64 } = switch (rel.tag) {
+                    .local => .{
+                        .ref = .{ .index = rel.target, .file = self.index },
+                        .atom = rel.getTargetAtom(atom.*, macho_file),
+                        .offset = rel.addend,
+                    },
+                    .@"extern" => target: {
+                        const ref = rel.getTargetSymbolRef(atom.*, macho_file);
+                        // What is not defined gets reported later.
+                        const sym = ref.getSymbol(macho_file) orelse break :target .{
+                            .ref = .{ .index = rel.target, .file = self.index },
+                            .atom = null,
+                            .offset = rel.addend,
+                        };
+                        const target_atom = sym.getAtom(macho_file) orelse break :target .{
+                            .ref = ref,
+                            .atom = null,
+                            .offset = rel.addend,
+                        };
+                        break :target .{
+                            .ref = ref,
+                            .atom = target_atom,
+                            .offset = rel.addend + @as(i64, @intCast(sym.value)),
+                        };
+                    },
+                };
+                // Pointers to equal strings are equal, all others have to point to the same place.
+                const res = res: {
+                    if (target.atom) |target_atom| if (target_atom.file == self.index and
+                        isCstringLiteral(target_atom.getInputSection(macho_file)) and
+                        target.offset >= 0 and target.offset < target_atom.size)
+                    {
+                        const gop = try sections_data.getOrPut(gpa, target_atom.n_sect);
+                        if (!gop.found_existing) {
+                            errdefer _ = sections_data.remove(target_atom.n_sect);
+                            gop.value_ptr.* = try self.readSectionData(gpa, io, file, @intCast(target_atom.n_sect));
+                        }
+                        const start = try macho_file.cast(usize, target_atom.off);
+                        const size = try macho_file.cast(usize, target_atom.size);
+                        const string = gop.value_ptr.*[start..][0..size];
+                        break :res try lp.insert(gpa, header, .contents, string[@intCast(target.offset)..]);
+                    };
+                    var place: [16]u8 = undefined;
+                    mem.writeInt(u32, place[0..4], target.ref.index, .little);
+                    mem.writeInt(u32, place[4..8], target.ref.file, .little);
+                    mem.writeInt(i64, place[8..16], rel.addend, .little);
+                    break :res try lp.insert(gpa, header, if (rel.tag == .local) .atom else .symbol, &place);
+                };
                 if (!res.found_existing) {
                     res.ref.* = .{ .index = atom.getExtra(macho_file).literal_symbol_index, .file = self.index };
                 } else {
@@ -938,89 +1046,100 @@ fn initSymbolStabs(self: *Object, allocator: Allocator, nlists: anytype, macho_f
     const tracy = trace(@src());
     defer tracy.end();
 
-    const SymbolLookup = struct {
-        ctx: *const Object,
-        entries: @TypeOf(nlists),
-
-        fn find(fs: @This(), addr: u64) ?Symbol.Index {
-            // TODO binary search since we have the list sorted
-            for (fs.entries) |nlist| {
-                if (nlist.nlist.n_value == addr) return @intCast(nlist.idx);
-            }
-            return null;
-        }
-    };
-
-    const start: u32 = for (self.symtab.items(.nlist), 0..) |nlist, i| {
-        if (nlist.n_type.bits.is_stab != 0) break @intCast(i);
-    } else @intCast(self.symtab.items(.nlist).len);
-    const end: u32 = for (self.symtab.items(.nlist)[start..], start..) |nlist, i| {
-        if (nlist.n_type.bits.is_stab == 0) break @intCast(i);
-    } else @intCast(self.symtab.items(.nlist).len);
-
-    if (start == end) return;
-
     const syms = self.symtab.items(.nlist);
-    const sym_lookup = SymbolLookup{ .ctx = self, .entries = nlists };
-
-    // We need to cache nlists by name so that we can properly resolve local N_GSYM stabs.
-    // What happens is `ld -r` will emit an N_GSYM stab for a symbol that may be either an
-    // external or private external.
-    var addr_lookup: std.hash_map.String(u64) = .empty;
-    defer addr_lookup.deinit(allocator);
     for (syms) |sym| {
-        if (sym.n_type.bits.type == .sect and (sym.n_type.bits.ext or sym.n_type.bits.pext)) {
-            try addr_lookup.putNoClobber(allocator, self.getNStrx(sym.n_strx), sym.n_value);
-        }
+        if (sym.n_type.bits.is_stab != 0) break;
+    } else return;
+
+    const Place = struct { addr: u64, n_sect: u8 };
+    // The list has the best symbol of an address first.
+    var by_place: std.AutoHashMap(Place, Symbol.Index) = .empty;
+    defer by_place.deinit(allocator);
+    try by_place.ensureTotalCapacity(allocator, @intCast(nlists.len));
+    for (nlists) |entry| {
+        const gop = by_place.getOrPutAssumeCapacity(.{ .addr = entry.nlist.n_value, .n_sect = entry.nlist.n_sect });
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(entry.idx);
     }
 
-    var i: u32 = start;
-    while (i < end) : (i += 1) {
-        const open = syms[i];
-        if (open.n_type.stab != .so) {
-            try macho_file.reportParseError2(self.index, "unexpected symbol stab type 0x{x} as the first entry", .{
-                @backingInt(open.n_type.stab),
+    // `N_GSYM` has only a name. The symbol is external or private external.
+    var by_name: std.hash_map.String(Symbol.Index) = .empty;
+    defer by_name.deinit(allocator);
+    for (nlists) |entry| {
+        if (!entry.nlist.n_type.bits.ext and !entry.nlist.n_type.bits.pext) continue;
+        const gop = try by_name.getOrPut(allocator, self.getNStrx(entry.nlist.n_strx));
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(entry.idx);
+    }
+
+    // A file has the directory, the name, the object it is from, its symbols, and an empty name.
+    var comp_dir: ?u32 = null;
+    var tu_name: ?u32 = null;
+    var sf: ?StabFile = null;
+    errdefer if (sf) |*open| open.stabs.deinit(allocator);
+    for (syms, 0..) |nlist, sym_index| {
+        if (nlist.n_type.bits.is_stab == 0) continue;
+        const i: u32 = @intCast(sym_index);
+        const name = self.getNStrx(nlist.n_strx);
+        switch (nlist.n_type.stab) {
+            .so => {
+                if (sf) |open| {
+                    try self.stab_files.append(allocator, open);
+                    sf = null;
+                    comp_dir = null;
+                    tu_name = null;
+                }
+                if (name.len == 0) {
+                    comp_dir = null;
+                    tu_name = null;
+                } else {
+                    comp_dir = tu_name;
+                    tu_name = i;
+                }
+                continue;
+            },
+            .oso => {
+                if (sf == null) if (tu_name) |index| {
+                    sf = .{ .comp_dir = comp_dir, .tu_name = index, .oso = i };
+                    continue;
+                };
+            },
+            else => {},
+        }
+        const open: *StabFile = if (sf) |*current| current else {
+            try macho_file.reportParseError2(self.index, "unexpected symbol stab type 0x{x} outside of a file", .{
+                @backingInt(nlist.n_type.stab),
             });
             return error.MalformedObject;
-        }
-
-        while (i < end and syms[i].n_type.stab == .so and syms[i].n_sect != 0) : (i += 1) {}
-
-        var sf: StabFile = .{ .comp_dir = i };
-        // TODO validate
-        i += 3;
-
-        while (i < end and syms[i].n_type.stab != .so) : (i += 1) {
-            const nlist = syms[i];
-            var stab: StabFile.Stab = .{};
-            switch (nlist.n_type.stab) {
-                .bnsym => {
-                    stab.is_func = true;
-                    stab.index = sym_lookup.find(nlist.n_value);
-                    // TODO validate
-                    i += 3;
-                },
-                .gsym => {
-                    stab.is_func = false;
-                    stab.index = sym_lookup.find(addr_lookup.get(self.getNStrx(nlist.n_strx)).?);
-                },
-                .stsym => {
-                    stab.is_func = false;
-                    stab.index = sym_lookup.find(nlist.n_value);
-                },
-                _ => {
-                    try macho_file.reportParseError2(self.index, "unhandled symbol stab type 0x{x}", .{@backingInt(nlist.n_type.stab)});
-                    return error.MalformedObject;
-                },
-                else => {
-                    try macho_file.reportParseError2(self.index, "unhandled symbol stab type '{t}'", .{nlist.n_type.stab});
-                    return error.MalformedObject;
-                },
-            }
-            try sf.stabs.append(allocator, stab);
-        }
-
-        try self.stab_files.append(allocator, sf);
+        };
+        const stab: StabFile.Stab = switch (nlist.n_type.stab) {
+            // These are around a function.
+            .bnsym, .ensym => continue,
+            .fun => fun: {
+                // The second one has the size.
+                if (name.len == 0) continue;
+                break :fun .{
+                    .is_func = true,
+                    .index = by_place.get(.{ .addr = nlist.n_value, .n_sect = nlist.n_sect }),
+                };
+            },
+            .gsym => .{ .is_func = false, .index = by_name.get(name) },
+            .stsym, .lcsym => .{
+                .is_func = false,
+                .index = by_place.get(.{ .addr = nlist.n_value, .n_sect = nlist.n_sect }),
+            },
+            _ => {
+                try macho_file.reportParseError2(self.index, "unhandled symbol stab type 0x{x}", .{@backingInt(nlist.n_type.stab)});
+                return error.MalformedObject;
+            },
+            else => {
+                try macho_file.reportParseError2(self.index, "unhandled symbol stab type '{t}'", .{nlist.n_type.stab});
+                return error.MalformedObject;
+            },
+        };
+        try open.stabs.append(allocator, stab);
+    }
+    if (sf) |open| {
+        try self.stab_files.append(allocator, open);
+        sf = null;
     }
 }
 
@@ -1100,7 +1219,12 @@ fn initEhFrameRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fi
     for (relocs.items, 0..) |rel, i| {
         switch (rel.type) {
             .unsigned => {
-                assert((rel.meta.length == 2 or rel.meta.length == 3) and rel.meta.has_subtractor); // TODO error
+                if (!rel.meta.has_subtractor or i == 0) {
+                    try macho_file.reportParseError2(self.index, "{s},{s}: 0x{x}: bad relocation", .{
+                        sect.segName(), sect.sectName(), rel.offset,
+                    });
+                    return error.MalformedObject;
+                }
                 const S: i64 = switch (rel.tag) {
                     .local => rel.meta.symbolnum,
                     .@"extern" => @intCast(nlists[rel.meta.symbolnum].n_value),
@@ -1124,7 +1248,14 @@ fn initEhFrameRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fi
     }
 
     var it = eh_frame.Iterator{ .data = self.eh_frame_data.items };
-    while (try it.next()) |rec| {
+    while (it.next() catch |err| switch (err) {
+        error.MalformedEhFrame => {
+            try macho_file.reportParseError2(self.index, "{s},{s}: invalid entry at offset 0x{x}", .{
+                sect.segName(), sect.sectName(), it.pos,
+            });
+            return error.MalformedObject;
+        },
+    }) |rec| {
         switch (rec.tag) {
             .cie => try self.cies.append(allocator, .{
                 .offset = rec.offset,
@@ -1160,6 +1291,7 @@ fn initEhFrameRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fi
     for (relocs.items) |rel| {
         switch (rel.type) {
             .got => {
+                // The type of the relocation allows nothing else.
                 assert(rel.meta.length == 2 and rel.tag == .@"extern");
                 const cie = for (self.cies.items) |*cie| {
                     if (cie.offset <= rel.offset and rel.offset < cie.offset + cie.getSize()) break cie;
@@ -1198,6 +1330,12 @@ fn initUnwindRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fil
     const data = try self.readSectionData(allocator, io, file, sect_id);
     defer allocator.free(data);
 
+    if (data.len % @sizeOf(macho.compact_unwind_entry) != 0) {
+        try macho_file.reportParseError2(self.index, "size not multiple of record size in '{s},{s}'", .{
+            header.segName(), header.sectName(),
+        });
+        return error.MalformedObject;
+    }
     const nrecs = @divExact(data.len, @sizeOf(macho.compact_unwind_entry));
     const recs = @as([*]align(1) const macho.compact_unwind_entry, @ptrCast(data.ptr))[0..nrecs];
     const sym_lookup = SymbolLookup{ .ctx = self };
@@ -1228,13 +1366,17 @@ fn initUnwindRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fil
                 });
                 return error.MalformedObject;
             }
-            assert(rel.type == .unsigned and rel.meta.length == 3); // TODO error
             const offset = rel.offset - rec_start;
             switch (offset) {
                 0 => switch (rel.tag) { // target symbol
-                    .@"extern" => {
-                        out.atom = self.symtab.items(.atom)[rel.meta.symbolnum];
-                        out.atom_offset = @intCast(rec.rangeStart);
+                    .@"extern" => if (self.getSymbolAtom(rel.meta.symbolnum, rec.rangeStart)) |place| {
+                        out.atom = place.atom;
+                        out.atom_offset = place.offset;
+                    } else {
+                        try macho_file.reportParseError2(self.index, "{s},{s}: 0x{x}: bad relocation", .{
+                            header.segName(), header.sectName(), rel.offset,
+                        });
+                        return error.MalformedObject;
                     },
                     .local => if (self.findAtom(rec.rangeStart)) |atom_index| {
                         out.atom = atom_index;
@@ -1261,9 +1403,14 @@ fn initUnwindRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fil
                     },
                 },
                 24 => switch (rel.tag) { // lsda
-                    .@"extern" => {
-                        out.lsda = self.symtab.items(.atom)[rel.meta.symbolnum];
-                        out.lsda_offset = @intCast(rec.lsda);
+                    .@"extern" => if (self.getSymbolAtom(rel.meta.symbolnum, rec.lsda)) |place| {
+                        out.lsda = place.atom;
+                        out.lsda_offset = place.offset;
+                    } else {
+                        try macho_file.reportParseError2(self.index, "{s},{s}: 0x{x}: bad relocation", .{
+                            header.segName(), header.sectName(), rel.offset,
+                        });
+                        return error.MalformedObject;
                     },
                     .local => if (self.findAtom(rec.lsda)) |atom_index| {
                         out.lsda = atom_index;
@@ -1280,6 +1427,15 @@ fn initUnwindRecords(self: *Object, allocator: Allocator, sect_id: u8, file: Fil
             }
         }
     }
+}
+
+/// Where a symbol of this object is, plus an offset.
+fn getSymbolAtom(self: *const Object, index: u32, addend: u64) ?struct { atom: Atom.Index, offset: u32 } {
+    if (index >= self.symbols.items.len) return null;
+    const atom = self.symtab.items(.atom)[index];
+    if (atom == 0) return null;
+    const offset = math.cast(u32, self.symbols.items[index].value +% addend) orelse return null;
+    return .{ .atom = atom, .offset = offset };
 }
 
 fn parseUnwindRecords(self: *Object, allocator: Allocator, cpu_arch: std.Target.Cpu.Arch, macho_file: *MachO) !void {
@@ -1303,10 +1459,11 @@ fn parseUnwindRecords(self: *Object, allocator: Allocator, cpu_arch: std.Target.
         if (sect.isCode() and sect.size > 0) {
             try superposition.ensureUnusedCapacity(allocator, 1);
             const gop = superposition.getOrPutAssumeCapacity(nlist.n_value);
-            if (gop.found_existing) {
-                assert(gop.value_ptr.atom == atom and gop.value_ptr.size == size);
+            // Another entry of a function has no size of its own. A symbol at the end of a section
+            // can be at the start of the next one.
+            if (!gop.found_existing or size > gop.value_ptr.size) {
+                gop.value_ptr.* = .{ .atom = atom, .size = size };
             }
-            gop.value_ptr.* = .{ .atom = atom, .size = size };
         }
     }
 
@@ -1323,9 +1480,24 @@ fn parseUnwindRecords(self: *Object, allocator: Allocator, cpu_arch: std.Target.
         gop.value_ptr.cu = rec_index;
     }
 
-    const FdeRange = struct { start: u64, end: u64 };
-    var fde_ranges = try std.ArrayList(FdeRange).initCapacity(allocator, self.fdes.items.len);
-    defer fde_ranges.deinit(allocator);
+    const Range = struct {
+        start: u64,
+        end: u64,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return lhs.start < rhs.start;
+        }
+    };
+    var ranges = try std.ArrayList(Range).initCapacity(
+        allocator,
+        self.fdes.items.len + self.unwind_records_indexes.items.len,
+    );
+    defer ranges.deinit(allocator);
+    for (self.unwind_records_indexes.items) |rec_index| {
+        const rec = self.getUnwindRecord(rec_index);
+        const addr = rec.getAtom(macho_file).getInputAddress(macho_file) + rec.atom_offset;
+        ranges.appendAssumeCapacity(.{ .start = addr, .end = addr + rec.length });
+    }
 
     for (self.fdes.items, 0..) |fde, fde_index| {
         const atom = fde.getAtom(macho_file);
@@ -1338,10 +1510,9 @@ fn parseUnwindRecords(self: *Object, allocator: Allocator, cpu_arch: std.Target.
         }
         gop.value_ptr.fde = @intCast(fde_index);
 
-        // Build FDE range for coverage check
-        const pc_range = fde.pc_range;
-        fde_ranges.appendAssumeCapacity(.{ .start = addr, .end = addr + pc_range });
+        ranges.appendAssumeCapacity(.{ .start = addr, .end = addr +| fde.pc_range });
     }
+    mem.sort(Range, ranges.items, {}, Range.lessThan);
 
     for (superposition.keys(), superposition.values()) |addr, meta| {
         if (meta.fde) |fde_index| {
@@ -1372,34 +1543,24 @@ fn parseUnwindRecords(self: *Object, allocator: Allocator, cpu_arch: std.Target.
                 }
             }
         } else if (meta.cu == null and meta.fde == null) {
-            // Check if this address is covered by an existing FDE.
-            // If so, don't create a null record - let the unwinder fall back to DWARF.
-            // This is important for local labels within a function that has DWARF unwind info.
-            const is_covered_by_fde = blk: {
-                if (fde_ranges.items.len == 0) break :blk false;
-
-                // Binary search: find the last FDE where start <= addr
+            // Do not create a null record for a label within a function that has unwind info.
+            const is_covered = blk: {
+                // Binary search: find the last function where start <= addr
                 var left: usize = 0;
-                var right: usize = fde_ranges.items.len;
+                var right: usize = ranges.items.len;
                 while (left < right) {
                     const mid = left + (right - left) / 2;
-                    if (fde_ranges.items[mid].start <= addr) {
+                    if (ranges.items[mid].start <= addr) {
                         left = mid + 1;
                     } else {
                         right = mid;
                     }
                 }
 
-                // Check if the FDE before insertion point covers this address
-                if (left > 0) {
-                    const range = fde_ranges.items[left - 1];
-                    break :blk addr < range.end;
-                }
-                break :blk false;
+                break :blk left > 0 and addr < ranges.items[left - 1].end;
             };
 
-            if (!is_covered_by_fde) {
-                // Create a null record only if not covered by DWARF
+            if (!is_covered) {
                 const rec_index = try self.addUnwindRecord(allocator);
                 const rec = self.getUnwindRecord(rec_index);
                 const atom = self.getAtom(meta.atom).?;
@@ -1628,6 +1789,11 @@ pub fn mergeSymbolVisibility(self: *Object, macho_file: *MachO) void {
         }
         if (sym.flags.weak_ref) {
             global.flags.weak_ref = true;
+        } else {
+            const nlist = self.symtab.items(.nlist)[i];
+            if (nlist.n_type.bits.ext and nlist.n_type.bits.type == .undf and nlist.n_type.bits.is_stab == 0) {
+                global.flags.strong_ref = true;
+            }
         }
     }
 }
@@ -1751,17 +1917,20 @@ pub fn parseAr(self: *Object, macho_file: *MachO) !void {
         if (amt != self.header.?.sizeofcmds) return error.InputOutput;
     }
 
-    var it = LoadCommandIterator.init(&self.header.?, lc_buffer) catch |err| std.debug.panic("bad object: {t}", .{err});
-    while (it.next() catch |err| std.debug.panic("bad object: {t}", .{err})) |lc| switch (lc.hdr.cmd) {
+    var it = LoadCommandIterator.init(&self.header.?, lc_buffer) catch return self.badLoadCommands(macho_file);
+    while (it.next() catch return self.badLoadCommands(macho_file)) |lc| switch (lc.hdr.cmd) {
         .SYMTAB => {
-            const cmd = lc.cast(macho.symtab_command).?;
+            const cmd = lc.cast(macho.symtab_command) orelse return self.badLoadCommands(macho_file);
             try self.strtab.resize(gpa, cmd.strsize);
             {
                 const amt = try handle.readPositionalAll(io, self.strtab.items, cmd.stroff + self.offset);
                 if (amt != self.strtab.items.len) return error.InputOutput;
             }
 
-            const symtab_buffer = try gpa.alloc(u8, cmd.nsyms * @sizeOf(macho.nlist_64));
+            // So that the last name ends.
+            if (self.strtab.items.len == 0 or self.strtab.last().? != 0) try self.strtab.append(gpa, 0);
+
+            const symtab_buffer = try gpa.alloc(u8, @as(usize, cmd.nsyms) * @sizeOf(macho.nlist_64));
             defer gpa.free(symtab_buffer);
             {
                 const amt = try handle.readPositionalAll(io, symtab_buffer, cmd.symoff + self.offset);
@@ -1782,11 +1951,17 @@ pub fn parseAr(self: *Object, macho_file: *MachO) !void {
         .VERSION_MIN_IPHONEOS,
         .VERSION_MIN_TVOS,
         .VERSION_MIN_WATCHOS,
-        => if (self.platform == null) {
-            self.platform = MachO.Platform.fromLoadCommand(lc);
+        => {
+            // Objects for a Mac and Mac Catalyst name both.
+            const platform = MachO.Platform.fromLoadCommand(lc) orelse {
+                try macho_file.reportParseError2(self.index, "invalid platform: not known", .{});
+                return error.InvalidTarget;
+            };
+            if (self.platform == null or macho_file.platform.eqlTarget(platform)) self.platform = platform;
         },
         else => {},
     };
+    try self.checkNames(macho_file);
 }
 
 pub fn updateArSymtab(self: Object, ar_symtab: *Archive.ArSymtab, macho_file: *MachO) error{OutOfMemory}!void {
@@ -2191,7 +2366,7 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
         ctx.strtab.items[n_strx] = 0;
         n_strx += 1;
         // N_SO tu_name
-        macho_file.symtab.items[index] = .{
+        ctx.symtab.items[index] = .{
             .n_strx = n_strx,
             .n_type = .{ .stab = .so },
             .n_sect = 0,
@@ -2280,6 +2455,7 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
             .n_desc = @bitCast(@as(u16, 0)),
             .n_value = 0,
         };
+        index += 1;
     } else {
         assert(self.hasSymbolStabs());
 
@@ -2318,7 +2494,7 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
             // N_OSO path
             ctx.symtab.items[index] = .{
                 .n_strx = n_strx,
-                .n_type = .{ .stab = .so },
+                .n_type = .{ .stab = .oso },
                 .n_sect = 0,
                 .n_desc = @bitCast(@as(u16, 1)),
                 .n_value = sf.getOsoModTime(self),
@@ -2423,12 +2599,16 @@ fn hasSymbolStabs(self: Object) bool {
 
 fn hasObjC(self: Object) bool {
     for (self.symtab.items(.nlist)) |nlist| {
-        const name = self.getNStrx(nlist.n_strx);
-        if (mem.startsWith(u8, name, "_OBJC_CLASS_$_")) return true;
+        if (nlist.n_type.bits.is_stab != 0 or nlist.n_type.bits.type != .sect) continue;
+        if (mem.startsWith(u8, self.getNStrx(nlist.n_strx), "_OBJC_CLASS_$_")) return true;
     }
     for (self.sections.items(.header)) |sect| {
-        if (mem.eql(u8, sect.segName(), "__DATA") and mem.eql(u8, sect.sectName(), "__objc_catlist")) return true;
-        if (mem.eql(u8, sect.segName(), "__TEXT") and mem.eql(u8, sect.sectName(), "__swift")) return true;
+        if (sect.size == 0) continue;
+        if (mem.startsWith(u8, sect.segName(), "__DATA")) {
+            if (mem.eql(u8, sect.sectName(), "__objc_catlist") or
+                mem.eql(u8, sect.sectName(), "__objc_catlist2")) return true;
+        }
+        if (mem.eql(u8, sect.segName(), "__TEXT") and mem.startsWith(u8, sect.sectName(), "__swift")) return true;
     }
     return false;
 }
@@ -2737,26 +2917,29 @@ pub const Nlist = struct {
 };
 
 const StabFile = struct {
-    comp_dir: u32,
+    /// Symbols that have the names.
+    comp_dir: ?u32,
+    tu_name: u32,
+    oso: u32,
     stabs: std.ArrayList(Stab) = .empty,
 
     fn getCompDir(sf: StabFile, object: Object) [:0]const u8 {
-        const nlist = object.symtab.items(.nlist)[sf.comp_dir];
+        const nlist = object.symtab.items(.nlist)[sf.comp_dir orelse return ""];
         return object.getNStrx(nlist.n_strx);
     }
 
     fn getTuName(sf: StabFile, object: Object) [:0]const u8 {
-        const nlist = object.symtab.items(.nlist)[sf.comp_dir + 1];
+        const nlist = object.symtab.items(.nlist)[sf.tu_name];
         return object.getNStrx(nlist.n_strx);
     }
 
     fn getOsoPath(sf: StabFile, object: Object) [:0]const u8 {
-        const nlist = object.symtab.items(.nlist)[sf.comp_dir + 2];
+        const nlist = object.symtab.items(.nlist)[sf.oso];
         return object.getNStrx(nlist.n_strx);
     }
 
     fn getOsoModTime(sf: StabFile, object: Object) u64 {
-        const nlist = object.symtab.items(.nlist)[sf.comp_dir + 2];
+        const nlist = object.symtab.items(.nlist)[sf.oso];
         return nlist.n_value;
     }
 
@@ -2811,6 +2994,9 @@ const InArchive = struct {
     path: []u8,
     size: u32,
 };
+
+/// Section numbers have a byte, zero is for none, and we can add one for tentative definitions.
+const max_sections = 254;
 
 const CompactUnwindCtx = struct {
     rec_index: u32 = 0,
@@ -2954,6 +3140,8 @@ const x86_64 = struct {
                 return .subtractor;
             },
 
+            // A call of a place in this file is a displacement like any other. The assembler of GNU and
+            // older ones of Clang write calls of local functions this way.
             .X86_64_RELOC_BRANCH,
             .X86_64_RELOC_GOT_LOAD,
             .X86_64_RELOC_GOT,
@@ -2961,7 +3149,7 @@ const x86_64 = struct {
             => {
                 if (rel.r_pcrel == 0) return error.NonPcrel;
                 if (rel.r_length != 2) return error.InvalidLength;
-                if (!is_extern) return error.NonExtern;
+                if (!is_extern) return if (rel_type == .X86_64_RELOC_BRANCH) .signed else error.NonExtern;
                 return switch (rel_type) {
                     .X86_64_RELOC_BRANCH => .branch,
                     .X86_64_RELOC_GOT_LOAD => .got_load,

@@ -7,11 +7,11 @@ pub fn build(b: *std.Build) void {
     const optimize: std.builtin.Optimize = .debug;
     const target = b.standardTargetOptions(.{});
 
-    const exe_names: []const []const u8 = &.{ "test", "test-dync" };
-    const lib_names: []const []const u8 = &.{ "foo", "foo-dync" };
-    const lib_link_libc: []const bool = &.{ false, true };
-
-    for (exe_names, lib_names, lib_link_libc) |exe_name, lib_name, dyn_libc| {
+    for (
+        [_][]const u8{ "test", "test-dync" },
+        [_][]const u8{ "foo", "foo-dync" },
+        [_]bool{ false, true },
+    ) |exe_name, lib_name, dyn_libc| {
         const foo = b.addLibrary(.{
             .linkage = .static,
             .name = lib_name,

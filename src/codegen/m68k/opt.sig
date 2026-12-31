@@ -6,9 +6,11 @@
 //! the linker's table, whose places it finds from there too: no register is kept for the table.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -38,7 +40,7 @@ const target_loc = ir.Loc.gp(a1);
 const kept = 7;
 
 /// The processor has registers for floats.
-fn hasFloat(target: *const std.Target) bool {
+pub fn hasFloat(target: *const std.Target) bool {
     return target.cpu.hasAny(.m68k, &.{ .isa_68881, .isa_68882 }) and target.abi.float() != .soft;
 }
 
@@ -89,11 +91,16 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "M68k without LLVM: the linker {t} is not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
     if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "M68k without LLVM: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
-    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, mod, func.ty, &out);
+        return out;
+    }
     return zcu.codegenFail(func.owner_nav, "M68k without LLVM: not supported: {s}", .{front.why});
 }
 
@@ -146,7 +153,9 @@ pub const Abi = struct {
             return;
         }
         if (back) {
-            if (try x.result(b, ret, call_)) |r| {
+            if (x.float and ret.isRuntimeFloat() and ret.floatBits(b.cg.target) == 80) {
+                out.fp0 = true;
+            } else if (try x.result(b, ret, call_)) |r| {
                 out.ret = .{ .value = r };
             } else out.ret = .{ .memory = .{ .in = target_loc, .out = ir.Loc.gp(a0) } };
         }
@@ -272,9 +281,9 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         switch (ty.zigTypeTag(zcu)) {
             .vector => return no("a vector in a function of the C convention"),
-            // C has two more bytes between the exponent and the rest. The compiler's library is
-            // only called by code that has them as Sig does.
-            .float => if (ty.floatBits(b.cg.target) == 80 and !b.of_library and !zcu.comp.skip_linker_dependencies)
+            // Without the 68881 C has no type for it. The compiler's library is only called by code
+            // that has them as Sig does.
+            .float => if (ty.floatBits(b.cg.target) == 80 and !hasFloat(b.cg.target) and !b.of_library and !zcu.comp.skip_linker_dependencies)
                 return no("f80 in a function of the C convention"),
             else => {},
         }
@@ -425,7 +434,7 @@ const Job = struct {
         const halves = try halvesOf(&b, abi);
         f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         const syms = b.syms[0..b.nsym];
         const how = try gpa.alloc(as.How, syms.len);
@@ -492,6 +501,7 @@ const Job = struct {
             .naked = cc == .naked,
             .how = how,
             .refused = &refused,
+            .probe = cx.mod.stack_check,
         };
         if (cc != .auto) {
             // d2-d7, a2-a5 and fp2-fp7.
@@ -506,7 +516,7 @@ const Job = struct {
         front.why = "an instruction that the processor does not have";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, j.func.owner_nav, f.places, &sink, syms, texts, cc == .naked);
+        j.out.* = try finish(cx, j.func.owner_nav, &f, &sink, syms, texts, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -723,11 +733,11 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
-fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.Place, p: *m68k.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, func: *const ir.Func, p: *m68k.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     // As much as it can be: an instruction has at most 11 words.
     var most: usize = @as(usize, p.n) * 22;
@@ -785,16 +795,11 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(m68k.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -804,7 +809,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
     errdefer gpa.free(relocs);
     const strings = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(strings);
-    return .{ .bytes = own, .relocs = relocs, .names = strings, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = strings, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

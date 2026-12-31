@@ -20,15 +20,24 @@ const Entry = struct {
 };
 
 pub fn write(macho_file: *MachO, path: []const u8) !void {
-    const comp = macho_file.base.comp;
-    const gpa = comp.gpa;
-    const io = comp.io;
+    const io = macho_file.base.comp.io;
 
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    const w = &file_writer.interface;
+    try print(macho_file, &file_writer.interface);
+}
+
+/// `--print-map`
+pub fn writeToStdout(macho_file: *MachO) !void {
+    var buffer: [4096]u8 = undefined;
+    var file_writer = std.Io.File.stdout().writer(macho_file.base.comp.io, &buffer);
+    try print(macho_file, &file_writer.interface);
+}
+
+fn print(macho_file: *MachO, w: *std.Io.Writer) !void {
+    const gpa = macho_file.base.comp.gpa;
 
     var files: std.ArrayList(File) = .empty;
     defer files.deinit(gpa);

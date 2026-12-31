@@ -4,7 +4,6 @@ const mem = std.mem;
 const expect = std.testing.expect;
 
 test "@shuffle int" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -47,7 +46,6 @@ test "@shuffle int" {
 
 test "@shuffle int strange sizes" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     try comptime testShuffle(2, 2, 2);
     try testShuffle(2, 2, 2);
     try comptime testShuffle(4, 4, 4);
@@ -123,7 +121,6 @@ fn testShuffle(
 }
 
 test "@shuffle bool 1" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -142,7 +139,6 @@ test "@shuffle bool 1" {
 }
 
 test "@shuffle bool 2" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -161,7 +157,6 @@ test "@shuffle bool 2" {
 }
 
 test "@shuffle f80" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -188,7 +183,6 @@ test "@shuffle f80" {
 }
 
 test "@shuffle f128" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -215,8 +209,6 @@ test "@shuffle f128" {
 }
 
 test "@shuffle u0" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn doTheTest() !void {
             var v: @Vector(4, u0) = @splat(0);

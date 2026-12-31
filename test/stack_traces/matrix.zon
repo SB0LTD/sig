@@ -3426,4 +3426,20 @@
         .link_libc = .lc,
         .frame_pointers = .omit,
     },
+
+    // Windows with the defaults.
+    .{
+        .cpu = .{ .x86_64 = .{} },
+        .os = .{ .windows = .{} },
+        .abi = .{ .gnu = .{} },
+        .cache_mode = .whole,
+        .backend = .selfhosted,
+    },
+    .{
+        .cpu = .{ .aarch64 = .{} },
+        .os = .{ .windows = .{} },
+        .abi = .{ .gnu = .{} },
+        .cache_mode = .whole,
+        .backend = .selfhosted,
+    },
 }

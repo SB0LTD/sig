@@ -95,7 +95,7 @@ cd "$ROOT"
   "-Msig_archive=$ZPM/src/archive/archive.sig" \
   "-Msig_pdb=$ZPM/src/pdb/pdb.sig" \
   --dep opt=sig_opt "-Msig_asm=$ZPM/src/assembler/assembler.sig" \
-  --dep opt=sig_opt --dep assembler=sig_asm "-Msig_cxx=$ZPM/src/cxx/cxx.sig" \
+  --dep opt=sig_opt --dep assembler=sig_asm --dep pdb=sig_pdb "-Msig_cxx=$ZPM/src/cxx/cxx.sig" \
   "-Mstd=$ROOT/lib/std/std.sig" \
   --cache-dir "$CACHE/objects" -lc "-femit-bin=$OUTPUT"
 

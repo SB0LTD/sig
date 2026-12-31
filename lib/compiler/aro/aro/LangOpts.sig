@@ -147,6 +147,8 @@ emulate: Compiler = .no,
 standard: Standard = .default,
 /// -fshort-enums option, makes enums only take up as much space as they need to hold all the values.
 short_enums: bool = false,
+/// `wchar_t` is `unsigned short`: -fshort-wchar.
+short_wchar: bool = false,
 dollars_in_identifiers: bool = true,
 declspec_attrs: bool = false,
 ms_extensions: bool = false,
@@ -169,6 +171,8 @@ gnu_asm: bool = true,
 /// The source is assembly: a line that starts with `#` and no directive is a comment, and `#` in a
 /// macro stands for itself where no parameter follows.
 asm_source: bool = false,
+/// What `__has_feature(thread_sanitizer)` answers.
+thread_sanitizer: bool = false,
 
 /// Preserve comments when preprocessing
 preserve_comments: bool = false,

@@ -1,4 +1,4 @@
-//! `sig ar`, `sig ranlib`, `sig lib` and `sig dlltool` without LLVM: the command lines of GNU ar and
+//! `sig ar`, `sig ranlib`, `sig lib` and `sig dlltool`: the command lines of GNU ar and
 //! ranlib, of Microsoft's librarian and of GNU dlltool, as far as build systems use them.
 
 const std = @import("std");

@@ -26,6 +26,9 @@ hoisted: bool = true,
 referenced: bool = false,
 /// The program that loads the bundle we link, see `MachO.addBundleLoader`.
 executable: bool = false,
+/// Exports that are in another library for the version of the system that we link for. `MachO` makes
+/// libraries of them.
+moved: std.ArrayList(Moved) = .empty,
 
 output_symtab_ctx: MachO.SymtabCtx = .{},
 
@@ -45,6 +48,7 @@ pub fn deinit(self: *Dylib, allocator: Allocator) void {
         allocator.free(rpath);
     }
     self.rpaths.deinit(allocator);
+    self.moved.deinit(allocator);
 }
 
 pub fn parse(self: *Dylib, macho_file: *MachO) !void {
@@ -52,7 +56,7 @@ pub fn parse(self: *Dylib, macho_file: *MachO) !void {
         .tbd => try self.parseTbd(macho_file),
         .dylib => try self.parseBinary(macho_file),
     }
-    try self.initSymbols(macho_file);
+    try self.applyLdSymbols(macho_file);
 }
 
 fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
@@ -64,6 +68,10 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
     const gpa = comp.gpa;
     const file = macho_file.getFileHandle(self.file_handle);
     const offset = self.offset;
+
+    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
 
     log.debug("parsing dylib from binary: {f}", .{@as(Path, self.path)});
 
@@ -94,8 +102,11 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
         if (amt != lc_buffer.len) return error.InputOutput;
     }
 
-    var it = LoadCommandIterator.init(&header, lc_buffer) catch |err| std.debug.panic("bad dylib: {t}", .{err});
-    while (it.next() catch |err| std.debug.panic("bad dylib: {t}", .{err})) |cmd| switch (cmd.hdr.cmd) {
+    // Libraries for a Mac and Mac Catalyst name more than one platform.
+    var platform: ?MachO.Platform = null;
+    var has_platform = false;
+    var it = LoadCommandIterator.init(&header, lc_buffer) catch return self.badLoadCommands(macho_file);
+    while (it.next() catch return self.badLoadCommands(macho_file)) |cmd| switch (cmd.hdr.cmd) {
         .ID_DYLIB => {
             self.id = try Id.fromLoadCommand(gpa, cmd.cast(macho.dylib_command).?, cmd.getDylibPathName());
         },
@@ -121,7 +132,13 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
         },
         .RPATH => {
             const path = cmd.getRpathPathName();
-            try self.rpaths.put(gpa, try gpa.dupe(u8, path), {});
+            const full_path = if (MachO.eatPrefix(path, "@loader_path")) |rest|
+                try gpa.print("{s}{s}", .{ try self.dirname(arena), rest })
+            else
+                try gpa.dupe(u8, path);
+            errdefer gpa.free(full_path);
+            const gop = try self.rpaths.getOrPut(gpa, full_path);
+            if (gop.found_existing) gpa.free(full_path);
         },
         .BUILD_VERSION,
         .VERSION_MIN_MACOSX,
@@ -129,7 +146,10 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
         .VERSION_MIN_TVOS,
         .VERSION_MIN_WATCHOS,
         => {
-            self.platform = MachO.Platform.fromLoadCommand(cmd);
+            has_platform = true;
+            if (MachO.Platform.fromLoadCommand(cmd)) |found| {
+                if (platform == null or !macho_file.platform.canLink(platform.?)) platform = found;
+            }
         },
         else => {},
     };
@@ -140,10 +160,15 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
         return error.MalformedDylib;
     }
 
-    if (self.platform) |platform| {
-        if (!macho_file.platform.eqlTarget(platform)) {
+    self.platform = platform;
+    if (platform == null and has_platform) {
+        try macho_file.reportParseError2(self.index, "invalid platform: not known", .{});
+        return error.InvalidTarget;
+    }
+    if (platform) |found| {
+        if (!macho_file.platform.canLink(found)) {
             try macho_file.reportParseError2(self.index, "invalid platform: {f}", .{
-                platform.fmtTarget(macho_file.getTarget().cpu.arch),
+                found.fmtTarget(macho_file.getTarget().cpu.arch),
             });
             return error.InvalidTarget;
         }
@@ -160,7 +185,20 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
     }
 }
 
+fn badLoadCommands(self: *Dylib, macho_file: *MachO) error{ OutOfMemory, MalformedDylib } {
+    macho_file.reportParseError2(self.index, "invalid load commands", .{}) catch |err| return err;
+    return error.MalformedDylib;
+}
+
+/// Where the library is, for the paths in it that are relative to it.
+pub fn dirname(self: *const Dylib, arena: Allocator) Allocator.Error![]const u8 {
+    const path = try self.path.toString(arena);
+    return fs.path.dirname(path) orelse ".";
+}
+
 const TrieIterator = struct {
+    /// Every edge leads to a node of its own, so there cannot be more of them than bytes.
+    nodes_left: usize,
     stream: std.Io.Reader,
 
     fn readUleb128(it: *TrieIterator) !u64 {
@@ -190,8 +228,8 @@ fn parseTrieNode(
     arena: Allocator,
     prefix: []const u8,
 ) !void {
-    const tracy = trace(@src());
-    defer tracy.end();
+    if (it.nodes_left == 0) return error.EndOfStream;
+    it.nodes_left -= 1;
     const size = try it.readUleb128();
     if (size > 0) {
         const flags = try it.readUleb128();
@@ -203,8 +241,9 @@ fn parseTrieNode(
         };
         if (flags & macho.EXPORT_SYMBOL_FLAGS_REEXPORT != 0) {
             _ = try it.readUleb128(); // dylib ordinal
-            const name = try it.readString();
-            try self.addExport(allocator, if (name.len > 0) name else prefix, out_flags);
+            // What it is called in the other library is of no interest to those who use this one.
+            _ = try it.readString();
+            try self.addExport(allocator, prefix, out_flags);
         } else if (flags & macho.EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER != 0) {
             _ = try it.readUleb128(); // stub offset
             _ = try it.readUleb128(); // resolver offset
@@ -235,7 +274,8 @@ fn parseTrie(self: *Dylib, data: []const u8, macho_file: *MachO) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
 
-    var it: TrieIterator = .{ .stream = .fixed(data) };
+    if (data.len == 0) return;
+    var it: TrieIterator = .{ .nodes_left = data.len, .stream = .fixed(data) };
     try self.parseTrieNode(&it, gpa, arena.allocator(), "");
 }
 
@@ -339,75 +379,15 @@ fn parseTbd(self: *Dylib, macho_file: *MachO) !void {
                 }
             },
             .v4 => |stub| {
-                if (stub.exports) |exports| {
-                    for (exports) |exp| {
-                        if (!matcher.matchesTarget(exp.targets)) continue;
-
-                        if (exp.symbols) |symbols| {
-                            for (symbols) |sym_name| {
-                                try self.addExport(gpa, sym_name, .{});
-                            }
-                        }
-
-                        if (exp.weak_symbols) |symbols| {
-                            for (symbols) |sym_name| {
-                                try self.addExport(gpa, sym_name, .{ .weak = true });
-                            }
-                        }
-
-                        if (exp.objc_classes) |classes| {
-                            for (classes) |sym_name| {
-                                try self.addObjCClass(gpa, sym_name);
-                            }
-                        }
-
-                        if (exp.objc_ivars) |objc_ivars| {
-                            for (objc_ivars) |ivar| {
-                                try self.addObjCIVar(gpa, ivar);
-                            }
-                        }
-
-                        if (exp.objc_eh_types) |objc_eh_types| {
-                            for (objc_eh_types) |eht| {
-                                try self.addObjCEhType(gpa, eht);
-                            }
-                        }
-                    }
-                }
-
-                if (stub.reexports) |reexports| {
-                    for (reexports) |reexp| {
-                        if (!matcher.matchesTarget(reexp.targets)) continue;
-
-                        if (reexp.symbols) |symbols| {
-                            for (symbols) |sym_name| {
-                                try self.addExport(gpa, sym_name, .{});
-                            }
-                        }
-
-                        if (reexp.weak_symbols) |symbols| {
-                            for (symbols) |sym_name| {
-                                try self.addExport(gpa, sym_name, .{ .weak = true });
-                            }
-                        }
-
-                        if (reexp.objc_classes) |classes| {
-                            for (classes) |sym_name| {
-                                try self.addObjCClass(gpa, sym_name);
-                            }
-                        }
-
-                        if (reexp.objc_ivars) |objc_ivars| {
-                            for (objc_ivars) |ivar| {
-                                try self.addObjCIVar(gpa, ivar);
-                            }
-                        }
-
-                        if (reexp.objc_eh_types) |objc_eh_types| {
-                            for (objc_eh_types) |eht| {
-                                try self.addObjCEhType(gpa, eht);
-                            }
-                        }
+                for ([_]?[]const tapi.TbdV4.Symbols{ stub.exports, stub.reexports }) |maybe_list| {
+                    for (maybe_list orelse &.{}) |list| {
+                        if (!matcher.matchesTarget(list.targets)) continue;
+                        for (list.symbols orelse &.{}) |name| try self.addExport(gpa, name, .{});
+                        for (list.weak_symbols orelse &.{}) |name| try self.addExport(gpa, name, .{ .weak = true });
+                        for (list.thread_local_symbols orelse &.{}) |name| try self.addExport(gpa, name, .{ .tlv = true });
+                        for (list.objc_classes orelse &.{}) |name| try self.addObjCClass(gpa, name);
+                        for (list.objc_ivars orelse &.{}) |name| try self.addObjCIVar(gpa, name);
+                        for (list.objc_eh_types orelse &.{}) |name| try self.addObjCEhType(gpa, name);
                     }
                 }
 
@@ -479,7 +459,70 @@ fn addObjCExport(
     try self.addExport(allocator, full_name, .{});
 }
 
-fn initSymbols(self: *Dylib, macho_file: *MachO) !void {
+/// Does what the symbols say that only the linker reads, and removes them.
+fn applyLdSymbols(self: *Dylib, macho_file: *MachO) !void {
+    for (self.exports.items(.name)) |name| {
+        if (mem.startsWith(u8, self.getString(name), ld_symbols.prefix)) break;
+    } else return;
+
+    const gpa = macho_file.base.comp.gpa;
+    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    var hidden: std.array_hash_map.String(void) = .empty;
+    var weak: std.array_hash_map.String(void) = .empty;
+    const platform = macho_file.platform.toApplePlatform();
+    const min_version: u32 = @backingInt(macho_file.platform.version);
+
+    const count = self.exports.len;
+    for (0..count) |i| {
+        const name = self.getString(self.exports.items(.name)[i]);
+        const directive = ld_symbols.parse(name, platform, min_version) orelse continue;
+        switch (directive) {
+            .hide => |symbol| try hidden.put(arena, try arena.dupe(u8, symbol), {}),
+            .weak => |symbol| try weak.put(arena, try arena.dupe(u8, symbol), {}),
+            .add => |symbol| try self.addExport(gpa, try arena.dupe(u8, symbol), .{}),
+            .install_name => |install_name| try self.rename(gpa, install_name),
+            .compatibility_version => |version| self.id.?.compatibility_version = version,
+            .previous => |previous| if (previous.symbol) |symbol_ptr| {
+                const symbol = try arena.dupe(u8, symbol_ptr);
+                const install_name = try arena.dupe(u8, previous.install_name);
+                try hidden.put(arena, symbol, {});
+                try self.moved.append(gpa, .{
+                    .symbol = try self.addString(gpa, symbol),
+                    .install_name = try self.addString(gpa, install_name),
+                    .compatibility_version = previous.compatibility_version orelse self.id.?.compatibility_version,
+                });
+            } else {
+                try self.rename(gpa, previous.install_name);
+                if (previous.compatibility_version) |version| self.id.?.compatibility_version = version;
+            },
+        }
+    }
+
+    // `$ld$add$` is stronger than the others: those are about what the library has.
+    var out: usize = 0;
+    for (0..self.exports.len) |i| {
+        var item = self.exports.get(i);
+        const name = self.getString(item.name);
+        if (mem.startsWith(u8, name, ld_symbols.prefix)) continue;
+        if (i < count and hidden.contains(name)) continue;
+        if (weak.contains(name)) item.flags.weak_import = true;
+        self.exports.set(out, item);
+        out += 1;
+    }
+    self.exports.shrinkRetainingCapacity(out);
+}
+
+fn rename(self: *Dylib, gpa: Allocator, install_name: []const u8) !void {
+    const name = try gpa.dupe(u8, install_name);
+    gpa.free(self.id.?.name);
+    self.id.?.name = name;
+}
+
+/// Called when all exports are known: a library also has those of the ones it re-exports.
+pub fn initSymbols(self: *Dylib, macho_file: *MachO) !void {
     const gpa = macho_file.base.comp.gpa;
 
     const nsyms = self.exports.items(.name).len;
@@ -496,6 +539,7 @@ fn initSymbols(self: *Dylib, macho_file: *MachO) !void {
         symbol.extra = self.addSymbolExtraAssumeCapacity(.{});
         symbol.flags.weak = flags.weak;
         symbol.flags.tlv = flags.tlv;
+        symbol.flags.weak_import = flags.weak_import;
         symbol.visibility = .global;
     }
 }
@@ -910,7 +954,15 @@ const Export = struct {
         abs: bool = false,
         weak: bool = false,
         tlv: bool = false,
+        /// Older systems do not have it.
+        weak_import: bool = false,
     };
+};
+
+pub const Moved = struct {
+    symbol: MachO.String,
+    install_name: MachO.String,
+    compatibility_version: u32,
 };
 
 const std = @import("std");
@@ -932,6 +984,6 @@ const LoadCommandIterator = macho.LoadCommandIterator;
 const MachO = @import("../MachO.sig");
 const Symbol = @import("Symbol.sig");
 const Tbd = tapi.Tbd;
-const fat = @import("fat.sig");
+const ld_symbols = @import("ld_symbols.sig");
 const tapi = @import("../tapi.sig");
 const trace = @import("../../tracy.sig").trace;

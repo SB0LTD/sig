@@ -54,7 +54,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 pub fn generate(cg: *CodeGen, pt: Zcu.PerThread, func: *const InternPool.Key.Func) CodeGen.Error!bool {
     const zcu = pt.zcu;
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (!front.wants(pt, mod, func, cg.air.instructions.len)) return false;
+    if (!front.wants(pt, mod, func, &cg.air)) return false;
     var cx = context(pt, mod, func.ty, cg.air, cg.liveness);
     cx.func = func;
     var failed: ?CodeGen.Error = null;
@@ -264,6 +264,7 @@ const Job = struct {
             .tables = true,
             .masks = simd,
             .cmp64 = simd,
+            .off = front.passesOff(zcu.comp),
         });
         var types: [256]wasm.as.Val = undefined;
         const params = try Abi.signature(&b, zcu.typeToFunc(cx.fn_type).?, &types);
@@ -289,6 +290,8 @@ const Job = struct {
         var room: [4096]u8 = undefined;
         var sink: Sink = .{
             .cg = j.cg,
+            .f = &f,
+            .lines = !cx.mod.strip,
             .syms = b.syms[0..b.nsym],
             .params = @intCast(params.len),
             .wide = cpu.arch == .wasm64,
@@ -305,6 +308,10 @@ const Job = struct {
 /// Instructions go into `Mir` as bytes, but for those the linker has a part in.
 const Sink = struct {
     cg: *CodeGen,
+    f: *const ir.Func,
+    /// Whether anybody wants to know them, and the place of the last instruction in `f.places`.
+    lines: bool,
+    loc: u32 = 0,
     syms: []const front.Sym,
     /// How many parameters the function has: the numbers of the first locals.
     params: u32,
@@ -322,6 +329,16 @@ const Sink = struct {
     }
     pub fn inst(x: *Sink, m: M) Fail!void {
         const cg = x.cg;
+        if (x.lines and m.loc != 0 and m.loc != x.loc) {
+            x.loc = m.loc;
+            const at = x.f.places[m.loc - 1];
+            try x.flush();
+            try cg.addInst(.{ .tag = .dbg_line, .data = .{ .payload = try cg.addExtra(@as(Mir.DbgLineColumn, .{
+                .func = if (at.scope == 0) cg.func_index else @fromBackingInt(@intCast(x.f.scopes[at.scope - 1].func)),
+                .line = at.line,
+                .column = at.column,
+            })) } });
+        }
         switch (m.op) {
             .address => {
                 try x.flush();

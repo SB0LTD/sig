@@ -21,6 +21,7 @@ debug_addr: Addr,
 frame: Frame,
 debug_info: Info,
 debug_line: Line,
+debug_loclists: Loclists,
 debug_rnglists: Rnglists,
 debug_str_offsets: StrOffsets,
 
@@ -263,6 +264,9 @@ pub const Func = struct {
     debug_line_ni: link.MappedFile.Node.Index.Optional,
     debug_line_first_reloc: Reloc.Index,
     debug_line_size: usize,
+    /// Only where variables may move: in optimized code.
+    debug_loclists_ni: link.MappedFile.Node.Index.Optional,
+    debug_loclists_size: usize,
     debug_rnglists_offset: usize,
     debug_rnglists_size: u5,
 
@@ -381,6 +385,13 @@ pub const Line = struct {
         line_range: u8,
         opcode_base: u8,
     };
+};
+
+/// The header, and for each function its lists one after the other. They are not counted: each is
+/// found by its offset in the section.
+pub const Loclists = struct {
+    header_ni: link.MappedFile.Node.Index.Optional,
+    header_size: usize,
 };
 
 pub const Rnglists = struct {
@@ -985,15 +996,19 @@ pub const WipFunc = struct {
         info_writer: link.MappedFile.Node.Writer,
         info_func_length_offset: usize,
         line_writer: link.MappedFile.Node.Writer,
+        /// The function's part of `.debug_loclists`. It has no relocations.
+        locations: std.Io.Writer.Allocating,
 
         pub fn init(debug: *Debug, pt: Zcu.PerThread) void {
             debug.pt = pt;
+            debug.locations = .init(pt.zcu.gpa);
             debug.is_empty = true;
             debug.blocks = .empty;
         }
 
         pub fn deinit(debug: *Debug) void {
             const gpa = debug.pt.zcu.gpa;
+            debug.locations.deinit();
             debug.line_writer.deinit();
             debug.info_writer.deinit();
             debug.blocks.deinit(gpa);
@@ -1160,6 +1175,45 @@ pub const WipFunc = struct {
             if (opt_name) |name| try dwarf.strx(di_nw, name);
             try dwarf.refType(debug.pt, di_nw, .{}, ty);
             try dwarf.exprLoc(di_nw, loc);
+            debug.is_empty = false;
+        }
+
+        /// The same for a variable that moves. `list`: the entries of a list of locations whose
+        /// addresses count from the start of the function, and its end.
+        pub fn genLocalVarLocations(debug: *Debug, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) link.Error!void {
+            const func = debug.wip_func.func.ptr(debug.wip_func.dwarf);
+            const lists_ni = func.debug_loclists_ni.unwrap() orelse
+                return debug.genLocalVarDebugInfo(tag, name, ty, .empty);
+            const start = debug.locations.writer.end;
+            debug.addLocations(list) catch return error.OutOfMemory;
+            debug.genLocalVarLocationsInner(tag, name, ty, lists_ni, start) catch |err| switch (err) {
+                else => |e| return e,
+                error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
+            };
+        }
+        fn addLocations(debug: *Debug, list: []const u8) !void {
+            const w = &debug.locations.writer;
+            try w.writeByte(DW.LLE.base_addressx);
+            try debug.wip_func.dwarf.addrxSym(w, debug.wip_func.func_si);
+            try w.writeAll(list);
+        }
+        fn genLocalVarLocationsInner(
+            debug: *Debug,
+            tag: LocalVarTag,
+            name: []const u8,
+            ty: Type,
+            lists_ni: link.MappedFile.Node.Index,
+            start: usize,
+        ) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            const di_nw = &debug.info_writer;
+            try dwarf.abbrevCode(di_nw, switch (tag) {
+                .arg => .arg_locations,
+                .local_var => .local_var_locations,
+            });
+            try dwarf.strx(di_nw, name);
+            try dwarf.refType(debug.pt, di_nw, .{}, ty);
+            try dwarf.secOffset(di_nw, lists_ni, start);
             debug.is_empty = false;
         }
 
@@ -1760,6 +1814,10 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
             .header_ni = .none,
             .header_size = 0,
         },
+        .debug_loclists = .{
+            .header_ni = .none,
+            .header_size = 0,
+        },
         .debug_rnglists = .{
             .header_ni = .none,
             .header_first_reloc = .none,
@@ -1964,6 +2022,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
         .debug_line_ni = .none,
         .debug_line_first_reloc = .none,
         .debug_line_size = 0,
+        .debug_loclists_ni = .none,
+        .debug_loclists_size = 0,
         .debug_rnglists_offset = 0,
         .debug_rnglists_size = 0,
     };
@@ -2626,7 +2686,7 @@ pub fn genDebugLinePadding(
             var length_size: u6 = 1;
             while (length.len - length_size >= @as(u64, 1) << (7 * length_size)) length_size += 1;
             std.leb.writeExtended(length[0..length_size], .unsigned, length.len - length_size);
-            length[length_size] = DW.LNE.padding;
+            length[length_size] = DW.LNE.ZIG_padding;
             const rest = length[length_size + 1 ..];
             mf.zeroRange(rest.ptr - padding.ptr + file_offset, rest.len) catch |err| switch (err) {
                 else => |e| return e,
@@ -2637,6 +2697,14 @@ pub fn genDebugLinePadding(
             };
         },
     }
+}
+
+pub fn genDebugLoclistsHeader(dwarf: *Dwarf, dlh_w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try dwarf.genUnitLength(dlh_w);
+    try dlh_w.writeInt(u16, 5, dwarf.endian);
+    try dlh_w.writeAll(&.{ @backingInt(dwarf.address_size), 0 });
+    try dlh_w.writeInt(u32, 0, dwarf.endian);
+    dwarf.debug_loclists.header_size = dlh_w.end;
 }
 
 pub fn genDebugRnglistsHeader(dwarf: *Dwarf, drh_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
@@ -2949,12 +3017,14 @@ fn updateGlobalInner(
         .@"export" => nav.name,
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
-    const loc: Loc = if (nav_threadlocal) switch (arch) {
+    const emulated_tls = zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls;
+    // A function finds it, which no debugger calls.
+    const loc: Loc = if (nav_threadlocal and emulated_tls) .empty else if (nav_threadlocal) switch (arch) {
         .x86_64, .x86, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
-        .loongarch64, .arm,
+        .loongarch64, .arm, .aarch64, .aarch64be,
         => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
@@ -4026,7 +4096,11 @@ fn updateConstInner(
             const zir = &zcu.fileByIndex(resolved_src_inst.file).zir.?;
             const decl = zir.getDeclaration(resolved_src_inst.inst);
             const is_empty = func_type.param_types.len == 0 and !func_type.is_var_args;
-            const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
+            // An instance of a generic function is in no namespace, what it was made of is.
+            const parent_ty: Type = .fromInterned(ip.namespacePtr(switch (func.generic_owner) {
+                else => |owner| ip.getNav(zcu.funcInfo(owner).owner_nav),
+                .none => nav,
+            }.analysis.?.namespace).owner_type);
             if (func.generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
                 try dwarf.abbrevCode(
                     di_nw,
@@ -5788,6 +5862,8 @@ pub const AbbrevCode = enum {
     comptime_value_field_comptime,
     comptime_value_elem_runtime,
     comptime_value_elem_comptime,
+    arg_locations,
+    local_var_locations,
     // low-frequency should appear last
     module_dependency,
     module,
@@ -6953,6 +7029,22 @@ pub const AbbrevCode = enum {
                 .{ .name, .strx },
                 .{ .type, .ref8 },
                 .{ .location, .exprloc },
+            },
+        },
+        .arg_locations = .{
+            .tag = .formal_parameter,
+            .attrs = &.{
+                .{ .name, .strx },
+                .{ .type, .ref8 },
+                .{ .location, .sec_offset },
+            },
+        },
+        .local_var_locations = .{
+            .tag = .variable,
+            .attrs = &.{
+                .{ .name, .strx },
+                .{ .type, .ref8 },
+                .{ .location, .sec_offset },
             },
         },
         .unnamed_arg = .{

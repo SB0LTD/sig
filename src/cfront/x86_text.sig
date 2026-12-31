@@ -93,9 +93,9 @@ const Text = struct {
         var m = m0;
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
+        if (m.op == .endbr) return t.write(m);
         if (t.phase != .body) return t.prologue(m);
         if (!t.l.dynamic or t.ended) return t.write(m);
         try t.release(&m);
@@ -261,13 +261,17 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const conf: x86_32.Config = .{
         .saved_gp = saved,
         .sse41 = m.features.sse41,
+        .avx = m.features.avx,
         .popcnt = m.features.popcnt,
         .lzcnt = m.features.lzcnt,
         .bmi = m.features.bmi,
-        .in_align = aligned,
+        // Whoever calls it may know no more than words.
+        .in_align = if (l.g.force_align) 4 else aligned,
         .call_align = aligned,
         .pop = l.pops,
         .how = how,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
     };
     try x86_32.select(f, s, &conf);
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic).run(f, s, conf) else try opt.regalloc.For(x86_32.Target).run(f, s, conf);

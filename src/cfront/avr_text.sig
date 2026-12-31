@@ -118,8 +118,7 @@ const Text = struct {
             const m = &list[k];
             if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                 t.loc = m.loc;
-                const where = t.l.locs.items[m.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(m.loc);
             }
             switch (m.kind) {
                 .plain => {
@@ -253,7 +252,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .io = m.avr.io,
         .low_first = m.avr.low_first,
         .rampz = m.avr.rampz,
-        .kind = if (l.g.interrupt) .interrupt else if (isVector(l.g.link)) .signal else .normal,
+        .kind = if (l.g.interrupt) .interrupt else if (l.g.signal or isVector(l.g.link)) .signal else .normal,
         .frame = l.dynamic,
         .lib = lib,
     }, &t);

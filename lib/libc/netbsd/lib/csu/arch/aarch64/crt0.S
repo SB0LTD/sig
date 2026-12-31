@@ -36,6 +36,7 @@ RCSID("$NetBSD: crt0.S,v 1.2 2018/11/26 17:37:44 joerg Exp $")
 STRONG_ALIAS(_start,__start)
 
 _ENTRY(__start)
+	hint	#34			/* bti c */
 	/*
 	 * void ___start(void (*cleanup)(void),
 	 *    struct ps_strings *ps_strings);
@@ -43,3 +44,14 @@ _ENTRY(__start)
 	mov	x1, x2
 	b	___start
 END(__start)
+
+	.section .note.gnu.property, "a"
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000000
+	.long 4
+	.long 3			/* BTI, PAC */
+	.long 0

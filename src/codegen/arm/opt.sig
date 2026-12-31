@@ -6,8 +6,10 @@
 //! (CodeGen.sig).
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const target_util = @import("../../target.sig");
 const Air = @import("../../Air.sig");
@@ -143,14 +145,21 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (missing(&mod.resolved_target.result)) |x| {
+    if (@import("../code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what| {
+        front.why = what;
+        return null;
+    }
+    if (missing(&mod.resolved_target.result) orelse shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| {
         front.why = x;
         return null;
     }
     var cx = context(pt, mod, func.ty, air.*, liveness);
     cx.func = &func;
     var out: ?Mir = null;
-    return if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+    if (!try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return null;
+    errdefer out.?.deinit(zcu.gpa);
+    try shell.wrap(zcu, mod, func.ty, &out.?);
+    return out.?;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -636,6 +645,7 @@ const Job = struct {
             .double = false,
             .divide = false,
             .flush = true,
+            .off = front.passesOff(zcu.comp),
         });
         try wholeEntries(&f, zcu, b.syms[0..b.nsym]);
         if (cpu.thumb1 and !naked and losesHigh(&f)) return no("inline assembly that changes r8 to r11, on this processor, in a function that is not naked");
@@ -688,7 +698,7 @@ const Job = struct {
         try words.finish();
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, &cpu, f.places, &words, syms, texts, aligned, !naked);
+        j.out.* = try finish(cx, &cpu, &f, &words, syms, texts, aligned, !naked);
         j.out.*.?.vars = vars;
     }
 };
@@ -1105,7 +1115,7 @@ fn threadLocal(cpu: *const Cpu, b: []u8, d: u8) Holes {
     return .{ .h = .{ .{ .at = 12, .kind = .tls }, undefined }, .n = 1 };
 }
 
-fn finish(cx: *const front.Ctx, cpu: *const Cpu, places: []const ir.Place, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool, framed: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, cpu: *const Cpu, func: *const ir.Func, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool, framed: bool) Error!Mir {
     const gpa = cx.gpa;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     errdefer {
@@ -1163,12 +1173,11 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, places: []const ir.Place, w: *a
     }
     const code = try gpa.dupe(u8, w.b[0..w.n]);
     errdefer gpa.free(code);
-    const lines = try gpa.alloc(Mir.Line, w.nl);
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    for (w.lines[0..w.nl]) |x| try marks.step(gpa, func, x.at, x.loc);
+    const lines = try marks.finish(gpa, func, @intCast(code.len));
     errdefer gpa.free(lines);
-    for (lines, w.lines[0..w.nl]) |*to, x| {
-        const place = places[x.loc - 1];
-        to.* = .{ .at = x.at, .line = place.line, .column = place.column };
-    }
     const frame = try gpa.dupe(arm32.Unwind, w.unwind[0..w.nu]);
     errdefer gpa.free(frame);
     return .{ .code = code, .refs = try refs.toOwnedSlice(gpa), .thumb = cpu.thumb, .lines = lines, .frame = frame, .framed = framed };
@@ -1180,7 +1189,7 @@ fn targetOf(gpa: Allocator, x: front.Sym) Error!Mir.Target {
         .name => |name| .{ .name = try gpa.dupe(u8, name) },
         .lazy => |ty| .{ .lazy = .{ .kind = .const_data, .ty = ty } },
         .lazy_code => |ty| .{ .lazy = .{ .kind = .code, .ty = ty } },
-        .breakpoint, .assembly, .cas16, .count, .guard, .pause => no("the address of an instruction"),
+        .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => no("the address of an instruction"),
     };
 }
 

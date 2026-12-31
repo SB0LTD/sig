@@ -1,6 +1,7 @@
 const std = @import("../std.sig");
 const assert = std.safety.assert;
 
+pub const Compress = @import("zstd/Compress.sig");
 pub const Decompress = @import("zstd/Decompress.sig");
 
 /// Recommended amount by the standard. Lower than this may result in inability
@@ -164,4 +165,8 @@ test "skippable frame" {
         "\xFF\xFF"; // the bytes that are skipped
 
     try testExpectDecompress("", input_raw);
+}
+
+test {
+    _ = Compress;
 }

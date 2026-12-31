@@ -215,8 +215,7 @@ fn Text(comptime A: type) type {
                 const m = &list[k];
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m.op);
                 if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else try t.p("\t.word 0x{x:0>8}\n", .{A.as.encode(m.*) catch return error.Unsupported});
@@ -321,7 +320,7 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
 pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     if (l.m.arch == .loongarch64) {
         try opt.loongarch64.select(l.f, s);
-        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on });
+        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on, .probe = l.m.o.probe });
     }
     const m = l.m;
     const f = l.f;
@@ -344,6 +343,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .c = false,
         .frame = true,
         .varargs = l.va.on,
+        .probe = l.m.o.probe,
     });
 }
 

@@ -40,7 +40,7 @@ echo "sbpf-solana: compiling entrypoint probe to a loadable .so ..."
   -target sbf-solana-solana \
   -OReleaseSmall \
   -fstrip \
-  ${SBPF_SIG_FLAGS:-} \
+  ${SBPF_SIG_FLAGS:--fno-llvm} \
   --Sig-lib-dir "$ROOT/lib" \
   --cache-dir "$TMP/cache" \
   --global-cache-dir "$TMP/global-cache" \
@@ -140,5 +140,46 @@ if [ -n "${SBPF_SOLANA_OUTPUT:-}" ]; then
   mkdir -p "$(dirname "$SBPF_SOLANA_OUTPUT")"
   cp "$OUT" "$SBPF_SOLANA_OUTPUT"
 fi
+
+# ── Every version of sBPF: e_flags says which (u32 LE at 48) ──────────────
+# Before version 3 the file has sections and a table of dynamic symbols; a call of the
+# system's functions is `call -1` there, which the loader completes by the symbol's name.
+build() { # kind, version, file, source
+  "$SIG" build-$1 $5 \
+    -target sbf-solana-solana -mcpu "$2" -OReleaseSafe \
+    ${SBPF_SIG_FLAGS:-} \
+    --Sig-lib-dir "$ROOT/lib" --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" \
+    -femit-bin="$3" "$ROOT/test/$4"
+}
+for v in 0 1 2 3; do
+  for source in sbpf_solana_entrypoint_probe.sig sbpf_solana_deep_probe.sig; do
+    so="$TMP/$v.so"
+    build lib "sbpfv$v" "$so" "$source" -dynamic
+    test "$(od -An -tx1 -j16 -N4 "$so" | tr -d ' \n')" = 0300f700
+    test "$(od -An -tx1 -j48 -N4 "$so" | tr -d ' \n')" = "0${v}000000"
+    hex="$(od -An -v -tx1 "$so" | tr -d ' \n')"
+    if [ "$v" = 3 ]; then
+      printf '%s' "$hex" | grep -q 85000000bd597520
+    else
+      printf '%s' "$hex" | grep -q 85000000ffffffff
+      grep -aqF sol_log_ "$so"
+      grep -aqF .dynsym "$so"
+    fi
+    echo "sbpf-solana: version $v, $source passed"
+  done
+  # C, by the compiler's own front end.
+  so="$TMP/c$v.so"
+  build lib "sbpfv$v" "$so" sbpf_solana_probe.c -dynamic
+  test "$(od -An -tx1 -j16 -N4 "$so" | tr -d ' \n')" = 0300f700
+  test "$(od -An -tx1 -j48 -N4 "$so" | tr -d ' \n')" = "0${v}000000"
+  grep -aqF 'hello from C' "$so"
+  echo "sbpf-solana: version $v, C passed"
+  obj="$TMP/$v.o"
+  build obj "sbpfv$v" "$obj" sbpf_solana_deep_probe.sig ""
+  test "$(od -An -tx1 -j16 -N4 "$obj" | tr -d ' \n')" = 0100f700
+  build lib "sbpfv$v" "$TMP/$v.a" sbpf_solana_deep_probe.sig -static
+  test "$(head -c 7 "$TMP/$v.a")" = '!<arch>'
+  echo "sbpf-solana: version $v, object file and static library passed"
+done
 
 echo "sbf-solana-solana target contract passed: $SIG"

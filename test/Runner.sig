@@ -2777,7 +2777,8 @@ const Compiler = struct {
                     argv.appendAssumeCapacity(executor);
                     break :use_executor true;
                 } else continue :use_executor .bad_os_or_cpu,
-                .qemu => |executor| if (runner.args.enable_qemu) {
+                // A debugger would debug qemu itself.
+                .qemu => |executor| if (runner.args.enable_qemu and check != .gdb and check != .lldb) {
                     argv.appendAssumeCapacity(executor);
                     if (need_cross_libc) {
                         argv.appendSliceAssumeCapacity(&.{ "-L", try std.Io.Dir.path.join(arena, &.{

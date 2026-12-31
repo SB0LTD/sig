@@ -96,6 +96,9 @@
         .libfuzzer = .{
             .path = "libfuzzer",
         },
+        .trace_pc_guard = .{
+            .path = "trace_pc_guard",
+        },
         .load_dynamic_library = .{
             .path = "load_dynamic_library",
         },

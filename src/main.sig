@@ -36,12 +36,16 @@ const Module = @import("Module.sig");
 test {
     _ = @import("codegen.sig");
     _ = @import("link/MachO.sig");
+    _ = @import("link/Wasm/Flush.sig");
+    _ = @import("link/Wasm/Object.sig");
     _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
     _ = @import("triple.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
+    _ = @import("cfront/Btf.sig");
+    _ = @import("link/bpf.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them
@@ -70,6 +74,7 @@ pub fn wasi_cwd() Io.Dir {
 
 const fatal = std.process.fatal;
 const DarwinOptions = link.File.OpenOptions.DarwinOptions;
+const WindowsOptions = link.File.OpenOptions.WindowsOptions;
 
 /// This can be global since stdin is a singleton.
 var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
@@ -374,9 +379,15 @@ fn mainArgs(
             });
         },
         .clang, .@"-cc1", .@"-cc1as" => {
-            fatal("`sig {s}` unavailable: Clang is no longer part of Sig; `sig cc` and `sig c++` compile C and C++", .{cmd});
+            dev.check(.cc_command);
+            return process.exit(try clangOrQueries(arena, io, environ_map, args));
         },
-        .@"ld.lld", .@"lld-link", .@"wasm-ld" => {
+        .@"lld-link" => {
+            dev.check(.coff_linker);
+            // Our own linker with the command line of link.exe.
+            return process.exit(try @import("link/Coff/Driver.sig").main(gpa, io, environ_map, args[2..]));
+        },
+        .@"ld.lld", .@"wasm-ld" => {
             fatal("`sig {s}` unavailable: LLD is no longer part of Sig; link with `sig cc`, `sig build-exe` or `sig build-lib`", .{cmd});
         },
         .cc => {
@@ -637,8 +648,8 @@ const compile_usage =
     \\    plan9                   Plan 9 from Bell Labs object format
     \\    spirv                   Standard, Portable Intermediate Representation V (SPIR-V)
     \\    wasm                    WebAssembly
-    \\    hex  (planned feature)  Intel IHEX
-    \\    raw  (planned feature)  Dump machine code directly
+    \\    hex                     A program as Intel HEX, for programmers of flash memory
+    \\    raw                     A program as the bytes that it puts into memory
     \\  -mcpu [cpu]               Specify target CPU and feature set
     \\  -mcmodel=[model]          Limit range of code and data virtual addresses
     \\    default
@@ -662,6 +673,16 @@ const compile_usage =
     \\  -fno-stack-check          Disable stack probing in safe builds
     \\  -fstack-protector         Enable stack protection in unsafe builds
     \\  -fno-stack-protector      Disable stack protection in safe builds
+    \\  -fcf-protection[=mode]    Mark the targets of indirect branches on x86
+    \\    full                    (Default) Work with a shadow stack too
+    \\    branch                  Only mark the targets
+    \\    return                  Only work with a shadow stack
+    \\    none                    Neither
+    \\  -mbranch-protection=[mode] Protect branches on ARM64
+    \\    standard                Mark the targets of indirect branches, sign return addresses
+    \\    bti                     Only mark the targets
+    \\    pac-ret[+leaf][+b-key]  Only sign return addresses
+    \\    none                    Neither
     \\  -fvalgrind                Include valgrind client requests in release builds
     \\  -fno-valgrind             Omit valgrind client requests in debug builds
     \\  -fsanitize-c[=mode]       Enable C undefined behavior detection in unsafe builds
@@ -735,8 +756,8 @@ const compile_usage =
     \\      none                     (default) No build ID
     \\  --eh-frame-hdr                 Enable C++ exception handling by passing --eh-frame-hdr to linker
     \\  --no-eh-frame-hdr              Disable C++ exception handling by passing --no-eh-frame-hdr to linker
-    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF)
-    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF)
+    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF, COFF)
+    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF), or as a number or another symbol (COFF)
     \\  --icf=[none|safe|all]          Let functions with identical code share one copy
     \\  --emit-relocs                  Enable output of relocation sections for post build tools
     \\  -z [arg]                       Set linker extension flags
@@ -788,6 +809,11 @@ const compile_usage =
     \\  -map [path]                    (Darwin) write a list of all sections and symbols
     \\  -platform_version [platform] [min] [sdk] (Darwin) versions for the load commands
     \\  -adhoc_codesign                (Darwin) sign the output without identity (-no_adhoc_codesign: never)
+    \\  --delayload [dll]              (Windows) load a dynamic library when one of its functions is called for the first time
+    \\  -[option]:[value]              (Windows) option of link.exe: align, allowisolation, appcontainer, cetcompat, delay,
+    \\                                 dependentloadflag, driver, export, failifmismatch, filealign, fixed, force, functionpadmin,
+    \\                                 guard, heap, integritycheck, manifest, manifestinput, manifestuac, merge, opt, order,
+    \\                                 osversion, safeseh, section, stub, swaprun and others; `sig cc` takes them as -Wl,/[option]:[value]
     \\  -fixup_chains                  (Darwin) use chained fixups (-no_fixup_chains: never); the default depends on the deployment target
     \\  --import-memory                (WebAssembly) import memory from the environment
     \\  --export-memory                (WebAssembly) export memory to the host (Default unless --import-memory used)
@@ -1108,6 +1134,7 @@ fn buildOutputType(
     var dead_strip_dylibs: bool = false;
     var force_load_objc: bool = false;
     var darwin_options: DarwinOptions = .{};
+    var windows_options: WindowsOptions = .{};
     var discard_local_symbols: bool = false;
     var contains_res_file: bool = false;
     var reference_trace: ?u32 = null;
@@ -1624,6 +1651,8 @@ fn buildOutputType(
                         mod_opts.stack_protector = Compilation.default_stack_protector_buffer_size;
                     } else if (mem.eql(u8, arg, "-fno-stack-protector")) {
                         mod_opts.stack_protector = 0;
+                    } else if (Module.protectsBranches(arg)) {
+                        mod_opts.protect_branches = arg;
                     } else if (mem.eql(u8, arg, "-mred-zone")) {
                         mod_opts.red_zone = true;
                     } else if (mem.eql(u8, arg, "-mno-red-zone")) {
@@ -1958,6 +1987,8 @@ fn buildOutputType(
                         .allow_so_scripts = allow_so_scripts,
                     })) {
                         // Only the linker for Mach-O knows it.
+                    } else if (try windows_options.parse(arena, io, arg, &args_iter)) {
+                        // Only the linker for Windows knows it.
                     } else {
                         fatal("unrecognized parameter: {s}", .{arg});
                     }
@@ -2049,6 +2080,8 @@ fn buildOutputType(
                 assembly,
                 preprocessor,
                 version,
+                /// -fsyntax-only
+                check,
             };
             var c_out_mode: ?COutMode = null;
             var out_path: ?[]const u8 = null;
@@ -2073,8 +2106,13 @@ fn buildOutputType(
                             out_path = it.only_arg;
                         }
                     },
-                    .c, .r => c_out_mode = .object, // -c or -r
-                    .asm_only => c_out_mode = .assembly, // -S
+                    // -c or -r, -S; -fsyntax-only is stronger.
+                    .c, .r => if (c_out_mode != .check) {
+                        c_out_mode = .object;
+                    },
+                    .asm_only => if (c_out_mode != .check) {
+                        c_out_mode = .assembly;
+                    },
                     .preprocess_only => c_out_mode = .preprocessor, // -E
                     .version => {
                         c_out_mode = .version; // --version
@@ -2098,9 +2136,26 @@ fn buildOutputType(
                             .search_strategy = lib_search_strategy,
                             .allow_so_scripts = allow_so_scripts,
                         })) continue;
+                        // The libraries and the linker have to know it too.
+                        if (Module.protectsBranches(it.other_args[0])) {
+                            mod_opts.protect_branches = it.other_args[0];
+                            continue;
+                        }
+                        if (mem.eql(u8, it.other_args[0], "-fsyntax-only")) {
+                            c_out_mode = .check;
+                            disable_c_depfile = true;
+                        }
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
-                    .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
+                    .positional => if (file_ext == null and mem.eql(u8, it.only_arg, "-")) {
+                        // Standard input without `-x`: the language is that of the command, as in
+                        // `cc -dM -E - </dev/null`.
+                        try create_module.c_source_files.append(arena, .{
+                            .owner = undefined,
+                            .src_path = it.only_arg,
+                            .ext = if (arg_mode == .cpp) .cpp else .c,
+                        });
+                    } else switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
                         .assembly, .assembly_with_cpp, .c, .cpp, .ll, .bc, .h, .hpp, .hm, .hmm, .m, .mm => {
                             try create_module.c_source_files.append(arena, .{
                                 // Populated after module creation.
@@ -2213,8 +2268,8 @@ fn buildOutputType(
                     },
                     .ignore => {},
                     .driver_punt => {
-                        // Questions to the driver, for example --help.
-                        fatal("{s} is not supported", .{it.only_arg});
+                        // Never mind what we're doing, just pass the args directly. For example --help.
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     },
                     .pic => create_module.opts.pic = true,
                     .no_pic => create_module.opts.pic = false,
@@ -2298,6 +2353,14 @@ fn buildOutputType(
                     .wp => {
                         var split_it = mem.splitScalar(u8, it.only_arg, ',');
                         while (split_it.next()) |preprocessor_arg| {
+                            // Macros and directories are options of the compiler too.
+                            if (mem.startsWith(u8, preprocessor_arg, "-D") or mem.startsWith(u8, preprocessor_arg, "-U") or
+                                mem.startsWith(u8, preprocessor_arg, "-I") or mem.eql(u8, preprocessor_arg, "-P") or
+                                mem.eql(u8, preprocessor_arg, "-C") or mem.eql(u8, preprocessor_arg, "-undef"))
+                            {
+                                try cc_argv.append(arena, preprocessor_arg);
+                                continue;
+                            }
                             if (preprocessor_arg.len >= 3 and
                                 preprocessor_arg[0] == '-' and
                                 preprocessor_arg[2] != '-')
@@ -2959,8 +3022,6 @@ fn buildOutputType(
                     linker_dynamicbase = true;
                 } else if (mem.eql(u8, arg, "--no-dynamicbase")) {
                     linker_dynamicbase = false;
-                } else if (mem.eql(u8, arg, "--high-entropy-va")) {
-                    // This option does not do anything.
                 } else if (mem.eql(u8, arg, "--export-all-symbols")) {
                     create_module.opts.rdynamic = true;
                 } else if (mem.eql(u8, arg, "--color-diagnostics") or
@@ -2983,11 +3044,6 @@ fn buildOutputType(
                     // We don't need to care about these because these args are
                     // for resolving circular dependencies but our linker takes
                     // care of this without explicit args.
-                } else if (mem.eql(u8, arg, "--major-os-version") or
-                    mem.eql(u8, arg, "--minor-os-version"))
-                {
-                    // This option does not do anything.
-                    _ = linker_args_it.nextOrFatal();
                 } else if (mem.eql(u8, arg, "--major-subsystem-version")) {
                     const major = linker_args_it.nextOrFatal();
                     major_subsystem_version = std.fmt.parseUnsigned(u16, major, 10) catch |err| {
@@ -3133,6 +3189,8 @@ fn buildOutputType(
                     .allow_so_scripts = allow_so_scripts,
                 })) {
                     // Only the linker for Mach-O knows it.
+                } else if (try windows_options.parse(arena, io, arg, &linker_args_it)) {
+                    // Only the linker for Windows knows it.
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});
                 }
@@ -3159,11 +3217,25 @@ fn buildOutputType(
             }
 
             // precompiled header syntax: "zig cc -x c-header test.h -o test.pch"
-            const emit_pch = if (file_ext) |fe| switch (fe) {
-                .h, .hpp, .hm, .hmm => c_out_mode == null,
+            // and "sig cc -c test.h -o test.h.gch", as GCC has it.
+            const emit_pch = switch (file_ext orelse named: {
+                const files = create_module.c_source_files.items;
+                break :named if (files.len == 1) files[0].ext orelse Compilation.classifyFileExt(files[0].src_path) else .unknown;
+            }) {
+                .h, .hpp, .hm, .hmm => c_out_mode == null or c_out_mode == .object,
                 else => false,
-            } else false;
+            };
             if (emit_pch) c_out_mode = .preprocessor;
+
+            // `-gz` is for the linker too, and it writes objects anew. A cached object would have no file
+            // next to it.
+            for (cc_argv.items) |arg| {
+                const how = mem.cutPrefix(u8, arg, "-g") orelse continue;
+                if (mem.eql(u8, how, "z") or mem.startsWith(u8, how, "z=")) {
+                    if (linker_compress_debug_sections == null)
+                        linker_compress_debug_sections = if (mem.eql(u8, how, "z")) .zlib else stringToEnum(std.sig.CompressDebugSections, how["z=".len..]) orelse .zlib;
+                } else if (mem.startsWith(u8, how, "split-dwarf") and c_out_mode == .object) disable_c_depfile = true;
+            }
 
             switch (c_out_mode orelse .link) {
                 .link => {
@@ -3197,8 +3269,8 @@ fn buildOutputType(
                     create_module.opts.output_mode = .Obj;
                     // An error message is generated when there is more than 1 C source file.
                     if (create_module.c_source_files.items.len != 1) {
-                        if (create_module.c_source_files.items.len == 0) fatal("no input files", .{});
-                        fatal("-E takes one file at a time", .{});
+                        // For example `zig cc` and no args should print the "no input files" message.
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     }
                     if (emit_pch) {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
@@ -3214,6 +3286,16 @@ fn buildOutputType(
                             clang_preprocessor_mode = .stdout;
                         }
                     }
+                },
+                .check => {
+                    create_module.opts.output_mode = .Obj;
+                    emit_bin = .no;
+                    if (create_module.c_source_files.items.len == 0) {
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
+                    }
+                    // This process ends behind the first one.
+                    if (create_module.c_source_files.items.len != 1) fatal("-fsyntax-only takes one file at a time", .{});
+                    clang_preprocessor_mode = .check;
                 },
                 .version => {
                     // We can't allow control flow to reach the simpler logic
@@ -3234,7 +3316,9 @@ fn buildOutputType(
                 !anyObjectLinkInputs(create_module.cli_link_inputs.items) and
                 root_src_file == null)
             {
-                fatal("no input files", .{});
+                // For example `zig cc` and no args should print the "no input files" message.
+                // There could be other reasons to punt to clang, for example, --help.
+                return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
             }
         },
     }
@@ -3398,6 +3482,7 @@ fn buildOutputType(
 
     create_module.dirs = dirs;
     create_module.opts.emit_bin = emit_bin != .no;
+    create_module.opts.any_linker_scripts = linker_script != null or version_script != null or linker_defsyms.items.len != 0;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
 
     const main_mod = try createModule(gpa, arena, io, &create_module, 0, null, color, environ_map);
@@ -3455,6 +3540,12 @@ fn buildOutputType(
     if (target.ofmt != .macho and darwin_options.any()) {
         fatal("options for Darwin's linker were given, but the output is {t}", .{target.ofmt});
     }
+    if (windows_options.any()) {
+        if (target.ofmt != .coff)
+            fatal("options for the linker of Windows were given, but the output is {t}", .{target.ofmt});
+        if (create_module.resolved_options.output_mode != .Exe and create_module.resolved_options.link_mode != .dynamic)
+            fatal("options for the linker of Windows were given, but the output is not a program or a dynamic library", .{});
+    }
     if (darwin_options.exported) |*set| for (set.names.keys()) |name| {
         try linker_export_symbol_names.append(arena, name);
         // Members of archives are linked for it, and it has to exist.
@@ -3463,9 +3554,6 @@ fn buildOutputType(
     if (target.ofmt == .macho) for (darwin_options.aliases.items) |alias| {
         try force_undefined_symbols.put(arena, alias.target, {});
     };
-
-    if (target.ofmt == .llvmbc or target.ofmt == .llvmir)
-        fatal("-ofmt={t}: LLVM is no longer part of Sig", .{target.ofmt});
 
     if (target.os.tag == .windows and major_subsystem_version == null and minor_subsystem_version == null) {
         major_subsystem_version, minor_subsystem_version = switch (target.os.version_range.windows.min) {
@@ -3477,8 +3565,18 @@ fn buildOutputType(
         };
     }
 
-    if (linker_defsyms.items.len != 0 and
-        (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
+    // On macOS and WebAssembly linkers take out every function by itself anyway, and so do ours from
+    // the code of the same compilation.
+    if (target.ofmt == .coff and create_module.resolved_options.have_zcu and
+        (create_module.opts.function_sections == true or create_module.opts.data_sections == true) and
+        switch (create_module.resolved_options.output_mode) {
+            .Exe => false,
+            .Lib => create_module.resolved_options.link_mode == .static,
+            .Obj => true,
+        })
+        fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
+
+    if (linker_defsyms.items.len != 0 and target.ofmt != .elf and target.ofmt != .coff)
         fatal("this linker does not support --defsym", .{});
 
     if (target.ofmt != .coff) {
@@ -3490,16 +3588,6 @@ fn buildOutputType(
         }
         if (contains_res_file) {
             fatal("res files are not allowed unless the target object format is coff (Windows/UEFI)", .{});
-        }
-    }
-
-    if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff) {
-        const total_obj_count = create_module.c_source_files.items.len +
-            @intFromBool(root_src_file != null) +
-            create_module.rc_source_files.items.len +
-            link.countObjectInputs(create_module.link_inputs.items);
-        if (total_obj_count > 1) {
-            fatal("{s} does not support linking multiple objects into one", .{@tagName(target.ofmt)});
         }
     }
 
@@ -3544,7 +3632,7 @@ fn buildOutputType(
                     .root_name = root_name,
                     .cpu_arch = target.cpu.arch,
                     .os_tag = target.os.tag,
-                    .ofmt = target.ofmt,
+                    .ofmt = create_module.resolved_options.image.format(target),
                     .abi = target.abi,
                     .output_mode = create_module.resolved_options.output_mode,
                     .link_mode = create_module.resolved_options.link_mode,
@@ -3805,6 +3893,7 @@ fn buildOutputType(
         .dead_strip_dylibs = dead_strip_dylibs,
         .force_load_objc = force_load_objc,
         .darwin = darwin_options,
+        .windows = windows_options,
         .discard_local_symbols = discard_local_symbols,
         .reference_trace = reference_trace,
         .pdb_out_path = pdb_out_path,
@@ -4157,7 +4246,9 @@ fn createModule(
         }
 
         const target_query = std.sig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
-        const target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        var target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        const image: Compilation.Config.Image = .take(&target);
+        if (parent == null) create_module.opts.image = image;
         break :t .{
             .result = target,
             .is_native_os = target_query.isNativeOs(),
@@ -4363,13 +4454,7 @@ fn createModule(
             error.ObjectFilesCannotShareMemory => fatal("object files cannot share memory", .{}),
             error.SharedMemoryRequiresAtomicsAndBulkMemory => fatal("shared memory requires atomics and bulk_memory CPU features", .{}),
             error.ThreadsRequireSharedMemory => fatal("threads require shared memory", .{}),
-            error.EmittingLlvmModuleRequiresLlvmBackend => fatal("emitting an LLVM module requires using the LLVM backend", .{}),
-            error.LlvmLacksTargetSupport => fatal("LLVM lacks support for the specified target", .{}),
-            error.ZigLacksTargetSupport => fatal("compiler backend unavailable for the specified target", .{}),
-            error.EmittingBinaryRequiresLlvmLibrary => fatal("producing machine code via LLVM requires using the LLVM library", .{}),
-            error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
-            error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
-            error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
+            error.ZigLacksTargetSupport => fatal("Sig does not generate code for {t}", .{target.cpu.arch}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),
@@ -4379,7 +4464,6 @@ fn createModule(
             error.TargetCannotStaticLinkExecutables => fatal("static linking of executables unavailable on the specified target", .{}),
             error.LibCRequiresDynamicLinking => fatal("libc of the specified target requires dynamic linking", .{}),
             error.SharedLibrariesRequireDynamicLinking => fatal("using shared libraries requires dynamic linking", .{}),
-            error.DynamicLinkingWithLldRequiresSharedLibraries => fatal("dynamic linking with lld requires at least one shared library", .{}),
             error.ExportMemoryAndDynamicIncompatible => fatal("exporting memory is incompatible with dynamic linking", .{}),
             error.TargetRequiresPic => fatal("unable to create module {q}: the selected target requires position independent code", .{name}),
             error.PieRequiresPic => fatal("unable to create module {q}: making a Position Independent Executable requires enabling Position Independent Code", .{name}),
@@ -4387,20 +4471,19 @@ fn createModule(
             error.DynamicLibraryPrecludesPie => fatal("dynamic libraries cannot be position independent executables", .{}),
             error.TargetRequiresPie => fatal("the specified target requires position independent executables", .{}),
             error.SanitizeThreadRequiresPie => fatal("thread sanitization requires position independent executables", .{}),
-            error.SanitizeThreadRequiresLlvmBackend => fatal("thread sanitization of this target requires the LLVM backend", .{}),
-            error.FuzzRequiresLlvmBackend => fatal("fuzzing requires the LLVM backend, except for the tests of an x86_64, aarch64, riscv64 or loongarch64 target", .{}),
+            error.SanitizeThreadUnsupportedByBackend => fatal("thread sanitization is not implemented for {t}-{t}", .{ target.cpu.arch, target.os.tag }),
+            error.FuzzUnsupportedByBackend => fatal("-ffuzz needs an x86_64, aarch64, riscv64 or loongarch64 target, and -fsanitize-coverage-trace-pc-guard one with ELF or Mach-O files", .{}),
             error.BackendLacksErrorTracing => fatal("the selected backend has not yet implemented error return tracing", .{}),
-            error.LlvmLibraryUnavailable => fatal("zig was compiled without LLVM libraries", .{}),
-            error.LldUnavailable => fatal("zig was compiled without LLD libraries", .{}),
-            error.ClangUnavailable => fatal("zig was compiled without Clang libraries", .{}),
+            error.LlvmObjectFormat => fatal("-ofmt={t}: LLVM is no longer part of Sig", .{target.ofmt}),
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
-            error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
             error.Sb0RequiresAarch64 => fatal("Sb0 backend requires aarch64 target", .{}),
             error.Sb0RequiresSb0Abi => fatal("Sb0 backend requires sb0 ABI", .{}),
             error.Sb0RequiresNativeObjectFormat => fatal("Sb0 backend requires native object format", .{}),
-            error.Sb0RequiresSelfHostedBackend => fatal("Sb0 targets are served by the self-hosted backend; -fllvm is not supported", .{}),
-            error.LegalizeAllRequiresLlvm => fatal("'-flegalize-all' requires the LLVM backend", .{}),
+            error.OldLinkerLacksTargetSupport => fatal("-fno-new-linker is not available for {t}", .{target.cpu.arch}),
+            error.LinkerLacksTargetSupport => fatal("Sig does not link programs for {t}", .{target.cpu.arch}),
+            error.ImageOfObject => fatal("-ofmt={t} is for programs: object files and static libraries still have relocations", .{create_module.opts.image}),
+            error.ImageIncremental => fatal("-ofmt={t} is not available with -fincremental", .{create_module.opts.image}),
         };
     }
 
@@ -4429,6 +4512,8 @@ fn createModule(
         error.OutOfMemory => |e| return e,
     };
     cli_mod.resolved = mod;
+    if (mod.whyNoBranches(create_module.resolved_options)) |why|
+        fatal("unable to create module {q}: {s}: {s}", .{ name, mod.protect_branches, why });
 
     for (create_module.c_source_files.items[cli_mod.c_source_files_start..cli_mod.c_source_files_end]) |*item| item.owner = mod;
 
@@ -5682,6 +5767,11 @@ const info_zen =
     \\
 ;
 
+/// The answer to what a command line of `cc` asks without compiling anything.
+fn clangOrQueries(arena: Allocator, io: Io, environ_map: *const process.Environ.Map, args: []const []const u8) error{OutOfMemory}!u8 {
+    return @import("cc_queries.sig").main(arena, io, environ_map, args);
+}
+
 const ArgIteratorResponseFile = process.Args.IteratorGeneral(.{ .comments = true, .single_quotes = true });
 
 /// Initialize the arguments from a Response File. "*.rsp"
@@ -5854,9 +5944,7 @@ pub const ClangArgIterator = struct {
             },
             .remaining_args_joined => {
                 const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    @panic("TODO");
-                }
+                if (prefix_len != 0) fatal("{q} is not supported", .{arg});
             },
             .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
                 // Example `-sectcreate <arg1> <arg2> <arg3>`.

@@ -253,9 +253,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             import.* = importEntry(package.name, std.fmt.bufPrint(&path, "{s}{s}", .{ zpm, package.path }) catch
                 return error.BufferTooSmall);
         }
-        // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`. The assembler
-        // takes the words of some processors from the optimizer.
+        // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`, and the
+        // records of debuggers as `pdb`. The assembler takes the words of some processors from the
+        // optimizer.
         const opt_path = compiler_imports[3].path[0..compiler_imports[3].path_len];
+        const pdb_path = compiler_imports[5].path[0..compiler_imports[5].path_len];
         const asm_path = compiler_imports[6].path[0..compiler_imports[6].path_len];
         const cxx_path = compiler_imports[7].path[0..compiler_imports[7].path_len];
         const opt = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
@@ -264,9 +266,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         try ctx.addImport(sig_asm, "opt", "src/cfront/cxx_opt.sig");
         const assembler = try ctx.modules.register("assembler", "src/cfront/cxx_asm.sig");
         try ctx.addImport(assembler, "sig_asm", asm_path);
+        const pdb = try ctx.modules.register("pdb", "src/cfront/cxx_pdb.sig");
+        try ctx.addImport(pdb, "sig_pdb", pdb_path);
         const sig_cxx = try ctx.modules.register("sig_cxx", cxx_path);
         try ctx.addImport(sig_cxx, "opt", "src/cfront/cxx_opt.sig");
         try ctx.addImport(sig_cxx, "assembler", "src/cfront/cxx_asm.sig");
+        try ctx.addImport(sig_cxx, "pdb", "src/cfront/cxx_pdb.sig");
         const compiler = try ctx.addCompileStep(.{
             .source_path = "src/main.sig",
             .output_name = "sig",

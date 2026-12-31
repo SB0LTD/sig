@@ -19,7 +19,6 @@ test "compare void with void compile time known" {
 }
 
 test "iterate over a void slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var j: usize = 0;
@@ -34,8 +33,6 @@ fn times(n: usize) []const void {
 }
 
 test "void optional" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x: ?void = {};
     _ = &x;
     try expect(x != null);

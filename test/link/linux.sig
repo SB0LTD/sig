@@ -1133,6 +1133,58 @@ pub fn addCases(ctx: *LinkContext) void {
         case.expectLinkErrors(exe, .{ .contains = "line 2: .text does not fit into the memory region tiny" });
     }
 
+    if (ctx.includeTest("linker_script_pie")) |case| case: {
+        if (!ctx.use_new_linker or ctx.link_libc) break :case;
+        const arch = ctx.target.result.cpu.arch;
+        if (arch == .x86 or arch.isMips() or arch.isArm()) break :case;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = true,
+            .sig_source_bytes =
+            \\extern const image_start: u8;
+            \\extern const image_end: u8;
+            \\var number: u32 = 5;
+            \\// The address in it needs a relocation.
+            \\threadlocal var pointer: *u32 = &number;
+            \\threadlocal var zero: [100]u8 = @splat(0);
+            \\export const end_pointer: *const u8 = &image_end;
+            \\pub fn main() void {
+            \\    zero[99] = 1;
+            \\    const pointer_to_end: *const volatile *const u8 = &end_pointer;
+            \\    std.debug.print("{d} {d} {} {}\n", .{
+            \\        pointer.*,
+            \\        zero[99] + zero[0],
+            \\        @intFromPtr(&image_end) > @intFromPtr(&image_start),
+            \\        pointer_to_end.* == &image_end,
+            \\    });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.pie = true;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("pie.ld",
+            \\SECTIONS
+            \\{
+            \\    image_start = .;
+            \\    . = SIZEOF_HEADERS;
+            \\    .rodata : { *(.rodata .rodata.*) }
+            \\    . = ALIGN(CONSTANT(MAXPAGESIZE));
+            \\    .text : { *(.text .text.*) }
+            \\    . = ALIGN(CONSTANT(MAXPAGESIZE));
+            \\    .tdata : { *(.tdata .tdata.*) }
+            \\    .tbss : { *(.tbss .tbss.*) }
+            \\    .data : { *(.data .data.*) }
+            \\    .bss : { *(.bss .bss.*) *(COMMON) }
+            \\    image_end = .;
+            \\}
+            \\
+        ));
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("5 1 true true\n");
+    }
+
     if (ctx.includeTest("linker_script_far_call")) |case| case: {
         if (ctx.use_new_linker or ctx.link_libc) break :case;
         const exe = case.addExecutable(.{

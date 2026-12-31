@@ -56,7 +56,7 @@ for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos-none x86_64-mac
     has "$target" "$argument"
   done
   # What two modules import stands in front of them as `--dep`.
-  for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|assembler=sig_asm"; do
+  for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|pdb=sig_pdb"; do
     grep -B1 -Fx -- "${pair%|*}" "$TMP/$target.args" | grep -qFx -- "${pair#*|}" || {
       echo "$target: a module is missing its import ${pair#*|}" >&2
       exit 1

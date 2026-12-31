@@ -14,8 +14,10 @@ const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
 const isIndirect = @import("../aarch64.sig").isIndirect;
+const hasTlsDescriptor = @import("../aarch64.sig").hasTlsDescriptor;
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
+const debug_places = @import("../debug_places.sig");
 const Instruction = @import("encoding.sig").Instruction;
 
 const ir = opt.ir;
@@ -34,7 +36,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .mod = mod,
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
-        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
+        .follows = mod.optimize_mode != .debug,
+        .can = .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
@@ -47,7 +50,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air.instructions.len)) return null;
+    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air)) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
@@ -177,6 +180,10 @@ const Job = struct {
             .tables = true,
             .masks = true,
             .cmp64 = true,
+            .unaligned = true,
+            .widen = true,
+            .fma = true,
+            .off = front.passesOff(zcu.comp),
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;
@@ -192,7 +199,7 @@ const Job = struct {
         defer gpa.free(each_call);
         for (each, each_call, b.syms[0..b.nsym]) |*n, *c, x| {
             n.* = switch (x) {
-                .tls => 3,
+                .tls => |nav| if (hasTlsDescriptor(zcu, nav)) @import("../aarch64.sig").tlsDescriptorCode(0).len + 1 else 3,
                 .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
                 else => 2,
             };
@@ -211,7 +218,18 @@ const Job = struct {
         const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
         defer gpa.free(lines);
         sink.lines = lines;
+        const points = try gpa.alloc(arm64.Words.Point, if (b.follow) room else 0);
+        defer gpa.free(points);
+        sink.points = points;
+        const branches = cx.mod.branches();
         try arm64.generate(&f, &s, .{
+            .landing = branches.landing,
+            .sign = switch (branches.sign) {
+                .none => .none,
+                .stored => .stored,
+                .all => .all,
+            },
+            .key_b = branches.key_b,
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows or cx.mod.stack_check,
@@ -220,7 +238,18 @@ const Job = struct {
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
-        j.out.* = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
+        var mir = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
+        if (b.follow) {
+            errdefer mir.deinit(gpa);
+            // More than there is room for: only what stays in one place is shown.
+            if (sink.np > points.len) f.vars.locations = &.{};
+            const told = points[0..@min(sink.np, points.len)];
+            const kept = try gpa.alloc(debug_places.Places.Point, told.len);
+            defer gpa.free(kept);
+            for (told, kept) |x, *y| y.* = .{ .at = x.at, .less = x.less };
+            mir.places = try debug_places.collect(gpa, zcu, &f, b.vars[0..b.nvar], kept);
+        }
+        j.out.* = mir;
     }
 };
 
@@ -286,6 +315,11 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 p.w[r.at] = 0xd503_3fdf; // isb
                 continue;
             }
+            if (sym == .prefetch) {
+                const how = sym.prefetch.arm64() orelse return no("a prefetch of instructions for writing");
+                p.w[r.at] = 0xf980_0000 | @as(u32, how); // prfm how, [x0]
+                continue;
+            }
             if (sym == .count) {
                 p.w[r.at..][0..5].* = .{
                     0x9000_0010, // adrp x16, the counter
@@ -301,7 +335,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 switch (stack_protector.guard(cx.target)) {
                     .thread => |offset| {
                         p.w[r.at] = 0xd53b_d040; // mrs x0, tpidr_el0
-                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @divExact(offset, 8)) << 10); // ldr x0, [x0, #offset]
+                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @intCast(@divExact(offset, 8))) << 10); // ldr x0, [x0, #offset]
                     },
                     .symbol => |x| {
                         const indirect = cx.target.ofmt != .coff;
@@ -329,7 +363,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
             }
             continue;
         }
@@ -337,6 +371,16 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
         const w = p.w[r.at..];
         var at: u32 = 0;
         var off = r.m.imm;
+        if (sym == .tls and hasTlsDescriptor(cx.pt.zcu, sym.tls)) {
+            if (off < 0 or off > 4095) return no("offset from a symbol");
+            const words = @import("../aarch64.sig").tlsDescriptorCode(@intCast(d));
+            w[0..words.len].* = words;
+            w[words.len] = if (off == 0) 0xd503_201f // nop
+            else arm64.as.encode(.{ .op = .add_imm, .d = r.m.d, .a = r.m.d, .imm = off }, 0) catch return no("offset from a symbol");
+            const range = @import("../aarch64.sig").tls_descriptor_relocs;
+            for (range[0]..range[1]) |k| try navs.append(gpa, .{ .nav = sym.tls, .reloc = .{ .label = last - @as(u32, @intCast(k)) } });
+            continue;
+        }
         if (sym == .tls) {
             w[0] = 0xd53b_d040 | d; // mrs d, tpidr_el0
             w[1] = 0x9140_0000 | (d << 5) | d; // add d, d, #0, lsl #12
@@ -358,7 +402,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of a library function"),
             }
         }
     }

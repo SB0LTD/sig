@@ -1018,6 +1018,8 @@ pub const Token = struct {
         // ISO C99
         .{ "_Bool", .keyword_bool },
         .{ "_Complex", .keyword_complex },
+        .{ "__complex__", .keyword_complex },
+        .{ "__complex", .keyword_complex },
         .{ "_Imaginary", .keyword_imaginary },
         .{ "inline", .keyword_inline },
         .{ "restrict", .keyword_restrict },
