@@ -562,8 +562,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-fhosted")) {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
-            // Clang's sets of warnings; Aro shows its own, the C++ front end has them.
-            if (job.language == .cpp) try x.aro.append(arena, arg);
+            // Clang's sets of warnings; Aro shows its own, and C++ has them in cpp.sig.
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
             // For the linker.
             if (starts(u8, arg, "-Wl,")) continue;
@@ -2147,15 +2146,15 @@ test "builtins that are no functions" {
         \\typedef int i4 __attribute__((vector_size(16)));
         \\typedef unsigned char b3 __attribute__((vector_size(8)));
         \\unsigned r(unsigned a) { return __builtin_bitreverse32(a) + __builtin_bitreverse8(a) + __builtin_bitreverse16(a) + (unsigned)__builtin_bitreverse64(a); }
-        \\f4 v(f4 a, f4 b) { return __builtin_elementwise_max(__builtin_elementwise_sqrt(a), __builtin_elementwise_abs(b)); }
-        \\void s(i4 *r, i4 a, i4 b) { *r = __builtin_elementwise_add_sat(a, b) - __builtin_elementwise_min(a, b); }
-        \\int t(i4 a) { return __builtin_reduce_add(a) + __builtin_reduce_max(a) + __builtin_reduce_xor(a); }
+        \\void v(f4 *a, f4 *b) { *a = __builtin_elementwise_max(__builtin_elementwise_sqrt(*a), __builtin_elementwise_abs(*b)); }
+        \\void s(i4 *a, i4 *b) { *a = __builtin_elementwise_add_sat(*a, *b) - __builtin_elementwise_min(*a, *b); }
+        \\int t(i4 *a) { return __builtin_reduce_add(*a) + __builtin_reduce_max(*a) + __builtin_reduce_xor(*a); }
         \\b3 u(b3 a) { return ~a; }
         \\double p(double a, int n) { return __builtin_powi(a, n); }
         \\int k(double a, float b) { return __builtin_isfpclass(a, 0x207) + __builtin_isfpclass(b, 0x264) + __builtin_issignaling(a); }
         \\int m(void) { return __builtin_flt_rounds(); }
         \\_Bool o(long long a, unsigned b, short *q) { return __builtin_mul_overflow(a, b, q); }
-        \\_Complex int c(_Complex int a, _Complex int b) { return a / b; }
+        \\void c(_Complex int *a, _Complex int *b) { *a = *a / *b; }
         \\int far(void) { _Alignas(4096) char page[4096]; page[1] = 2; char *volatile q = page; return ((unsigned long)q & 4095) + q[1]; }
     , &all_elf, "-Wall");
     try testEverywhere(
@@ -2342,7 +2341,6 @@ test "code for kernels has no float registers" {
         }
         var c: Case = try .init(t[0]);
         defer c.deinit();
-        errdefer std.debug.print("{s} {s}\n", .{ t[0], t[1] });
         try testing.expectError(error.Failed, testFails(&c, "double twice(double x) { return x + x; }", &.{ "-c", t[1] }));
     }
 }
@@ -2430,7 +2428,7 @@ test "C: thread-local variables where a function finds them" {
         \\int *place(void) { static _Thread_local long own = 7; own++; mine++; zeros[own]++; return &theirs; }
         \\
     ;
-    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-androideabi", "aarch64-linux-ohos" }) |triple| {
+    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-android", "aarch64-linux-ohos" }) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(triple);
             defer c.deinit();
