@@ -1119,9 +1119,9 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
 }
 
 fn testTarget(arch: std.Target.Cpu.Arch, os_tag: std.Target.Os.Tag, abi: std.Target.Abi) std.Target {
-    const os = std.Target.Os.defaultVersionRange(os_tag, arch, abi);
+    const os = os_tag.defaultVersionRange(arch, abi);
     return .{
-        .cpu = std.Target.Cpu.baseline(arch, os),
+        .cpu = std.Target.Cpu.baseline(arch, os, abi).?,
         .os = os,
         .abi = abi,
         .ofmt = std.Target.ObjectFormat.default(os_tag, arch),

@@ -1081,6 +1081,7 @@ fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
         return e;
     };
     if (said) |parts| {
+        if (parts.len != j.messages.items.len) for (j.messages.items) |m| std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
         try std.testing.expectEqual(parts.len, j.messages.items.len);
         for (parts, j.messages.items) |part, m| try std.testing.expect(m.kind == .warning and m.line != 0 and std.mem.find(u8, m.text, part) != null);
     }

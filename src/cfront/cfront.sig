@@ -2342,6 +2342,7 @@ test "code for kernels has no float registers" {
         }
         var c: Case = try .init(t[0]);
         defer c.deinit();
+        errdefer std.debug.print("{s} {s}\n", .{ t[0], t[1] });
         try testing.expectError(error.Failed, testFails(&c, "double twice(double x) { return x + x; }", &.{ "-c", t[1] }));
     }
 }
