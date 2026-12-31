@@ -201,7 +201,7 @@ jobs:
           SB0_RUNNER_OUTPUT="$PWD/out/sig-${VERSION}-aarch64-sb0-runner.sb0k" \
             bash ci/test-sb0-runner.sh "$sig" "$PWD"
           # The loader's rules for the file and the static system calls are checked byte by byte.
-          SBPF_SIG_FLAGS=-fno-llvm SBPF_SOLANA_OUTPUT="$PWD/out/sig-${VERSION}-sbpf-solana-program.so" \
+          SBPF_SOLANA_OUTPUT="$PWD/out/sig-${VERSION}-sbpf-solana-program.so" \
             bash ci/test-sbpf-solana-target.sh "$sig" "$PWD"
 
           cd out

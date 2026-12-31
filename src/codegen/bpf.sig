@@ -127,7 +127,7 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
 fn unsupported(target: *const std.Target, config: *const Compilation.Config) ?[]const u8 {
     if (!Zcu.have_optimizer) return "this compiler was built without its optimizer";
     if (target.cpu.arch != .bpfel or target.os.tag != .solana)
-        return "without LLVM only programs for Solana (sbf-solana-solana) can be built; eBPF for a kernel needs -fllvm";
+        return "only programs for Solana (sbf-solana-solana) can be built; eBPF for a kernel is not supported";
     if (config.output_mode == .Obj or (config.output_mode == .Lib and config.link_mode == .static))
         return "without LLVM only whole Solana programs can be built (sig build-lib -dynamic), no object files or static libraries";
     // The linker marks every program as version 3, and no older one has the same instructions.

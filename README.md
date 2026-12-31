@@ -71,7 +71,8 @@ orders.push(order) catch return error.TryAgainLater;
 - **Full is an error, not a surprise.** A full container returns
   `CapacityExceeded` and a short buffer returns `BufferTooSmall`.
 - **One download, no dependencies.** The compiler, linker, standard library, C
-  and C++ compiler and build system come in one archive.
+  and C++ compiler and build system come in one archive, and all of them are Sig's
+  own: there is no LLVM inside.
 - **Cross-compiling is a flag.** Build for ARM Linux from Windows, for Solana
   from your laptop, or for bare metal, with the same command.
 - **Builds that fit in memory.** `sig build` measures what each step needs and
@@ -192,7 +193,7 @@ sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 \
 ```
 
 **Bare metal.** `aarch64-sb0` is Sig's own operating-system target. It has a
-native code generator and linker, with no LLVM, and
+native code generator and linker, and
 [a build of the compiler that boots by itself](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-sb0-runner.sb0k).
 
 **Android.** [`tools/build-android.sh`](tools/build-android.sh) and
@@ -246,8 +247,9 @@ standard library keep flowing in, and Sig adds its own on top.
 | From Zig, kept in sync | Sig's own |
 |---|---|
 | The language and `std` | The allocation-free `sig` library |
-| The compiler front end and LLVM backend | The SB0 and Solana native targets |
-| C and C++ compilation, libc for every target | `build.sig`, its memory budget and CPU levels |
+| The compiler front end | The optimizer, assemblers and linkers for every target |
+| libc and libc++ for every target | The C++ compiler, the SB0 and Solana targets |
+| | `build.sig`, its memory budget and CPU levels |
 
 How a change in Zig reaches Sig:
 

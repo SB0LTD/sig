@@ -1596,7 +1596,7 @@ test "cpu models are checked against the target architecture" {
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("x86_64", "apple_m1"));
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("riscv64", "x86_64_v2"));
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86_64_v9"));
-    // The LLVM spelling parses as model "x86" minus features "64" and "v3".
+    // The spelling of C compilers parses as model "x86" minus features "64" and "v3".
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86-64-v3"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("x86_64", "x86_64_v3+sve2"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("aarch64", "apple_m1+avx2"));

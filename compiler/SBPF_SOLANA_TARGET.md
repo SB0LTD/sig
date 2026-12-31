@@ -42,16 +42,14 @@ Confirm with `sig targets`: the `solana` OS/ABI and the `sbpfv1`/`sbpfv2`/
 Target **sBPFv3** as the sole first-class output. Do **not** reuse
 `bpfel -mcpu v3/v4` as a deploy target.
 
-- `-mcpu v1..v4` on the upstream `bpf` arch selects the LLVM eBPF *ISA
+- `-mcpu v1..v4` on the upstream `bpf` arch selects the eBPF *ISA
   generation* (which instructions the backend may emit). "sBPFv3" is a Solana
   **loader/ABI/verifier version**: it fixes the relocation contract, the
   static-syscall call encoding (SIMD-0178), the input-region alignment
   (SIMD-0219), and `rent_epoch = u64::MAX` (SIMD-0267). These are properties of
   the *linked artifact and loader contract*, not of instruction selection, so
   the two version axes are orthogonal and a Solana-specific target is mandatory.
-- The CPU models map their `llvm_name` back to the known-good upstream `v1/v2/v3`
-  generation so codegen is driven by the verified LLVM BPF path; the Sig-facing
-  `name` (`sbpfv1/2/3`) is the Solana version the user selects. `sbpfv3` carries
+- The name of a CPU model (`sbpfv1/2/3`) is the Solana version the user selects. `sbpfv3` carries
   the `.alu32` feature.
 - PC1 proved the opcode set a logging/account-reading/CPI program needs is a
   strict subset of what `bpfel -mcpu v3` already emits (empty delta), so the
@@ -71,49 +69,24 @@ sig build-lib -dynamic \
 - `-dynamic` — Solana programs are shared objects (`ET_DYN`). The Solana target
   is the only BPF target for which `canDynamicLink` is true.
 - `-O ReleaseSmall` — on-chain size/compute discipline.
-- The self-hosted ELF linker (`src/link/Elf2.sig`) is forced on and the vendored
-  LLD is bypassed for `os == .solana` (LLD rejects `EM_BPF`). `-fnew-linker` is
-  implied; passing it explicitly is harmless.
+- The self-hosted ELF linker (`src/link/Elf2.sig`) links every program
+  for `os == .solana`. `-fnew-linker` is implied; passing it explicitly is harmless.
 - No `-lc`, no `--libc`, no `-L`: on-chain code is freestanding.
-- `-fno-compiler-rt` is **not** required — it is the default for the Solana
-  target (see §4).
+- Do not pass `-fno-compiler-rt` (see §4).
 
-## 4. Float-free / no-`compiler_rt` profile
+## 4. What the code generator supports
 
-This section is about programs built with LLVM; see 4.1 for `-fno-llvm`.
-
-For `os == .solana`, `want_compiler_rt` defaults to `false`. The soft-float
-helper `compiler_rt.__negxf2` (an `f80` helper) and its siblings cannot be
-lowered by the BPF backend; disabling `compiler_rt` by default keeps them out of
-on-chain builds. The user can still force `-fcompiler-rt`, but it will fail to
-lower (documented, acceptable).
-
-Banned in on-chain code:
-
-- **Floating-point types** `f16/f32/f64/f80/f128`. Any soft-float legalization
-  emits a `compiler_rt` call the BPF backend cannot lower.
-- **128-bit integer multiply/divide** and any other operation that routes
-  through `compiler_rt` (`__multi3`, `__udivti3`, …). If a non-float path still
-  pulls `compiler_rt` in, the offending integer-width op is the cause; keep
-  arithmetic at 64-bit or narrower.
-
-Strict `.sig` mode (no heap allocation) already aligns with the on-chain
-profile.
-
-### 4.1 Without LLVM (`-fno-llvm`)
-
-`-fno-llvm` generates the code with the compiler's own optimizer
-(`std.lang.CompilerBackend.stage2_bpf`) in every build mode; there is no LLVM in
-that path and no second backend to fall back to. LLVM stays the default.
+The code comes from the compiler's own optimizer
+(`std.lang.CompilerBackend.stage2_bpf`) in every build mode.
 
 - `compiler_rt` is compiled into the program, so `f32`, `f64` and 128-bit integer
   arithmetic work (as calls). `f16`, `f80` and `f128` do not. Do not pass
   `-fno-compiler-rt`: large copies call its `memcpy`.
 - Up to 48 arguments: the first five words go in `r1`-`r5`, the others at the lower
   end of the callee's frame (caller writes `[r10 + 8*k]`, callee reads
-  `[r10 - 4096 + 8*k]`). A frame has 4096 bytes, not LLVM's 512.
+  `[r10 - 4096 + 8*k]`). A frame has 4096 bytes.
 - Syscalls are the same as in section 5, with the same limits. Arguments under 64 bits are
-  filled up with zeros, signed ones too, as in the LLVM path.
+  filled up with zeros, signed ones too.
 - A panic without a handler of the program's own, and `@trap()`, call `abort`.
 - The linker keeps only the functions and constants the entry point reaches
   (`bpfImage` in `src/link/Elf2.sig`), so constants may be in `.data.rel.ro` and
@@ -123,7 +96,7 @@ that path and no second backend to fall back to. LLVM stays the default.
   over 4096 bytes. A function of the root module that cannot be translated is a
   compile error; one of another module is a link error if the program reaches it.
 
-Check: `SBPF_SIG_FLAGS=-fno-llvm ci/test-sbpf-solana-target.sh SIG`.
+Check: `ci/test-sbpf-solana-target.sh SIG`.
 
 ## 5. Syscall contract (SIMD-0178 static syscalls)
 
@@ -134,7 +107,7 @@ Solana runtime resolves them:
 extern fn sol_log_(ptr: [*]const u8, len: u64) callconv(.c) void;
 ```
 
-Under `os == .solana`, codegen (`src/codegen/llvm.sig`, FEAT-004) recognizes a
+Under `os == .solana`, codegen (`src/codegen/bpf/`) recognizes a
 no-library `extern ... callconv(.c)` as a **static syscall** and lowers the call
 to a BPF `call imm` (opcode `0x85`, source register `0`) whose 32-bit immediate
 is `murmur3_32(name, seed = 0)` — the standard MurmurHash3 x86 32-bit of the raw
@@ -320,11 +293,7 @@ Compiler/toolchain:
 - `lib/std/elf.sig` — `R_BPF` relocation enum (FEAT-003).
 - `src/target.sig` — `canDynamicLink` true for BPF iff `os == .solana`
   (FEAT-002).
-- `src/Compilation/Config.sig` — force self-hosted linker, ban LLD for solana
-  (FEAT-002).
 - `src/Compilation.sig` — `want_compiler_rt` default false for solana (FEAT-002).
-- `src/codegen/llvm.sig` — static-syscall `call imm` lowering + murmur3-32
-  (FEAT-004).
 - `src/link/Elf2.sig` — accept `EM_BPF`, `R_SBF_*` apply + `lddw` split, the
   static relocation-free DSO emission path (`emit_got_plt` gating, `have_dynamic`
   false for BPF, `e_entry → entrypoint`, no GOT/PLT/TLS/dyn sections), and the
@@ -332,33 +301,10 @@ Compiler/toolchain:
   (`e_phoff = 64`, two ordered `PT_LOAD` headers, bytecode trim, rodata-pointer
   rebase to VA 0) (FEAT-003 + FEAT-005).
 - `tools/build-sbpf.ps1` — build driver (FEAT-005).
-- `src/codegen/bpf.sig`, `src/codegen/bpf/` — code without LLVM; the instructions come
-  from zpm's `src/opt/bpf.sig`.
+- `src/codegen/bpf.sig`, `src/codegen/bpf/` — code generation, and the `call imm` of static
+  syscalls; the instructions come from zpm's `src/opt/bpf.sig`.
 
-Out of scope: the on-chain zpm library; the vendored LLVM; `src/link/Lld.sig`
-(bypassed for sBPF).
-
-## 10. Windows `-Denable-llvm` build-system fixes (separable concern)
-
-Producing the LLVM-linked compiler on Windows required three fixes to the
-`sig_build` runner (`tools/sig_build/main.sig`). These are **pre-existing-defect
-fixes in the build system, independent of the sBPF feature**, kept minimal and
-noted here for separate review:
-
-1. `Step_Registry.addDep` is now idempotent. A duplicate `sig → config` edge
-   (added once in `build.sig` and again by `addLlvmLinkStep` under
-   `-Denable-llvm`) left Kahn's in-degree stuck above zero and was misreported as
-   a `dependency cycle`.
-2. The registered subprocess compile step (`externalCompileStepFn`) now wires the
-   ZigLLVM C++ wrapper sources (`-cflags … -- src/zig_llvm*.cpp …`) and the
-   LLVM/Clang/LLD/system libraries, so a `-Denable-llvm` build links a working
-   `sig.exe` instead of failing with undefined `ZigLLVM*`/`LLVMInitialize*`.
-3. `appendLlvmLinkerArgs` adds the Windows system libraries LLVM Support needs
-   (`ole32`, `uuid`, `advapi32`, `shell32`, `oleaut32`, `psapi`) alongside
-   `ntdll`/`ws2_32`/`version`.
-
-On this host the vendored LLVM 23 closure is selected with
-`-Dllvm-prefix=…\.build\llvm-23-windows` (no `llvm-config` needed).
+Out of scope: the on-chain zpm library.
 
 ## Version bump
 
