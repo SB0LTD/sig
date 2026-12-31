@@ -1548,6 +1548,9 @@ pub fn initOutputSection(self: *Elf, args: struct {
                     break :tt elf.SHT.INIT_ARRAY;
                 if (mem.eql(u8, args.name, ".fini_array") or mem.startsWith(u8, args.name, ".fini_array."))
                     break :tt elf.SHT.FINI_ARRAY;
+                // Assembly often leaves out the type, and kernels only look at notes.
+                if (args_flags.ALLOC and mem.startsWith(u8, args.name, ".note."))
+                    break :tt elf.SHT.NOTE;
                 break :tt args_type;
             },
             else => break :tt args_type,

@@ -81,7 +81,7 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
                 const name = atom.name(ef);
                 const is_gc_root = blk: {
                     if (shdr.flags.shf.OS.GNU.RETAIN) break :blk true;
-                    if (shdr.type == .NOTE) break :blk true;
+                    if (shdr.type == .NOTE or mem.startsWith(u8, name, ".note.")) break :blk true;
                     if (shdr.type == .PREINIT_ARRAY) break :blk true;
                     if (shdr.type == .INIT_ARRAY) break :blk true;
                     if (shdr.type == .FINI_ARRAY) break :blk true;
