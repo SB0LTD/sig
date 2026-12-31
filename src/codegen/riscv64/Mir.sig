@@ -150,7 +150,9 @@ fn emitAll(
                 error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
                 else => return zcu.codegenFail(func.owner_nav, "debug information: {t}", .{err}),
             },
-            else => {},
+            .eh_frame => |d| try c.unwinding(d),
+            .dwarf2 => |dw| try c.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args),
+            .code_view, .none => {},
         }
         switch (debug_output) {
             inline .dwarf, .dwarf2 => |dw| {
