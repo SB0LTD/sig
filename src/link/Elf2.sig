@@ -85,6 +85,8 @@ shndx: struct {
     dynstr: Section.Index,
     dynamic: Section.Index,
     hash: Section.Index,
+    /// `.UNDEF` without it. The same as `hash` if there is nothing else.
+    gnu_hash: Section.Index,
     tdata: Section.Index,
     rela_dyn: Section.Index,
     rela_plt: Section.Index,
@@ -4880,18 +4882,28 @@ fn ensureDynsymHashCapacity(elf: *Elf, max_dynsym_count: u32) Error!void {
 
             const section_slice: []align(@sizeOf(info.Int())) u8 = @alignCast(elf.shndx.hash.node(elf).slice(&elf.mf));
             const header: *info.Header() = @ptrCast(section_slice[0..@sizeOf(info.Header())]);
-            const trailing: []info.Int() = @ptrCast(section_slice[@sizeOf(info.Header())..]);
-
             header.* = .{ .nbucket = new_nbucket, .nchain = cur_dynsym_count };
             if (elf.targetEndian() != std.lang.Endian.native) {
                 std.mem.byteSwap(info.Header(), header);
             }
+        },
+    }
+    elf.fillDynsymHash();
+}
+/// Puts all symbols of `.dynsym` into `.hash`, which has its header and its size.
+fn fillDynsymHash(elf: *Elf) void {
+    switch (elf.targetDynsymHashInfo()) {
+        inline else => |info| {
+            const section_slice: []align(@sizeOf(info.Int())) u8 = @alignCast(elf.shndx.hash.node(elf).slice(&elf.mf));
+            const header: *info.Header() = @ptrCast(section_slice[0..@sizeOf(info.Header())]);
+            const trailing: []info.Int() = @ptrCast(section_slice[@sizeOf(info.Header())..]);
+            const dynsym_count: usize = @intCast(elf.targetLoad(&header.nchain));
             const buckets: []info.Int() = trailing[0..@intCast(elf.targetLoad(&header.nbucket))];
-            const chains: []info.Int() = trailing[@intCast(elf.targetLoad(&header.nbucket))..][0..@intCast(elf.targetLoad(&header.nchain))];
+            const chains: []info.Int() = trailing[buckets.len..][0..dynsym_count];
 
             @memset(buckets, 0);
             chains[0] = 0;
-            for (1..cur_dynsym_count, chains[1..]) |dynsym_index_usize, *chain| {
+            for (1..dynsym_count, chains[1..]) |dynsym_index_usize, *chain| {
                 const dynsym_index: u32 = @intCast(dynsym_index_usize);
                 const dynsym_name_ref: Section.Merge.Entry.Ref(.dynstr) =
                     @fromBackingInt(switch (elf.dynsymPtr(dynsym_index)) {
@@ -7313,6 +7325,7 @@ fn create(
             .dynstr = .UNDEF,
             .dynamic = .UNDEF,
             .hash = .UNDEF,
+            .gnu_hash = .UNDEF,
             .tdata = .UNDEF,
             .rela_dyn = .UNDEF,
             .rela_plt = .UNDEF,
@@ -7646,6 +7659,8 @@ fn initHeaders(
         };
         break :plt info;
     };
+    // What `--hash-style=gnu` is refused for has only the other table, which every loader reads.
+    if (elf.options.hash_style == .both and (machine == .MIPS or comp.config.incremental)) elf.options.hash_style = .sysv;
     // Its entries only know how to jump to a function that is known.
     if (machine == .PPC64 or machine == .PPC or machine == .@"68K" or machine == .SPARC) elf.options.z_now = true;
 
@@ -7668,6 +7683,7 @@ fn initHeaders(
             shnum += 1; // .dynstr
             shnum += 1; // .dynsym
             shnum += 1; // .hash
+            shnum += @intFromBool(elf.options.hash_style == .both); // .gnu.hash
             shnum += 1; // .gnu.version
             shnum += 1; // .gnu.version_d
             shnum += 1; // .gnu.version_r
@@ -8640,6 +8656,19 @@ fn initHeaders(
                     @memset(hash_slice[@sizeOf(info.Header())..], 0);
                 },
             }
+            elf.shndx.gnu_hash = switch (elf.options.hash_style) {
+                .sysv => .UNDEF,
+                .gnu => elf.shndx.hash,
+                .both => try elf.addSection(elf.ni.rodata, .{
+                    .name = ".gnu.hash",
+                    .type = .GNU_HASH,
+                    .flags = .{ .ALLOC = true },
+                    .link = elf.shndx.dynsym.toSectionIndex().?,
+                    .addralign = .@"8",
+                    .size = gnu_hash.Layout.init(1, elf.targetPtrSize()).size(),
+                    .node_tag = .custom,
+                }),
+            };
 
             switch (machine) {
                 // sBPF has no PLT (static, relocation-free artifact).
@@ -13406,15 +13435,15 @@ fn prepareDynamic(elf: *Elf) Error!void {
         @as(usize, @intFromBool(elf.verneed.count() > 0)) * 2 +
         @intFromBool(comp.config.output_mode == .Exe) +
         @intFromBool(elf.ehdrMachine() == .PPC) +
-        @intFromBool(elf.textrel_count > 0) + 12;
+        @intFromBool(elf.options.hash_style == .both) + @intFromBool(elf.textrel_count > 0) + 12;
 
     const dynamic_size = dynamic_len * 2 * elf.targetPtrSize();
 
-    if (elf.options.hash_style == .gnu) {
+    if (elf.shndx.gnu_hash != .UNDEF) {
         // Nothing changes `.dynsym` from here on.
         const layout: gnu_hash.Layout = .init(@intCast(elf.versymSlice().len), elf.targetPtrSize());
-        try elf.shndx.hash.node(elf).ensureMinimumSize(comp.gpa, &elf.mf, layout.size());
-        switch (elf.shdrPtr(elf.shndx.hash)) {
+        try elf.shndx.gnu_hash.node(elf).ensureMinimumSize(comp.gpa, &elf.mf, layout.size());
+        switch (elf.shdrPtr(elf.shndx.gnu_hash)) {
             inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
         }
     }
@@ -13425,10 +13454,10 @@ fn prepareDynamic(elf: *Elf) Error!void {
     }
 }
 
-/// `--hash-style=gnu`: the symbols of `.dynsym` have to be in the order of the table, so this sorts
+/// `.gnu.hash`: the symbols of `.dynsym` have to be in the order of the table, so this sorts
 /// them and updates what refers to them.
 fn finishGnuHash(elf: *Elf) Error!void {
-    if (elf.shndx.dynamic == .UNDEF or elf.options.hash_style != .gnu) return;
+    if (elf.shndx.gnu_hash == .UNDEF) return;
     const gpa = elf.base.comp.gpa;
     const versym = elf.versymSlice();
     const count: u32 = @intCast(versym.len);
@@ -13501,13 +13530,16 @@ fn finishGnuHash(elf: *Elf) Error!void {
         if (global.dynsym_index != 0) global.dynsym_index = new_indexes[global.dynsym_index];
     }
 
+    // The other table has the numbers from before.
+    if (elf.shndx.hash != elf.shndx.gnu_hash) elf.fillDynsymHash();
+
     layout.write(
-        elf.shndx.hash.node(elf).slice(&elf.mf)[0..@intCast(layout.size())],
+        elf.shndx.gnu_hash.node(elf).slice(&elf.mf)[0..@intCast(layout.size())],
         hashes,
         count - hashed,
         elf.targetEndian(),
     );
-    switch (elf.shdrPtr(elf.shndx.hash)) {
+    switch (elf.shdrPtr(elf.shndx.gnu_hash)) {
         inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
     }
 }
@@ -13672,6 +13704,12 @@ fn flushDynamic(elf: *Elf) void {
                 .{ @backingInt(std.elf.DT.NULL), 0 },
             };
             dynamic_index += 10;
+            if (elf.options.hash_style == .both) {
+                // In front of the end.
+                dynamic_entries[dynamic_index] = dynamic_entries[dynamic_index - 1];
+                dynamic_entries[dynamic_index - 1] = .{ @backingInt(std.elf.DT.GNU_HASH), @intCast(elf.shndx.gnu_hash.vaddr(elf)) };
+                dynamic_index += 1;
+            }
 
             assert(dynamic_index == dynamic_entries.len);
             if (elf.targetEndian() != std.lang.Endian.native) for (dynamic_entries) |*dynamic_entry|
