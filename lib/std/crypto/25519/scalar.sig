@@ -83,7 +83,7 @@ pub fn add(a: CompressedScalar, b: CompressedScalar) CompressedScalar {
 pub fn neg(s: CompressedScalar) CompressedScalar {
     const fs: [64]u8 = field_order_s ++ @as([32]u8, @splat(0));
     var sx: [64]u8 = undefined;
-    sx[0..32].* = s;
+    sx[0..32].* = reduce(s);
     @memset(sx[32..], 0);
     var carry: u32 = 0;
     var i: usize = 0;
@@ -119,7 +119,7 @@ pub const Scalar = struct {
     /// Unpack a 64-byte representation of a scalar
     pub fn fromBytes64(bytes: [64]u8) Scalar {
         var scalar = ScalarDouble.fromBytes64(bytes);
-        return scalar.reduce(5);
+        return scalar.reduce(10);
     }
 
     /// Pack a scalar into bytes
@@ -889,4 +889,18 @@ test "64-bit reduction" {
     const bytes = field_order_s ++ @as([32]u8, @splat(0));
     const x = Scalar.fromBytes64(bytes);
     try std.testing.expect(x.isZero());
+}
+
+test "64-byte scalar with high bits set" {
+    const bytes: [64]u8 = @splat(0xff);
+    const expected = mem.readInt(u512, &bytes, .little) % field_order;
+    const x = Scalar.fromBytes64(bytes).toBytes();
+    try std.testing.expectEqual(expected, mem.readInt(u256, &x, .little));
+}
+
+test "negation and subtraction of a non-canonical scalar" {
+    const s: CompressedScalar = @splat(0xff);
+    try std.testing.expectEqual(neg(reduce(s)), neg(s));
+    try std.testing.expectEqual(zero, add(s, neg(s)));
+    try std.testing.expectEqual(zero, sub(s, s));
 }
