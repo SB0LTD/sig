@@ -642,6 +642,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                     }});
                 }
             }
+            try define(w, "__GCC_ASM_FLAG_OUTPUTS__");
             try define(w, "__SEG_GS");
             try define(w, "__SEG_FS");
             try w.writeAll(
