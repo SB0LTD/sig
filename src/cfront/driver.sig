@@ -31,7 +31,7 @@ pub const Dep = struct {
 };
 
 /// Options whose word is the next argument, and that go on as they are.
-const pairs = [_][]const u8{ "-target", "-x", "-D", "-U", "-I", "-o", "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-F", "-mllvm", "--param", "-Xlinker", "-Xclangas", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
+const pairs = [_][]const u8{ "-target", "-x", "-D", "-U", "-I", "-o", "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-F", "-mllvm", "--param", "-Xlinker", "-Xclangas", "--serialize-diagnostics", "-arch", "-z", "-T", "-u", "--embed-dir" };
 /// They would write files that somebody reads.
 const measures = [_][]const u8{ "--coverage", "-coverage", "-fprofile-arcs", "-ftest-coverage", "-fprofile-generate", "-fprofile-instr-generate", "-fcs-profile-generate", "-fcoverage-mapping" };
 
