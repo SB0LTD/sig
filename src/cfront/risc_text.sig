@@ -374,10 +374,11 @@ fn libraryOf(m: *Module) Error!opt.riscv64.Lib {
     return x;
 }
 
-fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf0: A.cpu.Config) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);
+    var conf = conf0;
     const own = comptime machine.base(if (A == Riscv) .riscv64 else .loongarch64).?;
     if (A == Riscv) try opt.riscv64.select(f, s, conf);
     const T = A.cpu.Target;
@@ -389,6 +390,7 @@ fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config) Erro
         if ((l.touched_gp >> own) & 1 != 0 or f.out_args > 2000) return error.Unsupported;
         r.used_gp |= @as(u32, 1) << own;
     }
+    conf.frame = conf.frame or try soft.usesStack(l, &r, saved.gp, saved.sse);
     const x: Around = try .begin(l);
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number };

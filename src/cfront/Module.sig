@@ -377,7 +377,8 @@ pub fn symNamed(m: *Module, link: []const u8, indirect: bool) Error!u32 {
 }
 /// A function of the C library or of compiler-rt.
 pub fn library(m: *Module, name: []const u8) Error!u32 {
-    return m.symNamed(try m.linkName(name), false);
+    // See `callsByTable` in the module of the front end.
+    return m.symNamed(try m.linkName(name), m.arch == .x86 and m.format == .elf and (m.o.pic or m.o.pie));
 }
 /// WebAssembly: the type of a function, if none is known yet.
 pub fn sign(m: *Module, name: []const u8, s: Signature) Error!void {

@@ -317,7 +317,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     try soft.run(l);
     const general = soft.isGeneral(l);
     if (general) try opt.softfloat.countBits(f);
-    const conf: arm64.Config = .{
+    var conf: arm64.Config = .{
         .general = general,
         .lse = m.lse,
         .frame = soft.keepsFrame(l),
@@ -337,6 +337,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     var r = try opt.regalloc.For(arm64.Target).run(f, s, conf);
     r.used_gp |= l.touched_gp & conf.saved_gp;
     r.used_sse |= l.touched_sse & conf.saved_sse;
+    conf.frame = conf.frame or try soft.usesStack(l, &r, conf.saved_gp, conf.saved_sse);
     const n: u32 = @as(u32, @popCount(r.used_gp & conf.saved_gp)) + @popCount(r.used_sse & conf.saved_sse);
 
     const x: Around = try .begin(l);

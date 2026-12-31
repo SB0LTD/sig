@@ -610,11 +610,12 @@ fn setTo(f: *ir.Func, v: ir.V, to: ir.Inst) void {
     i.next = old.next;
 }
 
-fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf0: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);
     var r = r0;
+    var conf = conf0;
     r.used_gp |= l.touched_gp & saved.gp;
     r.used_sse |= l.touched_sse & saved.sse;
     if (l.dynamic) {
@@ -623,6 +624,7 @@ fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config, r0: 
         if ((l.touched_gp >> @intCast(own)) & 1 != 0 or f.out_args > 1800) return error.Unsupported;
         r.used_gp |= (@as(u32, 1) << @intCast(own)) & saved.gp;
     }
+    conf.frame = conf.frame or try soft.usesStack(l, &r, saved.gp, saved.sse);
     const x: Around = try .begin(l);
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number, .pic = m.o.pic or m.o.pie };

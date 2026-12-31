@@ -200,3 +200,8 @@ pub fn isGeneral(l: anytype) bool {
 pub fn keepsFrame(l: *const Function) bool {
     return !l.m.o.omit_frame_pointer or l.dynamic;
 }
+/// Whether something of the function is on the stack, so that its frame has to be described: a function
+/// goes without a frame pointer only when nothing is. `saved_gp`, `saved_sse`: the caller's registers.
+pub fn usesStack(l: *const Function, r: *const opt.regalloc.Result, saved_gp: u32, saved_sse: u32) Error!bool {
+    return (try opt.emit.layout(l.f, r)).size != 0 or r.used_gp & saved_gp != 0 or r.used_sse & saved_sse != 0;
+}

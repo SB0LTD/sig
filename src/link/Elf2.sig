@@ -3111,6 +3111,7 @@ const Reloc = struct {
             larch_got_pcala64_lo20,
             larch_got_pcala64_hi12,
             larch_got_tpoff_pcala_hi20,
+            larch_got_tlsgd_pcala_hi20,
 
             sparc_olo10,
             sparc_hix22,
@@ -3392,12 +3393,13 @@ const Reloc = struct {
                         }
                     },
 
-                    .larch_got_pcala_hi20, .larch_got_tpoff_pcala_hi20 => {
+                    .larch_got_pcala_hi20, .larch_got_tpoff_pcala_hi20, .larch_got_tlsgd_pcala_hi20 => {
                         const got_vaddr = elf.shndx.got.vaddr(elf);
-                        const got_index = if (s == .larch_got_pcala_hi20)
-                            elf.got.getIndex(.{ .symbol = reloc_target.symbol }).?
-                        else
-                            elf.got.getIndex(.{ .tpoff = reloc_target.symbol }).?;
+                        const got_index = elf.got.getIndex(switch (s) {
+                            .larch_got_pcala_hi20 => .{ .symbol = reloc_target.symbol },
+                            .larch_got_tpoff_pcala_hi20 => .{ .tpoff = reloc_target.symbol },
+                            else => .{ .tlsgd0 = reloc_target.symbol },
+                        }).?;
                         const got_offset = got_index * elf.targetPtrSize();
                         const val = got_vaddr +% got_offset +% reloc_addend.unsigned;
                         const inst: *align(1) link.loongarch.J20 = @ptrCast(dest_slice[0..4]);
@@ -3726,7 +3728,7 @@ const Reloc = struct {
                     => .symbol,
 
                     .mips_got_sum => .sum,
-                    .mips_got_gd => .tlsgd,
+                    .mips_got_gd, .larch_got_tlsgd_pcala_hi20 => .tlsgd,
 
                     .larch_got_tpoff_pcala_hi20, .s390_gotie20, .mips_got_tprel => .tpoff,
 
@@ -3814,6 +3816,7 @@ const Reloc = struct {
                     .larch_got_pcala64_lo20,
                     .larch_got_pcala64_hi12,
                     .larch_got_tpoff_pcala_hi20,
+                    .larch_got_tlsgd_pcala_hi20,
                     .sparc_got_op_lox10,
                     .sparc_got_op_hix22,
                     .i386_gotoff,
@@ -3945,6 +3948,7 @@ const Reloc = struct {
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
                         .larch_got_tpoff_pcala_hi20,
+                        .larch_got_tlsgd_pcala_hi20,
 
                         .sparc_olo10,
                         .sparc_hix22,
@@ -4206,6 +4210,7 @@ const Reloc = struct {
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
                         .larch_got_tpoff_pcala_hi20,
+                        .larch_got_tlsgd_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
                         .mips_pc16, .mips_pc21, .mips_pc26, .mips_pc19, .mips_pc18, .mips_pchi16,
@@ -4311,10 +4316,13 @@ const Reloc = struct {
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
                         .larch_got_tpoff_pcala_hi20,
+                        .larch_got_tlsgd_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
                         .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
                         .mips_got_gd, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_ofst,
+                        // A function asks for its own distance from the GOT, whoever else is called by its name.
+                        .mips_gpneg_hi, .mips_gpneg_lo,
                         .x86_64_gotpc32_tlsdesc,
                         .x86_64_tlsdesc_call,
                         => return,
@@ -4340,7 +4348,7 @@ const Reloc = struct {
                         .s390_gotoff64,
                         .mips_hi16, .mips_lo16, .mips_higher, .mips_highest, .mips_pc19,
                         .mips_pc18, .mips_pchi16, .mips_pclo16, .mips_gprel16, .mips_gprel32,
-                        .mips_gprel64, .mips_gpneg_hi, .mips_gpneg_lo, .mips_tprel_hi,
+                        .mips_gprel64, .mips_tprel_hi,
                         .mips_tprel_lo, .mips_dtprel_hi, .mips_dtprel_lo,
                         => .illegal,
                     },
@@ -7777,13 +7785,15 @@ fn initHeaders(
     elf.arm_unwinds = @"type" != .REL and armUnwinds(comp);
     // Not a linked program of Solana: `finalizeBpfSolanaObject` keeps nothing for debuggers.
     const described = machine.debugArch(@"type") != null;
-    const have_eh_frame = described and !machine.onlyDebugFrame() and comp.config.any_unwind_tables;
+    // Where Sig's own functions are not described, those of C and C++ still are.
+    const have_eh_frame = (described or (@"type" != .REL and machine == .AARCH64)) and !machine.onlyDebugFrame() and
+        (comp.config.any_unwind_tables or comp.config.link_libunwind or comp.config.link_libcpp);
     // Only these processors have places for the variables of optimized code.
     const have_loclists = switch (machine) {
         .X86_64, .AARCH64 => true,
         else => false,
     };
-    const have_debug_frame = machine.onlyDebugFrame() or !comp.config.any_unwind_tables;
+    const have_debug_frame = machine.onlyDebugFrame() or !have_eh_frame;
     const have_self_hosted_debug_info = described and switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => comp.zcu != null,
@@ -14668,7 +14678,12 @@ fn addImageReloc(
                 .TLS_IE_PC_LO12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
                 .TLS_IE_PC_HI20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_tpoff_pcala_hi20)),
 
-                .GOT_PC_LO12   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_symbol, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
+                .TLS_GD_PC_HI20, .TLS_LD_PC_HI20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_tlsgd_pcala_hi20)),
+                // The lower part of the same address has no type of its own.
+                .GOT_PC_LO12 => if (target == .symbol and elf.got.contains(.{ .tlsgd0 = target.symbol }))
+                    try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tlsgd, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" }))
+                else
+                    try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_symbol, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
                 .GOT_PC_HI20   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala_hi20)),
                 .GOT64_PC_LO20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala64_lo20)),
                 .GOT64_PC_HI12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala64_hi12)),
@@ -15504,6 +15519,7 @@ fn addRelocAssumeCapacityInner(
                 .larch_got_pcala64_lo20,
                 .larch_got_pcala64_hi12,
                 .larch_got_tpoff_pcala_hi20,
+                .larch_got_tlsgd_pcala_hi20,
 
                 .sparc_le_hix22,
                 .sbf_lddw,
