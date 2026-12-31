@@ -34,6 +34,7 @@ const Error = front.Error;
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness, abi: *Abi) front.Ctx {
     const floats = !general_only.needed(&mod.resolved_target.result);
+    const big = mod.resolved_target.result.cpu.arch == .aarch64be;
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -43,7 +44,9 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
         .follows = mod.optimize_mode != .debug,
-        .can = .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .vec = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true, .popcnt = floats, .half = floats },
+        // With the most significant byte first the lanes of a vector are the other way round in a
+        // register: those only hold whole ones.
+        .can = if (big) .{ .vec = false, .quads = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true } else .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .vec = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true, .popcnt = floats, .half = floats },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
@@ -56,14 +59,16 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air)) return null;
+    if (!mod.resolved_target.result.cpu.arch.isAarch64() or !front.wants(pt, mod, &func, air)) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
     defer abi.isel.deinit();
     var cx = context(pt, mod, func.ty, air.*, liveness, &abi);
     cx.func = &func;
-    if (mixed(&cx)) cx.registers = &registers;
+    if (mod.resolved_target.result.cpu.arch == .aarch64be) {
+        if (assembles(&cx)) cx.registers = &all_registers;
+    } else if (mixed(&cx)) cx.registers = &registers;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -83,9 +88,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
 /// optimizer's way computes with floats: a function that has both comes here.
 fn mixed(cx: *const front.Ctx) bool {
     const zcu = cx.pt.zcu;
-    if (cx.can.float or cx.fn_type.fnCallingConvention(zcu) == .naked) return false;
+    if (cx.can.float or !assembles(cx)) return false;
     const tags = cx.air.instructions.items(.tag);
-    if (std.mem.findScalar(Air.Inst.Tag, tags, .assembly) == null) return false;
     for (tags, 0..) |tag, i| switch (tag) {
         .inferred_alloc, .inferred_alloc_comptime => {},
         else => if (cx.air.typeOfIndex(@fromBackingInt(@intCast(i)), &zcu.intern_pool).scalarType(zcu).isRuntimeFloat()) return true,
@@ -93,11 +97,26 @@ fn mixed(cx: *const front.Ctx) bool {
     return false;
 }
 
+/// Whether there is inline assembly between instructions of the compiler.
+fn assembles(cx: *const front.Ctx) bool {
+    return cx.fn_type.fnCallingConvention(cx.pt.zcu) != .naked and
+        std.mem.findScalar(Air.Inst.Tag, cx.air.instructions.items(.tag), .assembly) != null;
+}
+
+/// Those a call keeps last.
+const general_registers = [_]u8{ 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 /// Without those for floats: see `mixed`.
 const registers: front.AsmRegisters = .{
     .find = &find,
-    // Those a call keeps last.
-    .gp = &.{ 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 },
+    .gp = &general_registers,
+    .saves = true,
+};
+/// Where there is no other way.
+const all_registers: front.AsmRegisters = .{
+    .find = &find,
+    .gp = &general_registers,
+    // Calls keep only the halves of 8 to 15, and the generator needs the last two.
+    .sse = &.{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 6, 5, 4, 3, 2, 1, 0 },
     .saves = true,
 };
 fn find(name: []const u8) ?u32 {
@@ -111,9 +130,14 @@ fn find(name: []const u8) ?u32 {
 
 /// Operands and changes in registers that have a purpose of their own.
 fn checkAssembly(f: *const ir.Func, syms: []const front.Sym) Error!void {
-    for (syms) |x| if (x == .assembly) for (x.assembly.places) |p| if (p == .reg) switch (@as(ir.Loc, @bitCast(p.reg.loc)).n) {
-        16, 17, 29, 31 => return no("operand of inline assembly in x16, x17, x29 or sp"),
-        else => {},
+    for (syms) |x| if (x == .assembly) for (x.assembly.places) |p| if (p == .reg) {
+        const at: ir.Loc = @bitCast(p.reg.loc);
+        if (at.kind == .sse) {
+            if (at.n >= 30) return no("operand of inline assembly in v30 or v31");
+        } else switch (at.n) {
+            16, 17, 29, 31 => return no("operand of inline assembly in x16, x17, x29 or sp"),
+            else => {},
+        }
     };
     for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux != none and i.aux < syms.len and syms[i.aux] == .assembly) {
         if (f.call(@intCast(v)).gp_clobber & ((1 << 29) | (1 << 31)) != 0) return no("inline assembly that changes x29 or sp");
@@ -157,6 +181,10 @@ fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Asse
             if (entry.found_existing) return no("two operands of inline assembly with one name");
             entry.value_ptr.* = switch (a.places[n]) {
                 .reg => |r| reg: {
+                    if (isFloating(r.loc)) {
+                        const v: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.v0) + @as(ir.Loc, @bitCast(r.loc)).n));
+                        break :reg .{ .register = v.v() };
+                    }
                     const alias: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + @as(ir.Loc, @bitCast(r.loc)).n));
                     break :reg .{ .register = if (r.ty.size() > 4) alias.x() else alias.w() };
                 },
@@ -177,7 +205,7 @@ fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Asse
     var fixes: std.ArrayList(Text.Fix) = .empty;
     // Without a text it is a barrier for the compiler.
     if (std.mem.trim(u8, x.source, " \t\r\n;").len != 0) {
-        var code = text_asm.whole(cx.gpa, &lines, &message) catch |e| switch (e) {
+        var code = text_asm.whole(cx.gpa, &lines, cx.target.cpu.arch == .aarch64be, &message) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Refused => return no(message.text()),
         };
@@ -209,7 +237,7 @@ fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Asse
         try words.append(arena, arm64.as.encode(.{
             .op = .str,
             .ty = p.reg.ty,
-            .d = @intCast(@as(ir.Loc, @bitCast(p.reg.loc)).n),
+            .d = @as(u8, if (isFloating(p.reg.loc)) arm64.as.vec else 0) + @as(u8, @intCast(@as(ir.Loc, @bitCast(p.reg.loc)).n)),
             .a = @intCast(@as(ir.Loc, @bitCast(a.save_at)).n),
             .imm = off,
         }, off) catch return no("outputs of inline assembly"));
@@ -217,6 +245,9 @@ fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Asse
     return .{ .words = words.items, .fixes = fixes.items };
 }
 
+fn isFloating(loc: u32) bool {
+    return @as(ir.Loc, @bitCast(loc)).kind == .sse;
+}
 fn number(r: anytype) u8 {
     return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
 }
@@ -259,6 +290,14 @@ pub const Abi = struct {
             else => .{ .value = try place(isel, b, ty, r) },
         };
     }
+    fn isAggregate(b: *front.Build, ty: Type) bool {
+        const zcu = b.cg.pt.zcu;
+        return switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => ty.containerLayout(zcu) != .@"bitpack",
+            .array => true,
+            else => false,
+        };
+    }
     fn param(it: *Select.CallAbiIterator, isel: *Select, ty: Type, ret: bool) !?Select.Value.Index {
         return if (ret) it.ret(isel, ty) else it.param(isel, ty);
     }
@@ -272,8 +311,21 @@ pub const Abi = struct {
                 r.by_ref = true;
                 try r.pieces.add(if (a.hint(isel)) |x| ir.Loc.gp(number(x)) else ir.Loc.stack(@intCast(a.parent(isel).stack_slot.offset)), 0, .i64);
             },
-            .stack_slot => |s| r.pieces = try b.onStack(ty, @intCast(s.offset)),
+            .stack_slot => |s| {
+                // A number is at the end of its eight bytes, a structure at the start.
+                const size = b.tySize(ty);
+                const before: u32 = if (b.f.big and size < 8 and !isAggregate(b, ty)) @intCast(8 - @max(4, size)) else 0;
+                if (b.f.big and size < 4 and !isAggregate(b, ty)) {
+                    // Extended to four bytes.
+                    try r.pieces.add(ir.Loc.stack(@intCast(s.offset + before)), 0, .i32);
+                    return r;
+                }
+                r.pieces = try b.onStack(ty, @intCast(s.offset + before));
+                r.pieces.left = b.f.big and isAggregate(b, ty);
+            },
             .unallocated => {
+                // As `ldr` of eight bytes brings it.
+                r.pieces.left = b.f.big and isAggregate(b, ty);
                 var it = vi.parts(isel);
                 while (it.next()) |p| {
                     const x = p.hint(isel) orelse return no("argument place");
@@ -319,10 +371,12 @@ const Job = struct {
         var b = try front.start(cx, &s, &f, insts);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         const general = general_only.needed(cx.target);
-        try opt.optimize(&f, &s, if (general) .{
+        // Those that make vectors are for the other order of bytes.
+        try opt.optimize(&f, &s, if (general or f.big) .{
             .tables = true,
             .unaligned = true,
             .widen = true,
+            .fma = !general,
             .off = front.passesOff(zcu.comp),
         } else .{
             .bytes = if (cx.mod.optimize_mode == .small) 0 else 16,

@@ -338,8 +338,14 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
         why = "patchable function entries";
         return false;
     }
+    const target = &mod.resolved_target.result;
+    // There is nothing besides.
+    if (target.cpu.arch == .aarch64be and mod.patchable_function_entry != 0) {
+        why = "patchable function entries";
+        return false;
+    }
     // Without vector registers there is only an error besides, where a function needs them.
-    if (@import("general_only.sig").needed(&mod.resolved_target.result) and mod.patchable_function_entry == 0) {
+    if ((target.cpu.arch == .aarch64be or @import("general_only.sig").needed(target)) and mod.patchable_function_entry == 0) {
         const named = comp.environ_map.get("SIG_OPTIMIZER") orelse return true;
         return wanted(named, pt, func);
     }
@@ -630,9 +636,9 @@ pub const Inliner = struct {
         const x: Kept.Job = .{ .in = in, .func = func_index, .mem = mem, .insts = insts };
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
-            .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
+            .aarch64, .aarch64be => Arm.summarize(pt, func_index, air, liveness, x),
             .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
-            .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
+            .arm, .armeb, .thumb, .thumbeb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             .bpfel, .bpfeb => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
@@ -1768,7 +1774,7 @@ pub const Build = struct {
     /// Every part has its own piece, and there is an f16 that fills the register of a float: with
     /// ones above it on RISC-V and LoongArch, from the top on z/Architecture.
     fn boxed(b: *Build, fl: *const Flat, ps: *const Pieces) bool {
-        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64 and b.cg.arch != .s390x) or fl.n != ps.n) return false;
+        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64 and b.cg.arch != .s390x and !(b.cg.arch == .aarch64 and b.f.big)) or fl.n != ps.n) return false;
         var some = false;
         for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
             if (p.off != o) return false;
@@ -1777,6 +1783,14 @@ pub const Build = struct {
             } else if (p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) return false;
         }
         return some;
+    }
+    /// Whether piece `k` is an f16 at the lower end of its register, which is not the end that memory
+    /// starts with. ARM and ARM64 with the most significant byte first.
+    fn isHalf(b: *Build, ty: Type, ps: *const Pieces, k: usize) bool {
+        const p = &ps.p[k];
+        if (!b.f.big or (b.cg.arch != .aarch64 and b.cg.arch != .arm) or p.ty != .f32 or @as(ir.Loc, @bitCast(p.loc)).kind != .sse) return false;
+        const to: u64 = if (k + 1 < ps.n) ps.p[k + 1].off else b.tySize(ty);
+        return to - p.off == 2;
     }
     /// A value as the pieces want it.
     fn split(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
@@ -1803,7 +1817,8 @@ pub const Build = struct {
                         o.* = try b.imm(.shl, w, try b.resize(v, t, false, w), w.bits() - t.bits());
                         continue;
                     }
-                    if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // A structure of one part is no number.
+                    if (extend and !ps.left and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
                     // Every value has one type there, the caller's and the function's the same.
                     if (b.cg.arch == .wasm and !t.isSse() and t.size() < ps.p[k].ty.size()) {
                         o.* = try b.resize(v, t, fl.n == 1 and b.num(ty).signed, ps.p[k].ty);
@@ -1840,7 +1855,10 @@ pub const Build = struct {
         // Through memory, where whole registers can be read.
         const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
         try b.write(ty, t, 0, x, false);
-        for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, t, p.off);
+        for (ps.p[0..ps.n], out, 0..) |p, *o, k| o.* = if (b.isHalf(ty, ps, k))
+            try b.conv(.bitcast, .f32, .i32, try b.resize(try b.load(.i16, t, p.off), .i16, false, .i32))
+        else
+            try b.load(p.ty, t, p.off);
     }
     fn join(b: *Build, ty: Type, vs: []const V, ps: *const Pieces) Error![]const V {
         const fl = b.flat(ty);
@@ -1886,7 +1904,10 @@ pub const Build = struct {
             }
         }
         const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
-        for (vs, ps.p[0..ps.n]) |v, p| try b.store(p.ty, t, p.off, v);
+        for (vs, ps.p[0..ps.n], 0..) |v, p, k| if (b.isHalf(ty, ps, k))
+            try b.store(.i16, t, p.off, try b.conv(.trunc, .i16, .i32, try b.conv(.bitcast, .i32, .f32, v)))
+        else
+            try b.store(p.ty, t, p.off, v);
         if (fl == null) return b.keep(&.{t});
         return b.read(ty, t, 0, false);
     }
@@ -3149,16 +3170,19 @@ pub const Build = struct {
                 const q = try b.bin(.add, b.ptr, try b.load(b.ptr, at, if (sse != 0) 16 else 8), try b.resize(o, .i32, true, b.ptr));
                 if (sse != 0) h = q else g = q;
             }
-            const whole = if (sse == 0) g else if (gp == 0 and sse == 1) h else blk: {
+            // The number in a register for floats is at the end of its 16 bytes then.
+            const turned = b.f.big and kind == .aapcs64;
+            const whole = if (sse == 0) g else if (gp == 0 and sse == 1) (if (turned) try b.plus(h, @intCast(16 - size)) else h) else blk: {
                 // Its pieces are not next to each other there.
                 const t = try b.fresh(std.mem.alignForward(u64, size, 8), b.tyAlign(pty).max(.@"8"));
                 var gn: i64 = 0;
                 var hn: i64 = 0;
-                for (ps) |x| {
+                for (ps, 0..) |x, k| {
                     const reg = @as(ir.Loc, @bitCast(x.loc)).kind == .gp;
-                    const v = if (reg) try b.load(x.ty, g, gn) else try b.load(x.ty, h, hn);
+                    const as: Ty = if (b.isHalf(pty, &m.pieces, k)) .i16 else x.ty;
+                    const v = if (reg) try b.load(as, g, gn) else try b.load(as, h, if (turned) hn + 16 - @as(i64, as.size()) else hn);
                     if (reg) gn += 8 else hn += 16;
-                    try b.store(x.ty, t, x.off, v);
+                    try b.store(as, t, x.off, v);
                 }
                 break :blk t;
             };

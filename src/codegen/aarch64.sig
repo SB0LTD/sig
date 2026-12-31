@@ -6,8 +6,14 @@ pub const Mir = @import("aarch64/Mir.sig");
 pub const Select = @import("aarch64/Select.sig");
 
 pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
-    if (Zcu.have_optimizer and general_only.needed(target)) return &@import("opt.sig").legalize;
+    if (Zcu.have_optimizer and onlyOptimizer(target)) return &@import("opt.sig").legalize;
     return &all_features;
+}
+
+/// Whether functions go through the optimizer in every mode: it is what knows how to work without the
+/// registers for floats, and with the most significant byte first.
+pub fn onlyOptimizer(target: *const std.Target) bool {
+    return target.cpu.arch == .aarch64be or general_only.needed(target);
 }
 
 /// Whether a program finds its own thread-local variables at fixed offsets from the thread pointer.
@@ -74,7 +80,7 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
     const mod = zcu.navFileScope(nav).mod.?;
-    if (general_only.needed(&mod.resolved_target.result)) return false;
+    if (onlyOptimizer(&mod.resolved_target.result)) return false;
     return mod.sanitize_thread or zcu.coverage.guards != null or @import("opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
@@ -289,17 +295,24 @@ pub fn generate(
     var refused: []const u8 = "";
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
+    // The code below only knows the other order of bytes. Naked functions are nothing but inline
+    // assembly, where there is no difference.
+    const turned = zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result.cpu.arch == .aarch64be and func_type.cc != .naked;
     const air = air: {
-        if (!Zcu.have_optimizer) break :air whole;
+        if (!Zcu.have_optimizer) {
+            if (turned) return zcu.codegenFail(func.owner_nav, "this compiler was built without the code generation for aarch64_be", .{});
+            break :air whole;
+        }
         const opt = @import("aarch64/opt.sig");
         const front = @import("opt.sig");
         const jumps = front.mustJump(whole);
-        if (general_only.needed(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
+        if (onlyOptimizer(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
             // In every mode: it is what knows how to work without the other registers.
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &checks);
             if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
             if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+            if (turned) return zcu.codegenFail(func.owner_nav, "not supported for aarch64_be: {s}", .{front.why});
             refused = front.why;
             try split.?.legalize(pt, &all_features);
             break :air &split.?;

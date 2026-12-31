@@ -44,7 +44,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
         .arch = switch (target.cpu.arch) {
             .x86_64 => .x86_64,
             .x86 => .x86,
-            .aarch64 => .aarch64,
+            .aarch64, .aarch64be => .aarch64,
             .riscv64 => .riscv64,
             .riscv32 => .riscv32,
             .s390x => .s390x,
@@ -56,8 +56,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             => .mips64,
             .mips64el, .mips64n8el, .mips64r6el,
             => .mips64el,
-            .arm => .arm,
-            .thumb => .thumb,
+            .arm, .armeb => .arm,
+            .thumb, .thumbeb => .thumb,
             .powerpc64le => .powerpc64le,
             .powerpc64 => .powerpc64,
             .powerpc => .powerpc,
@@ -75,6 +75,11 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .coff => .coff,
             .macho => .macho,
             else => return null,
+        },
+        // The others that have both orders have an architecture for each.
+        .big = switch (target.cpu.arch) {
+            .aarch64be, .armeb, .thumbeb => true,
+            else => false,
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
         .v8plus = target.cpu.arch == .sparc and target.cpu.has(.sparc, .v9),

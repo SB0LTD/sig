@@ -93,7 +93,8 @@ fn missing(target: *const std.Target) ?[]const u8 {
     // Floats are integers there: soft.sig.
     const general = general_only.needed(target);
     switch (cpu.arch) {
-        .x86_64, .aarch64 => {
+        .x86_64, .aarch64, .aarch64be => {
+            if (!elf and cpu.arch == .aarch64be) return other;
             if (!elf and target.ofmt != .coff and target.ofmt != .macho) return other;
             // A convention of its own.
             if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
@@ -112,10 +113,10 @@ fn missing(target: *const std.Target) ?[]const u8 {
             if (!elf) return other;
             return null;
         },
-        .arm, .thumb => {
+        .arm, .thumb, .armeb, .thumbeb => {
             if (!elf) return other;
             if (!cpu.has(.arm, .v6)) return "a processor before ARMv6";
-            if (cpu.arch == .thumb and !cpu.has(.arm, .v7)) return "Thumb without the instructions of ARMv7";
+            if (cpu.arch.isThumb() and !cpu.has(.arm, .v7)) return "Thumb without the instructions of ARMv7";
             const float = arm(cpu).fpu;
             // Of a processor with floats of 32 bits only, `double` still travels in its registers.
             if (float == .none and target.abi.float() != .soft) return "floats in registers that the processor has not";
@@ -171,10 +172,12 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         else => return "this processor",
     }
-    if (!general and cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
+    if (!general and !cpu.arch.isArm() and target.abi.float() == .soft) return "floats that are passed in general registers";
     return null;
 }
 
+/// ARM, ARM64 and RISC-V with the highest byte first go by the names of those with the lowest: see
+/// `turned`.
 pub fn archOf(target: *const std.Target) sig_asm.Arch {
     return switch (target.cpu.arch) {
         .x86_64 => .x86_64,
@@ -182,8 +185,8 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .riscv64 => .riscv64,
         .riscv32 => .riscv32,
         .loongarch64 => .loongarch64,
-        .arm => .arm,
-        .thumb => .thumb,
+        .arm, .armeb => .arm,
+        .thumb, .thumbeb => .thumb,
         // Those of release 6 have names of their own.
         .mips, .mipsr6 => .mips,
         .mipsel, .mipsr6el => .mipsel,
@@ -202,6 +205,13 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .bpfel => .bpfel,
         .bpfeb => .bpfeb,
         else => .aarch64,
+    };
+}
+/// Whether the highest byte comes first, and `archOf` does not say it.
+pub fn turned(target: *const std.Target) bool {
+    return switch (target.cpu.arch) {
+        .aarch64be, .armeb, .thumbeb => true,
+        else => false,
     };
 }
 pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
@@ -234,12 +244,12 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .bpfel, .bpfeb => .bpf,
         .wasm32 => .wasm32,
         .wasm64 => .wasm64,
-        .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
+        .arm, .thumb, .armeb, .thumbeb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
         else => if (target.os.tag.isDarwin()) .apple_arm64 else if (windows) .win_arm64 else .aapcs64,
     };
 }
 pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
-    if (cpu.arch != .arm and cpu.arch != .thumb) return .{};
+    if (!cpu.arch.isArm()) return .{};
     const v7 = cpu.has(.arm, .v7);
     const v6k = v7 or cpu.has(.arm, .v6k);
     const single = cpu.hasAny(.arm, &.{ .vfp2sp, .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp });
@@ -248,19 +258,20 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .v6k = v6k,
         // Processors of the M profile have no such register: their system answers a call.
         .thread_register = v6k and !cpu.has(.arm, .mclass),
-        .hdiv = cpu.has(.arm, if (cpu.arch == .thumb) .hwdiv else .hwdiv_arm),
+        .hdiv = cpu.has(.arm, if (cpu.arch.isThumb()) .hwdiv else .hwdiv_arm),
         .fpu = if (!single) .none else if (cpu.has(.arm, .fp64)) .double else .single,
         .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
         .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
         .round = cpu.has(.arm, .fp_armv8d16sp),
-        .neon = v7 and single and cpu.hasAll(.arm, &.{ .neon, .fp64, .d32 }),
+        // With the highest byte first the lanes stand in another order: as if it had none.
+        .neon = cpu.arch.endian() == .little and v7 and single and cpu.hasAll(.arm, &.{ .neon, .fp64, .d32 }),
     };
 }
 /// Whether the processor multiplies and adds in one step, and the code generator for it knows.
 fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
     return switch (cpu.arch) {
         .x86_64 => if (cpu.has(.x86, .fma)) .all else .none,
-        .aarch64 => .all,
+        .aarch64, .aarch64be => .all,
         .riscv64 => if (cpu.has(.riscv, .d)) .add else .none,
         .powerpc64, .powerpc64le, .s390x => .add,
         else => .none,
@@ -389,7 +400,7 @@ pub fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
         .riscv64, .riscv32 => !cpu.has(.riscv, .unaligned_access),
         .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
-        .arm, .thumb => cpu.has(.arm, .no_unaligned_access),
+        .arm, .thumb, .armeb, .thumbeb => cpu.has(.arm, .no_unaligned_access),
         .mips, .mipsel, .mips64, .mips64el => mips(cpu).release != 6,
         .mipsr6, .mipsr6el, .mips64r6, .mips64r6el => false,
         .sparc64, .sparc => true,
@@ -407,7 +418,7 @@ fn headerFlags(target: *const std.Target) u32 {
             4 => 0x42,
             else => 0x43,
         },
-        .arm, .thumb => if (target.abi.float() == .soft) 0x0500_0200 else 0x0500_0400,
+        .arm, .thumb, .armeb, .thumbeb => if (target.abi.float() == .soft) 0x0500_0200 else 0x0500_0400,
         .avr => avrArch(&target.cpu),
         else => 0,
     };
@@ -830,6 +841,7 @@ fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     const off = starts(u8, arg, "-mno-");
     const name = if (off) arg[5..] else arg[2..];
     if (eql(u8, name, "abicalls")) x.asm_pic = !off;
+    if (eql(u8, name, "big-endian") and job.target.cpu.arch.endian() == .big) return;
     for (job.target.cpu.arch.allFeaturesList(), 0..) |feature, i| {
         if (!eql(u8, feature.llvm_name orelse continue, name)) continue;
         if (off) x.cpu.features.removeFeature(@intCast(i)) else x.cpu.features.addFeature(@intCast(i));
@@ -948,6 +960,7 @@ pub fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]con
     }
     const target: sig_asm.Target = .{
         .arch = archOf(job.target),
+        .big = turned(job.target),
         .format = switch (job.target.ofmt) {
             .coff => .coff,
             .macho => .macho,
@@ -1687,7 +1700,7 @@ const wide_source =
     \\
 ;
 const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" } ++ more_elf;
-const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl" };
+const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl", "aarch64_be-linux-musl", "armeb-linux-musleabihf", "armeb-linux-musleabi", "thumbeb-linux-musleabihf" };
 
 test "C to an object: all of the language, on every processor" {
     inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu", "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
@@ -2570,7 +2583,7 @@ test "what stands in the way of a target" {
         defer c.deinit();
         try testing.expect(supports(&c.target));
     }
-    inline for (.{ "x86_64-linux-gnux32", "aarch64_be-linux-musl" }) |triple| {
+    inline for (.{ "x86_64-linux-gnux32", "aarch64_be-windows-gnu" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
         try testing.expect(!supports(&c.target));
@@ -2976,6 +2989,8 @@ test "big and little endian: constants, literals and bit-fields" {
         .{ "s390x-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "sparc64-linux-gnu", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "sparc-linux-gnu", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
+        .{ "aarch64_be-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
+        .{ "armeb-linux-musleabihf", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "mipsel-linux-musl", "\x08\x07\x06\x05\x04\x03\x02\x01", "\x41\x23\x78\x56", "\x41\x00\x00\x00" },
     }) |t| {
         var c: Case = try .init(t[0]);

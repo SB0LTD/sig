@@ -157,6 +157,7 @@ const Parser = struct {
         };
         if (std.mem.eql(u8, value, "elf64-x86-64")) return .x86_64;
         if (std.mem.eql(u8, value, "elf64-littleaarch64")) return .aarch64;
+        if (std.mem.eql(u8, value, "elf64-bigaarch64")) return .aarch64be;
         return error.UnknownCpuArch;
     }
 

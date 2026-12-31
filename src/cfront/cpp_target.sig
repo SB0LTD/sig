@@ -14,10 +14,10 @@ const starts = std.mem.startsWith;
 pub fn of(t: *const std.Target) ?Target {
     const arch: Target.Arch = switch (t.cpu.arch) {
         .x86_64 => .x86_64,
-        .aarch64 => .aarch64,
+        .aarch64, .aarch64be => .aarch64,
         .x86 => .x86,
-        .arm => .arm,
-        .thumb => .thumb,
+        .arm, .armeb => .arm,
+        .thumb, .thumbeb => .thumb,
         .riscv64 => .riscv64,
         .riscv32 => .riscv32,
         .loongarch64 => .loongarch64,
@@ -44,6 +44,7 @@ pub fn of(t: *const std.Target) ?Target {
     // Without a unit for floats x86 has no such type: 0 is then the usual one.
     const long_double = t.cTypeBitSize(.longdouble) orelse 0;
     var r: Target = .{ .arch = arch, .libc = if (t.abi.isMusl()) .musl else .gnu, .long_double = @intCast(long_double) };
+    r.big = cfront.turned(t);
     r.elfv1 = @import("cfront.sig").isElfv1(t);
     switch (t.os.tag) {
         .windows, .uefi => {

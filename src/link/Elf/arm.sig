@@ -59,7 +59,7 @@ pub fn implicitAddend(r_type: elf.R_ARM, bytes: []const u8, at: u64) ?i64 {
             const n: i64 = ((@as(u32, first) & 0x400) << 1) | ((@as(u32, second) & 0x7000) >> 4) | (second & 0xff);
             return if (first & 0xa0 != 0) -n else n;
         },
-        else => return instructions.implicitAddend(r_type, bytes, at),
+        else => return instructions.implicitAddend(r_type, bytes, at, .little),
     }
 }
 
@@ -94,7 +94,7 @@ pub fn writeAddend(r_type: elf.R_ARM, bytes: []u8, at: usize, addend: i64) error
                 else => false,
             };
             const value = @as(u64, @bitCast(addend)) | @intFromBool(thumb);
-            instructions.apply(as, b, value, 0, false) catch return error.Overflow;
+            instructions.apply(as, b, value, 0, false, .little) catch return error.Overflow;
         },
     }
     // What does not fit, or cannot be said in the instruction, is refused.
@@ -110,7 +110,7 @@ pub const Error = instructions.Error || error{Overflow};
 pub fn apply(r_type: elf.R_ARM, v: Values, code: []u8, at: usize, nowhere: bool) Error!void {
     if (instructions.kind(r_type)) |kind| {
         if (code.len - at < kind.size()) return error.Overflow;
-        return instructions.apply(kind, code[at..], @bitCast(v.S + v.A), @bitCast(v.P), nowhere);
+        return instructions.apply(kind, code[at..], @bitCast(v.S + v.A), @bitCast(v.P), nowhere, .little);
     }
     const value = switch (r_type) {
         .NONE, .V4BX => return,
@@ -190,7 +190,7 @@ pub fn reaches(r_type: elf.R_ARM, value: i64, place: i64) bool {
         .CALL => .{ 0xfe, 0xff, 0xff, 0xeb },
         else => .{ 0xfe, 0xff, 0xff, 0x0b },
     };
-    instructions.apply(kind, &code, @bitCast(value), @bitCast(place), false) catch return false;
+    instructions.apply(kind, &code, @bitCast(value), @bitCast(place), false, .little) catch return false;
     return true;
 }
 
@@ -236,8 +236,8 @@ pub const Thunk = enum {
                     0x44fc, // add ip, pc
                     0x4760, // bx ip
                 });
-                instructions.apply(.thumb_movw, code[0..4], x, 0, false) catch unreachable;
-                instructions.apply(.thumb_movt, code[4..8], x, 0, false) catch unreachable;
+                instructions.apply(.thumb_movw, code[0..4], x, 0, false, .little) catch unreachable;
+                instructions.apply(.thumb_movt, code[4..8], x, 0, false, .little) catch unreachable;
             },
             .thumb_small => {
                 writeHalves(code[0..8], &.{
@@ -313,7 +313,7 @@ pub fn flagsProblem(target: *const std.Target, flags: u32) ?[]const u8 {
 /// Sorts the table that finds the unwind information of a function, `.ARM.exidx`: pairs of words, each
 /// a distance from itself. Input sections come in the order of the files, which is not the order of
 /// the functions if a script or a prefix of section names moved some of them.
-pub fn sortUnwindTable(gpa: Allocator, table: []u8, address: u32) error{OutOfMemory}!void {
+pub fn sortUnwindTable(gpa: Allocator, table: []u8, address: u32, order: std.lang.Endian) error{OutOfMemory}!void {
     const Entry = struct {
         function: u32,
         /// The address of the information if `is_address`, otherwise the information itself.
@@ -328,8 +328,8 @@ pub fn sortUnwindTable(gpa: Allocator, table: []u8, address: u32) error{OutOfMem
     defer gpa.free(entries);
     for (entries, 0..) |*entry, i| {
         const place = address +% @as(u32, @intCast(i * 8));
-        const first = mem.readInt(u32, table[i * 8 ..][0..4], .little);
-        const second = mem.readInt(u32, table[i * 8 + 4 ..][0..4], .little);
+        const first = mem.readInt(u32, table[i * 8 ..][0..4], order);
+        const second = mem.readInt(u32, table[i * 8 + 4 ..][0..4], order);
         const is_address = second != cant_unwind and second >> 31 == 0;
         entry.* = .{
             .function = place +% distance(first),
@@ -340,9 +340,9 @@ pub fn sortUnwindTable(gpa: Allocator, table: []u8, address: u32) error{OutOfMem
     mem.sort(Entry, entries, {}, Entry.lessThan);
     for (entries, 0..) |entry, i| {
         const place = address +% @as(u32, @intCast(i * 8));
-        mem.writeInt(u32, table[i * 8 ..][0..4], (entry.function -% place) & 0x7fff_ffff, .little);
+        mem.writeInt(u32, table[i * 8 ..][0..4], (entry.function -% place) & 0x7fff_ffff, order);
         const second = if (entry.is_address) (entry.info -% (place +% 4)) & 0x7fff_ffff else entry.info;
-        mem.writeInt(u32, table[i * 8 + 4 ..][0..4], second, .little);
+        mem.writeInt(u32, table[i * 8 + 4 ..][0..4], second, order);
     }
 }
 
@@ -433,11 +433,17 @@ test "unwind table" {
     mem.writeInt(u32, table[4..8], 0xa000 - 0x9004, .little);
     mem.writeInt(u32, table[8..12], (0x8000 -% @as(u32, 0x9008)) & 0x7fff_ffff, .little);
     mem.writeInt(u32, table[12..16], cant_unwind, .little);
-    try sortUnwindTable(testing.allocator, &table, 0x9000);
+    try sortUnwindTable(testing.allocator, &table, 0x9000, .little);
     try testing.expectEqual((0x8000 -% @as(u32, 0x9000)) & 0x7fff_ffff, mem.readInt(u32, table[0..4], .little));
     try testing.expectEqual(cant_unwind, mem.readInt(u32, table[4..8], .little));
     try testing.expectEqual((0x8100 -% @as(u32, 0x9008)) & 0x7fff_ffff, mem.readInt(u32, table[8..12], .little));
     try testing.expectEqual(0xa000 - 0x900c, mem.readInt(u32, table[12..16], .little));
+    // Sorted already, and in the other order of bytes.
+    const same = table;
+    for (0..4) |k| mem.reverse(u8, table[4 * k ..][0..4]);
+    try sortUnwindTable(testing.allocator, &table, 0x9000, .big);
+    for (0..4) |k| mem.reverse(u8, table[4 * k ..][0..4]);
+    try testing.expectEqualSlices(u8, &same, &table);
 }
 
 const class32 = @import("class32.sig");

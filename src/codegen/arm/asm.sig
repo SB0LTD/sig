@@ -65,6 +65,8 @@ fn no(comptime what: []const u8, name: []const u8) error{Unsupported} {
 pub const Code = struct {
     bytes: []u8,
     fixes: []Fix,
+    /// What in `bytes` is data, where the target has another order for it.
+    data: []const @import("Mir.sig").Range = &.{},
 
     pub fn deinit(c: *Code, gpa: Allocator) void {
         gpa.free(c.bytes);

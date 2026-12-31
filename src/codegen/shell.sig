@@ -253,7 +253,7 @@ pub fn wrap(zcu: *Zcu, mod: *const Module, fn_ty: InternPool.Index, mir: anytype
     const all = try std.mem.concat(gpa, u8, &.{ shell.bytes(), @field(mir, name) });
     gpa.free(@field(mir, name));
     @field(mir, name) = all;
-    inline for (.{ "refs", "relocs", "lines", "steps" }) |list| if (@hasField(Mir, list)) {
+    inline for (.{ "refs", "relocs", "lines", "steps", "data" }) |list| if (@hasField(Mir, list)) {
         // The memory is the `Mir`'s own.
         for (@constCast(@field(mir, list))) |*x| {
             x.at += shell.n;

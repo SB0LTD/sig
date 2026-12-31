@@ -459,8 +459,9 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
 
 // What the library does for integers of 64 bits where registers have 32.
 
-/// `m`: the module, or whatever else has `arch`, `abi`, `arm` and gives symbols for `library`.
-pub fn halvesOf(m: anytype) Error!ir.Halves {
+/// `m`: the module, or whatever else has `arch`, `abi`, `arm` and gives symbols for `library`. `big`: the
+/// highest byte comes first, which `arch` need not say.
+pub fn halvesOf(m: anytype, big: bool) Error!ir.Halves {
     const T = ir.Halves.Helper;
     const Owner = @TypeOf(m);
     const c = clobbers(m.arch, m.abi);
@@ -488,11 +489,14 @@ pub fn halvesOf(m: anytype) Error!ir.Halves {
         };
     }
     if (isArm32(m.arch)) {
-        const four = [6]u32{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(3), none, none };
+        // The lower half and the upper one; with the highest byte first this is in the first register.
+        const low: [2]u32 = if (big) .{ Loc.gp(1), Loc.gp(0) } else .{ Loc.gp(0), Loc.gp(1) };
+        const high: [2]u32 = if (big) .{ Loc.gp(3), Loc.gp(2) } else .{ Loc.gp(2), Loc.gp(3) };
+        const four = [6]u32{ low[0], low[1], high[0], high[1], none, none };
         // An address, a value at an even register, how strong.
-        const value = [6]u32{ Loc.gp(0), Loc.gp(2), Loc.gp(3), Loc.stack(0), none, none };
-        const low = [2]u32{ Loc.gp(0), Loc.gp(1) };
-        const high = [2]u32{ Loc.gp(2), Loc.gp(3) };
+        const value = [6]u32{ Loc.gp(0), high[0], high[1], Loc.stack(0), none, none };
+        // One number from its first register on, or an address and how strong.
+        const one = [6]u32{ Loc.gp(0), Loc.gp(1), none, none, none, none };
         return .{
             .pack = m.arm.fpu != .none,
             .gp_clobber = c.gp,
@@ -501,18 +505,17 @@ pub fn halvesOf(m: anytype) Error!ir.Halves {
             .sdiv = try S.helper(m, "__aeabi_ldivmod", four, low, 0),
             .urem = try S.helper(m, "__aeabi_uldivmod", four, high, 0),
             .srem = try S.helper(m, "__aeabi_ldivmod", four, high, 0),
-            .from_f32 = try S.helper(m, "__aeabi_f2lz", four, low, 0),
-            .from_f64 = try S.helper(m, "__aeabi_d2lz", four, low, 0),
-            .load = try S.helper(m, "__atomic_load_8", four, low, 0),
+            .from_f32 = try S.helper(m, "__aeabi_f2lz", one, low, 0),
+            .from_f64 = try S.helper(m, "__aeabi_d2lz", one, low, 0),
+            .load = try S.helper(m, "__atomic_load_8", one, low, 0),
             .store = try S.helper(m, "__atomic_store_8", value, nothing, 8),
             .swap = try S.helper(m, "__atomic_exchange_8", value, low, 8),
             .fetchadd = try S.helper(m, "__atomic_fetch_add_8", value, low, 8),
-            .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(3), Loc.stack(0), Loc.stack(4) }, nothing, 8),
+            .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ Loc.gp(0), Loc.gp(1), high[0], high[1], Loc.stack(0), Loc.stack(4) }, nothing, 8),
         };
     }
     if (m.arch.isMips() or m.arch.isPpc()) {
         // A number of 64 bits is in two registers side by side, as in memory.
-        const big = m.arch.isBig();
         const P = struct {
             fn pair(upper_first: bool, k: u32) [2]u32 {
                 return if (upper_first) .{ Loc.gp(k + 1), Loc.gp(k) } else .{ Loc.gp(k), Loc.gp(k + 1) };

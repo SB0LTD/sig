@@ -222,10 +222,11 @@ pub const ElfLinkers = enum {
 
 pub fn elfLinkers(target: *const std.Target) ElfLinkers {
     return switch (target.cpu.arch) {
-        .x86_64, .aarch64, .aarch64be => .both,
+        .x86_64, .aarch64 => .both,
         .x86, .arm, .thumb => .prefer_new,
         .riscv32, .riscv64 => .prefer_old,
         .riscv32be, .riscv64be => .old,
+        .aarch64be,
         .armeb,
         .thumbeb,
         .loongarch32,
@@ -274,7 +275,7 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
     return switch (backend) {
         // See codegen/stack_protector.sig.
         .stage2_x86_64, .stage2_aarch64 => switch (target.cpu.arch) {
-            .x86_64, .aarch64 => switch (target.os.tag) {
+            .x86_64, .aarch64, .aarch64be => switch (target.os.tag) {
                 .linux, .windows, .freebsd, .netbsd, .openbsd, .macos => target.ptrBitWidth() == 64,
                 else => false,
             },

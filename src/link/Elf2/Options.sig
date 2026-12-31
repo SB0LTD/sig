@@ -212,7 +212,7 @@ fn check(
 /// Where another linker can help.
 fn hint(comp: *Compilation) []const u8 {
     return switch (comp.getTarget().cpu.arch) {
-        .x86_64, .aarch64, .aarch64be, .riscv32, .riscv64, .x86, .arm, .thumb => ", try -fno-new-linker",
+        .x86_64, .aarch64, .riscv32, .riscv64, .x86, .arm, .thumb => ", try -fno-new-linker",
         else => "",
     };
 }

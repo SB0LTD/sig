@@ -1418,7 +1418,7 @@ fn finishUnwindTable(self: *Elf) !void {
     const table = try gpa.alloc(u8, try self.cast(usize, shdrs[shndx].size));
     defer gpa.free(table);
     try finish.readAll(self, table, shdrs[shndx].offset);
-    try arm.sortUnwindTable(gpa, table, @intCast(shdrs[shndx].addr));
+    try arm.sortUnwindTable(gpa, table, @intCast(shdrs[shndx].addr), self.base.comp.getTarget().cpu.arch.endian());
     try self.pwriteAll(table, shdrs[shndx].offset);
     if (shdrs[shndx].flags.shf.LINK_ORDER) {
         shdrs[shndx].link = self.sectionByName(".text") orelse 0;
