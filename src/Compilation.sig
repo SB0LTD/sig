@@ -1642,7 +1642,7 @@ pub const CreateOptions = struct {
                         .root_name = opts.root_name,
                         .cpu_arch = target.cpu.arch,
                         .os_tag = target.os.tag,
-                        .ofmt = target.ofmt,
+                        .ofmt = opts.config.image.format(target),
                         .abi = target.abi,
                         .output_mode = opts.config.output_mode,
                         .link_mode = opts.config.link_mode,
@@ -1794,7 +1794,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 // reported as undefined symbols with no object to satisfy them.
                 if (output_mode == .Obj or target.os.tag == .sb0 or (target.os.tag == .solana and !use_llvm)) break :s .zcu;
             }
-            if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
+            if (need_llvm and !use_llvm and !options.config.use_lld) break :s .none; // no code generator for it
             if (is_exe_or_dyn_lib) break :s .lib;
             break :s .obj;
         };
@@ -1856,7 +1856,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 if (options.config.dll_export_fns) break :s .lib;
                 break :s .zcu;
             }
-            if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
+            if (need_llvm and !use_llvm and !options.config.use_lld) break :s .none; // no code generator for it
             if (is_exe_or_dyn_lib) break :s .lib;
             break :s .obj;
         };
@@ -2333,6 +2333,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.config.use_lib_llvm);
                 hash.add(options.config.use_lld);
                 hash.add(options.config.use_new_linker);
+                hash.add(options.config.image);
                 hash.add(options.config.dll_export_fns);
                 hash.add(options.config.is_test);
                 hash.addListOfBytes(options.test_filters);
@@ -2691,12 +2692,10 @@ pub fn getTarget(comp: *const Compilation) *const Target {
 }
 
 /// Whether this compiler can turn C, C++ and assembly sources into objects for `target`. The C
-/// libraries and runtimes that are built from source ask this; it is the one place to change when
-/// that no longer takes clang.
+/// libraries and runtimes that are built from source ask this.
 pub fn canCompileC(target: *const Target) bool {
-    if (build_options.have_llvm) return true;
-    if (!have_cfront) return false;
-    return @import("cfront/cfront.sig").supports(target);
+    if (have_cfront) if (@import("cfront/cfront.sig").supports(target)) return true;
+    return build_options.have_llvm; // -fclang
 }
 
 /// Only legal to call when cache mode is incremental and a link file is present.
@@ -3564,6 +3563,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.config.use_lib_llvm);
     man.hash.add(comp.config.use_lld);
     man.hash.add(comp.config.use_new_linker);
+    man.hash.add(comp.config.image);
     man.hash.add(comp.config.is_test);
     man.hash.add(comp.config.import_memory);
     man.hash.add(comp.config.export_memory);
@@ -5585,7 +5585,7 @@ fn updateCObject(
     if (without_clang) {
         if (!have_cfront) return comp.failCObj(c_object, "this compiler was built without its own C compiler (zpm's optimizer and assembler)", .{});
     } else if (!build_options.have_llvm) {
-        return comp.failCObj(c_object, "clang not available: compiler built without LLVM extensions", .{});
+        return comp.failCObj(c_object, "Clang is no longer part of Sig", .{});
     }
     const self_exe_path = comp.self_exe_path orelse if (without_clang) "sig" else
         return comp.failCObj(c_object, "clang compilation disabled", .{});
@@ -7597,6 +7597,10 @@ fn buildOutputFromZig(
         .link_mode = link_mode,
         .resolved_target = comp.root_mod.resolved_target,
         .is_test = false,
+        // Code of our own is not linked with LLD.
+        .use_llvm = comp.config.use_llvm or comp.config.use_lld,
+        .use_clang = comp.config.c_frontend == .clang,
+        .use_lld = comp.config.use_lld,
         .have_zcu = true,
         .emit_bin = true,
         .root_optimize_mode = optimize_mode,
@@ -7777,6 +7781,8 @@ pub fn build_crt_file(
         .output_mode = output_mode,
         .resolved_target = comp.root_mod.resolved_target,
         .is_test = false,
+        .use_clang = comp.config.c_frontend == .clang,
+        .use_lld = comp.config.use_lld,
         .have_zcu = false,
         .emit_bin = true,
         .root_optimize_mode = comp.compilerRtOptMode(),

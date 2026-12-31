@@ -1008,11 +1008,63 @@ pub fn finishAnalysis(isel: *Select) !void {
     }
 }
 
-pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void {
-    const zcu = isel.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const gpa = zcu.gpa;
+/// The instructions of a body, from the last to the first.
+const Walk = struct {
+    isel: *Select,
+    tag_items: []const Air.Inst.Tag,
+    data_items: []const Air.Inst.Data,
+    body: []const Air.Inst.Index,
+    body_index: u32,
+    inst_index: Air.Inst.Index,
 
+    fn tag(it: *@This(), inst_index: Air.Inst.Index) Air.Inst.Tag {
+        return it.tag_items[@backingInt(inst_index)];
+    }
+
+    fn data(it: *@This(), inst_index: Air.Inst.Index) Air.Inst.Data {
+        return it.data_items[@backingInt(inst_index)];
+    }
+
+    /// The next instruction, unless it has bodies of its own: those are for `body`.
+    fn next(it: *@This()) ?Air.Inst.Tag {
+        const inst_index = it.peek() orelse {
+            @branchHint(.unlikely);
+            return null;
+        };
+        if (hasBody(it.tag(inst_index))) return null;
+        return it.tag(it.take());
+    }
+
+    fn peek(it: *@This()) ?Air.Inst.Index {
+        return if (it.body_index == 0) null else it.body[it.body_index - 1];
+    }
+
+    fn take(it: *@This()) Air.Inst.Index {
+        it.body_index -= 1;
+        it.inst_index = it.body[it.body_index];
+        wip_mir_log.debug("{f}", .{it.fmtAir(it.inst_index)});
+        return it.inst_index;
+    }
+
+    fn hasBody(air_tag: Air.Inst.Tag) bool {
+        return switch (air_tag) {
+            .block, .loop, .cond_br, .switch_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold, .dbg_inline_block => true,
+            else => false,
+        };
+    }
+
+    fn fmtAir(it: @This(), inst: Air.Inst.Index) struct {
+        isel: *Select,
+        inst: Air.Inst.Index,
+        pub fn format(fmt_air: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            fmt_air.isel.air.writeInst(writer, fmt_air.inst, fmt_air.isel.pt.zcu, null);
+        }
+    } {
+        return .{ .isel = it.isel, .inst = inst };
+    }
+};
+
+pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void {
     {
         var live_reg_it = isel.live_registers.iterator();
         while (live_reg_it.next()) |live_reg_entry| switch (live_reg_entry.value.*) {
@@ -1027,43 +1079,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         };
     }
 
-    var air: struct {
-        isel: *Select,
-        tag_items: []const Air.Inst.Tag,
-        data_items: []const Air.Inst.Data,
-        body: []const Air.Inst.Index,
-        body_index: u32,
-        inst_index: Air.Inst.Index,
-
-        fn tag(it: *@This(), inst_index: Air.Inst.Index) Air.Inst.Tag {
-            return it.tag_items[@backingInt(inst_index)];
-        }
-
-        fn data(it: *@This(), inst_index: Air.Inst.Index) Air.Inst.Data {
-            return it.data_items[@backingInt(inst_index)];
-        }
-
-        fn next(it: *@This()) ?Air.Inst.Tag {
-            if (it.body_index == 0) {
-                @branchHint(.unlikely);
-                return null;
-            }
-            it.body_index -= 1;
-            it.inst_index = it.body[it.body_index];
-            wip_mir_log.debug("{f}", .{it.fmtAir(it.inst_index)});
-            return it.tag(it.inst_index);
-        }
-
-        fn fmtAir(it: @This(), inst: Air.Inst.Index) struct {
-            isel: *Select,
-            inst: Air.Inst.Index,
-            pub fn format(fmt_air: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
-                fmt_air.isel.air.writeInst(writer, fmt_air.inst, fmt_air.isel.pt.zcu, null);
-            }
-        } {
-            return .{ .isel = it.isel, .inst = inst };
-        }
-    } = .{
+    var air: Walk = .{
         .isel = isel,
         .tag_items = isel.air.instructions.items(.tag),
         .data_items = isel.air.instructions.items(.data),
@@ -1071,6 +1087,26 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         .body_index = @intCast(air_body.len),
         .inst_index = undefined,
     };
+    while (air.peek()) |air_inst_index| {
+        switch (air.tag(air_inst_index)) {
+            .block => try isel.emitBlock(air.take()),
+            .loop => try isel.emitLoop(air.take()),
+            .cond_br => try isel.emitCondBr(air.take()),
+            .switch_br => try isel.emitSwitch(air.take()),
+            .@"try", .try_cold => try isel.emitTry(air.take()),
+            .try_ptr, .try_ptr_cold => try isel.emitTryPtr(air.take()),
+            .dbg_inline_block => try isel.emitInlined(air.take()),
+            else => try isel.straight(&air),
+        }
+    }
+}
+
+/// The instructions up to one with bodies. Apart from `body`: the values this keeps on the stack are
+/// many, and not needed once for every level of nested blocks.
+noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
     air_tag: switch (air.next().?) {
         else => |air_tag| return isel.fail("unimplemented {t}", .{air_tag}),
 
@@ -4630,66 +4666,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .block => {
-            const unwrapped_block = isel.air.unwrapBlock(air.inst_index);
-            if (isel.wants_marks) try isel.mark(.leave_block);
-            try isel.block(
-                air.inst_index,
-                unwrapped_block.ty,
-                unwrapped_block.body,
-            );
-            if (isel.wants_marks) try isel.markBlock();
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
-        .loop => {
-            const unwrapped_block = isel.air.unwrapBlock(air.inst_index);
-            const loops = isel.loops.values();
-            const loop_index = isel.loops.getIndex(air.inst_index).?;
-            const loop = &loops[loop_index];
-
-            tracking_log.debug("{f}", .{
-                isel.fmtDom(air.inst_index, loop.dom, @intCast(isel.blocks.count())),
-            });
-            tracking_log.debug("{f}", .{isel.fmtLoopLive(air.inst_index)});
-            assert(loop.depth == isel.blocks.count());
-
-            if (false) {
-                // loops are dumb...
-                for (isel.loop_live.list.items[loop.live..loops[loop_index + 1].live]) |live_inst| {
-                    const live_vi = try isel.use(live_inst.toRef());
-                    try live_vi.mat(isel);
-                }
-
-                // IT'S DOM TIME!!!
-                for (isel.blocks.values(), 0..) |*dom_block, dom_index| {
-                    if (@as(u1, @truncate(isel.dom.items[
-                        loop.dom + dom_index / @bitSizeOf(DomInt)
-                    ] >> @truncate(dom_index))) == 0) continue;
-                    var live_reg_it = dom_block.live_registers.iterator();
-                    while (live_reg_it.next()) |live_reg_entry| switch (live_reg_entry.value.*) {
-                        _ => |live_vi| try live_vi.mat(isel),
-                        .allocating => unreachable,
-                        .free => {},
-                    };
-                }
-            }
-
-            loop.live_registers = isel.live_registers;
-            loop.repeat_list = Loop.empty_list;
-            try isel.scope(unwrapped_block.body);
-            try isel.merge(&loop.live_registers, .{ .fill_extra = true });
-
-            var repeat_label = loop.repeat_list;
-            assert(repeat_label != Loop.empty_list);
-            while (repeat_label != Loop.empty_list) {
-                const instruction = &isel.instructions.items[repeat_label];
-                const next_repeat_label = instruction.*;
-                instruction.* = .b(-@as(i28, @intCast((isel.instructions.items.len - 1 - repeat_label) << 2)));
-                repeat_label = @bitCast(next_repeat_label);
-            }
-
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
         .repeat => {
             const repeat = air.data(air.inst_index).repeat;
             try isel.loops.getPtr(repeat.loop_inst).?.branch(isel);
@@ -5768,402 +5744,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .cond_br => {
-            const cond_br = isel.air.unwrapCondBr(air.inst_index);
-
-            try isel.scope(cond_br.then_body);
-            if (cond_br.branch_hints.then_cov == .poi) try isel.branchCoveragePoint();
-            const else_label = isel.instructions.items.len;
-            const else_live_registers = isel.live_registers;
-            try isel.scope(cond_br.else_body);
-            if (cond_br.branch_hints.else_cov == .poi) try isel.branchCoveragePoint();
-            try isel.merge(&else_live_registers, .{});
-
-            const cond_vi = try isel.use(cond_br.condition);
-            const cond_mat = try cond_vi.matReg(isel);
-            try isel.emit(.tbnz(
-                cond_mat.ra.x(),
-                0,
-                @intCast((isel.instructions.items.len + 1 - else_label) << 2),
-            ));
-            try cond_mat.finish(isel);
-
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
-        .switch_br => {
-            const switch_br = isel.air.unwrapSwitch(air.inst_index);
-            const cond_ty = isel.air.typeOf(switch_br.operand, ip);
-            const cond_int_info: std.lang.Type.Int = if (cond_ty.toIntern() == .bool_type)
-                .{ .signedness = .unsigned, .bits = 1 }
-            else if (cond_ty.isAbiInt(zcu))
-                cond_ty.intInfo(zcu)
-            else if (cond_ty.isPtrAtRuntime(zcu))
-                .{ .signedness = .unsigned, .bits = 64 }
-            else
-                return isel.fail("bad switch cond {f}", .{isel.fmtType(cond_ty)});
-
-            var final_case = true;
-            if (switch_br.else_body_len > 0) {
-                var cases_it = switch_br.iterateCases();
-                while (cases_it.next()) |_| {}
-                try isel.scope(cases_it.elseBody());
-                assert(final_case);
-                final_case = false;
-            }
-            const zero_reg: Register = switch (cond_int_info.bits) {
-                else => unreachable,
-                1...32 => .wzr,
-                33...64 => .xzr,
-            };
-            var cond_mat: ?Value.Materialize = null;
-            var cond_reg: Register = undefined;
-            var cases_it = switch_br.iterateCases();
-            while (cases_it.next()) |case| {
-                const next_label = isel.instructions.items.len;
-                const next_live_registers = isel.live_registers;
-                try isel.scope(case.body);
-                if (final_case) {
-                    final_case = false;
-                    continue;
-                }
-                try isel.merge(&next_live_registers, .{});
-                if (cond_mat == null) {
-                    var cond_vi = try isel.use(switch_br.operand);
-                    cond_mat = try cond_vi.matReg(isel);
-                    cond_reg = switch (cond_int_info.bits) {
-                        else => unreachable,
-                        1...32 => cond_mat.?.ra.w(),
-                        33...64 => cond_mat.?.ra.x(),
-                    };
-                }
-                if (case.ranges.len == 0 and case.items.len == 1 and Constant.fromInterned(
-                    case.items[0].toInterned().?,
-                ).compareHetero(.eq, .zero_comptime_int, zcu)) {
-                    try isel.emit(.cbnz(
-                        cond_reg,
-                        @intCast((isel.instructions.items.len + 1 - next_label) << 2),
-                    ));
-                    continue;
-                }
-                try isel.emit(.@"b."(
-                    .invert(switch (case.ranges.len) {
-                        0 => .eq,
-                        else => .ls,
-                    }),
-                    @intCast((isel.instructions.items.len + 1 - next_label) << 2),
-                ));
-                var case_range_index = case.ranges.len;
-                while (case_range_index > 0) {
-                    case_range_index -= 1;
-
-                    const low_val: Constant = .fromInterned(case.ranges[case_range_index][0].toInterned().?);
-                    var low_bigint_space: Constant.BigIntSpace = undefined;
-                    const low_bigint = low_val.toBigInt(&low_bigint_space, zcu);
-                    const low_int: i64 = if (low_bigint.positive) @bitCast(
-                        low_bigint.toInt(u64) catch
-                            return isel.fail("too big case range start: {f}", .{isel.fmtConstant(low_val)}),
-                    ) else low_bigint.toInt(i64) catch
-                        return isel.fail("too big case range start: {f}", .{isel.fmtConstant(low_val)});
-
-                    const high_val: Constant = .fromInterned(case.ranges[case_range_index][1].toInterned().?);
-                    var high_bigint_space: Constant.BigIntSpace = undefined;
-                    const high_bigint = high_val.toBigInt(&high_bigint_space, zcu);
-                    const high_int: i64 = if (high_bigint.positive) @bitCast(
-                        high_bigint.toInt(u64) catch
-                            return isel.fail("too big case range end: {f}", .{isel.fmtConstant(high_val)}),
-                    ) else high_bigint.toInt(i64) catch
-                        return isel.fail("too big case range end: {f}", .{isel.fmtConstant(high_val)});
-
-                    const adjusted_ra = switch (low_int) {
-                        0 => cond_mat.?.ra,
-                        else => try isel.allocIntReg(),
-                    };
-                    defer if (adjusted_ra != cond_mat.?.ra) isel.freeReg(adjusted_ra);
-                    const adjusted_reg = switch (cond_int_info.bits) {
-                        else => unreachable,
-                        1...32 => adjusted_ra.w(),
-                        33...64 => adjusted_ra.x(),
-                    };
-                    const delta_int = high_int -% low_int;
-                    if (case_range_index | case.items.len > 0) {
-                        if (std.math.cast(u5, delta_int)) |pos_imm| try isel.emit(.ccmp(
-                            adjusted_reg,
-                            .{ .immediate = pos_imm },
-                            .{ .n = false, .z = true, .c = false, .v = false },
-                            if (case_range_index > 0) .hi else .ne,
-                        )) else if (std.math.cast(u5, -%delta_int)) |neg_imm| try isel.emit(.ccmn(
-                            adjusted_reg,
-                            .{ .immediate = neg_imm },
-                            .{ .n = false, .z = true, .c = false, .v = false },
-                            if (case_range_index > 0) .hi else .ne,
-                        )) else {
-                            const imm_ra = try isel.allocIntReg();
-                            defer isel.freeReg(imm_ra);
-                            const imm_reg = switch (cond_int_info.bits) {
-                                else => unreachable,
-                                1...32 => imm_ra.w(),
-                                33...64 => imm_ra.x(),
-                            };
-                            try isel.emit(.ccmp(
-                                cond_reg,
-                                .{ .register = imm_reg },
-                                .{ .n = false, .z = true, .c = false, .v = false },
-                                if (case_range_index > 0) .hi else .ne,
-                            ));
-                            try isel.movImmediate(imm_reg, @bitCast(delta_int));
-                        }
-                    } else {
-                        if (std.math.cast(u12, delta_int)) |pos_imm| try isel.emit(.subs(
-                            zero_reg,
-                            adjusted_reg,
-                            .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -%delta_int)) |neg_imm| try isel.emit(.adds(
-                            zero_reg,
-                            adjusted_reg,
-                            .{ .immediate = neg_imm },
-                        )) else if (if (@as(i12, @truncate(delta_int)) == 0)
-                            std.math.cast(u12, delta_int >> 12)
-                        else
-                            null) |pos_imm_lsr_12| try isel.emit(.subs(
-                            zero_reg,
-                            adjusted_reg,
-                            .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-%delta_int)) == 0)
-                            std.math.cast(u12, -%delta_int >> 12)
-                        else
-                            null) |neg_imm_lsr_12| try isel.emit(.adds(
-                            zero_reg,
-                            adjusted_reg,
-                            .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
-                        )) else {
-                            const imm_ra = try isel.allocIntReg();
-                            defer isel.freeReg(imm_ra);
-                            const imm_reg = switch (cond_int_info.bits) {
-                                else => unreachable,
-                                1...32 => imm_ra.w(),
-                                33...64 => imm_ra.x(),
-                            };
-                            try isel.emit(.subs(zero_reg, adjusted_reg, .{ .register = imm_reg }));
-                            try isel.movImmediate(imm_reg, @bitCast(delta_int));
-                        }
-                    }
-
-                    switch (low_int) {
-                        0 => {},
-                        else => {
-                            if (std.math.cast(u12, low_int)) |pos_imm| try isel.emit(.sub(
-                                adjusted_reg,
-                                cond_reg,
-                                .{ .immediate = pos_imm },
-                            )) else if (std.math.cast(u12, -%low_int)) |neg_imm| try isel.emit(.add(
-                                adjusted_reg,
-                                cond_reg,
-                                .{ .immediate = neg_imm },
-                            )) else if (if (@as(i12, @truncate(low_int)) == 0)
-                                std.math.cast(u12, low_int >> 12)
-                            else
-                                null) |pos_imm_lsr_12| try isel.emit(.sub(
-                                adjusted_reg,
-                                cond_reg,
-                                .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                            )) else if (if (@as(i12, @truncate(-%low_int)) == 0)
-                                std.math.cast(u12, -%low_int >> 12)
-                            else
-                                null) |neg_imm_lsr_12| try isel.emit(.add(
-                                adjusted_reg,
-                                cond_reg,
-                                .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
-                            )) else {
-                                const imm_ra = try isel.allocIntReg();
-                                defer isel.freeReg(imm_ra);
-                                const imm_reg = switch (cond_int_info.bits) {
-                                    else => unreachable,
-                                    1...32 => imm_ra.w(),
-                                    33...64 => imm_ra.x(),
-                                };
-                                try isel.emit(.sub(adjusted_reg, cond_reg, .{ .register = imm_reg }));
-                                try isel.movImmediate(imm_reg, @bitCast(low_int));
-                            }
-                        },
-                    }
-                }
-                var case_item_index = case.items.len;
-                while (case_item_index > 0) {
-                    case_item_index -= 1;
-
-                    const item_val: Constant = .fromInterned(case.items[case_item_index].toInterned().?);
-                    var item_bigint_space: Constant.BigIntSpace = undefined;
-                    const item_bigint = item_val.toBigInt(&item_bigint_space, zcu);
-                    const item_int: i64 = if (item_bigint.positive) @bitCast(
-                        item_bigint.toInt(u64) catch
-                            return isel.fail("too big case item: {f}", .{isel.fmtConstant(item_val)}),
-                    ) else item_bigint.toInt(i64) catch
-                        return isel.fail("too big case item: {f}", .{isel.fmtConstant(item_val)});
-
-                    if (case_item_index > 0) {
-                        if (std.math.cast(u5, item_int)) |pos_imm| try isel.emit(.ccmp(
-                            cond_reg,
-                            .{ .immediate = pos_imm },
-                            .{ .n = false, .z = true, .c = false, .v = false },
-                            .ne,
-                        )) else if (std.math.cast(u5, -%item_int)) |neg_imm| try isel.emit(.ccmn(
-                            cond_reg,
-                            .{ .immediate = neg_imm },
-                            .{ .n = false, .z = true, .c = false, .v = false },
-                            .ne,
-                        )) else {
-                            const imm_ra = try isel.allocIntReg();
-                            defer isel.freeReg(imm_ra);
-                            const imm_reg = switch (cond_int_info.bits) {
-                                else => unreachable,
-                                1...32 => imm_ra.w(),
-                                33...64 => imm_ra.x(),
-                            };
-                            try isel.emit(.ccmp(
-                                cond_reg,
-                                .{ .register = imm_reg },
-                                .{ .n = false, .z = true, .c = false, .v = false },
-                                .ne,
-                            ));
-                            try isel.movImmediate(imm_reg, @bitCast(item_int));
-                        }
-                    } else {
-                        if (std.math.cast(u12, item_int)) |pos_imm| try isel.emit(.subs(
-                            zero_reg,
-                            cond_reg,
-                            .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -%item_int)) |neg_imm| try isel.emit(.adds(
-                            zero_reg,
-                            cond_reg,
-                            .{ .immediate = neg_imm },
-                        )) else if (if (@as(i12, @truncate(item_int)) == 0)
-                            std.math.cast(u12, item_int >> 12)
-                        else
-                            null) |pos_imm_lsr_12| try isel.emit(.subs(
-                            zero_reg,
-                            cond_reg,
-                            .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-%item_int)) == 0)
-                            std.math.cast(u12, -%item_int >> 12)
-                        else
-                            null) |neg_imm_lsr_12| try isel.emit(.adds(
-                            zero_reg,
-                            cond_reg,
-                            .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
-                        )) else {
-                            const imm_ra = try isel.allocIntReg();
-                            defer isel.freeReg(imm_ra);
-                            const imm_reg = switch (cond_int_info.bits) {
-                                else => unreachable,
-                                1...32 => imm_ra.w(),
-                                33...64 => imm_ra.x(),
-                            };
-                            try isel.emit(.subs(zero_reg, cond_reg, .{ .register = imm_reg }));
-                            try isel.movImmediate(imm_reg, @bitCast(item_int));
-                        }
-                    }
-                }
-            }
-            if (cond_mat) |mat| try mat.finish(isel);
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
-        .@"try", .try_cold => {
-            const unwrapped_try = isel.air.unwrapTry(air.inst_index);
-            const error_union_ty = isel.air.typeOf(unwrapped_try.error_union, &zcu.intern_pool);
-            const error_union_info = ip.indexToKey(error_union_ty.toIntern()).error_union_type;
-            const payload_ty: ZigType = .fromInterned(error_union_info.payload_type);
-
-            const error_union_vi = try isel.use(unwrapped_try.error_union);
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_vi| {
-                defer payload_vi.value.deref(isel);
-
-                var payload_part_it = error_union_vi.field(
-                    error_union_ty,
-                    codegen.errUnionPayloadOffset(payload_ty, zcu),
-                    payload_vi.value.size(isel),
-                );
-                const payload_part_vi = try payload_part_it.onlyOrNull(isel);
-                // A payload that covers more than one part of the error union (a 12-byte struct returned
-                // in x0 and x1) has no single part to copy: copy it through the union's memory image.
-                if (payload_part_vi) |part_vi|
-                    try payload_vi.value.copy(isel, payload_ty, part_vi)
-                else
-                    try payload_vi.value.copyFromField(
-                        isel,
-                        payload_ty,
-                        error_union_vi,
-                        error_union_ty,
-                        codegen.errUnionPayloadOffset(payload_ty, zcu),
-                    );
-            }
-
-            const cont_label = isel.instructions.items.len;
-            const cont_live_registers = isel.live_registers;
-            try isel.scope(unwrapped_try.else_body);
-            try isel.branchCoveragePoint();
-            try isel.merge(&cont_live_registers, .{});
-
-            var error_set_part_it = error_union_vi.field(
-                error_union_ty,
-                codegen.errUnionErrorOffset(payload_ty, zcu),
-                ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
-            );
-            const error_set_part_vi = try error_set_part_it.only(isel);
-            const error_set_part_mat = try error_set_part_vi.?.matReg(isel);
-            try isel.emit(.cbz(
-                error_set_part_mat.ra.w(),
-                @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
-            ));
-            try error_set_part_mat.finish(isel);
-
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
-        .try_ptr, .try_ptr_cold => {
-            const unwrapped_try = isel.air.unwrapTryPtr(air.inst_index);
-            const error_union_ty = isel.air.typeOf(unwrapped_try.error_union_ptr, ip).childType(zcu);
-            const error_union_info = ip.indexToKey(error_union_ty.toIntern()).error_union_type;
-            const payload_ty: ZigType = .fromInterned(error_union_info.payload_type);
-
-            const error_union_ptr_vi = try isel.use(unwrapped_try.error_union_ptr);
-            const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_ptr_vi| unused: {
-                defer payload_ptr_vi.value.deref(isel);
-                switch (codegen.errUnionPayloadOffset(unwrapped_try.error_union_payload_ptr_ty.childType(zcu), zcu)) {
-                    0 => try payload_ptr_vi.value.move(isel, unwrapped_try.error_union_ptr),
-                    else => |payload_offset| {
-                        const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
-                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
-                    },
-                }
-            }
-
-            const cont_label = isel.instructions.items.len;
-            const cont_live_registers = isel.live_registers;
-            try isel.scope(unwrapped_try.else_body);
-            try isel.branchCoveragePoint();
-            try isel.merge(&cont_live_registers, .{});
-
-            const error_set_ra = try isel.allocIntReg();
-            defer isel.freeReg(error_set_ra);
-            // Instructions are emitted backwards: the discriminant load must
-            // execute before CBZ, rather than only in the error branch. A
-            // caller-clobbered register still holds an arbitrary call result
-            // until this load executes.
-            try isel.emit(.cbz(
-                error_set_ra.w(),
-                @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
-            ));
-            try isel.loadReg(
-                error_set_ra,
-                ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
-                .unsigned,
-                error_union_ptr_mat.ra,
-                codegen.errUnionErrorOffset(payload_ty, zcu),
-            );
-            try error_union_ptr_mat.finish(isel);
-
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
         .dbg_stmt => {
             if (isel.wants_marks) {
                 const dbg_stmt = air.data(air.inst_index).dbg_stmt;
@@ -6173,14 +5753,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         },
         .dbg_empty_stmt => {
             try isel.emit(.nop());
-            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-        },
-        .dbg_inline_block => {
-            const dbg_block = isel.air.unwrapDbgBlock(air.inst_index);
-            // Backwards: the end comes first.
-            if (isel.wants_marks) try isel.mark(.leave_inline);
-            try isel.block(air.inst_index, dbg_block.ty, dbg_block.body);
-            if (isel.wants_marks) try isel.mark(.{ .enter_inline = dbg_block.func });
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| {
@@ -9072,9 +8644,23 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
                     if (!codegen.aarch64.hasThreadLocal(isel.target) or
-                        // On macOS the linker finds the descriptor of a library's variable too.
-                        (nav.getExtern(ip) != null and !isel.target.os.tag.isDarwin()))
-                        return isel.fail("TODO: this thread-local variable without LLVM", .{});
+                        // In these files the linker finds the descriptor of a library's variable too.
+                        (nav.getExtern(ip) != null and isel.target.ofmt != .macho and isel.target.ofmt != .elf))
+                        return isel.fail("thread-local variables of this kind are not supported on this target", .{});
+                    if (codegen.aarch64.hasTlsDescriptor(zcu, ty_nav.nav)) {
+                        const words = codegen.aarch64.tlsDescriptorCode(@intCast(@backingInt(ptr_ra) - @backingInt(Register.Alias.r0)));
+                        const relocs = codegen.aarch64.tls_descriptor_relocs;
+                        var word_index = words.len;
+                        while (word_index > 0) {
+                            word_index -= 1;
+                            if (word_index >= relocs[0] and word_index < relocs[1]) try isel.nav_relocs.append(gpa, .{
+                                .nav = ty_nav.nav,
+                                .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                            });
+                            try isel.emit(@bitCast(words[word_index]));
+                        }
+                        break :unused;
+                    }
                     if (isel.target.os.tag.isDarwin()) {
                         try isel.threadLocalDescriptor(ty_nav.nav, ptr_ra);
                         break :unused;
@@ -9417,8 +9003,475 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .work_item_id, .work_group_size, .work_group_id, .spirv_runtime_array_len => unreachable,
+        // `Walk.next` stops at them.
+        .block, .loop, .cond_br, .switch_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold, .dbg_inline_block => unreachable,
     }
-    assert(air.body_index == 0);
+}
+
+fn emitBlock(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const unwrapped_block = isel.air.unwrapBlock(air_inst_index);
+    if (isel.wants_marks) try isel.mark(.leave_block);
+    try isel.block(
+        air_inst_index,
+        unwrapped_block.ty,
+        unwrapped_block.body,
+    );
+    if (isel.wants_marks) try isel.markBlock();
+}
+
+fn emitLoop(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const unwrapped_block = isel.air.unwrapBlock(air_inst_index);
+    const loops = isel.loops.values();
+    const loop_index = isel.loops.getIndex(air_inst_index).?;
+    const loop = &loops[loop_index];
+
+    tracking_log.debug("{f}", .{
+        isel.fmtDom(air_inst_index, loop.dom, @intCast(isel.blocks.count())),
+    });
+    tracking_log.debug("{f}", .{isel.fmtLoopLive(air_inst_index)});
+    assert(loop.depth == isel.blocks.count());
+
+    if (false) {
+        // loops are dumb...
+        for (isel.loop_live.list.items[loop.live..loops[loop_index + 1].live]) |live_inst| {
+            const live_vi = try isel.use(live_inst.toRef());
+            try live_vi.mat(isel);
+        }
+
+        // IT'S DOM TIME!!!
+        for (isel.blocks.values(), 0..) |*dom_block, dom_index| {
+            if (@as(u1, @truncate(isel.dom.items[
+                loop.dom + dom_index / @bitSizeOf(DomInt)
+            ] >> @truncate(dom_index))) == 0) continue;
+            var live_reg_it = dom_block.live_registers.iterator();
+            while (live_reg_it.next()) |live_reg_entry| switch (live_reg_entry.value.*) {
+                _ => |live_vi| try live_vi.mat(isel),
+                .allocating => unreachable,
+                .free => {},
+            };
+        }
+    }
+
+    loop.live_registers = isel.live_registers;
+    loop.repeat_list = Loop.empty_list;
+    try isel.scope(unwrapped_block.body);
+    try isel.merge(&loop.live_registers, .{ .fill_extra = true });
+
+    var repeat_label = loop.repeat_list;
+    assert(repeat_label != Loop.empty_list);
+    while (repeat_label != Loop.empty_list) {
+        const instruction = &isel.instructions.items[repeat_label];
+        const next_repeat_label = instruction.*;
+        instruction.* = .b(-@as(i28, @intCast((isel.instructions.items.len - 1 - repeat_label) << 2)));
+        repeat_label = @bitCast(next_repeat_label);
+    }
+}
+
+fn emitCondBr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const cond_br = isel.air.unwrapCondBr(air_inst_index);
+
+    try isel.scope(cond_br.then_body);
+    if (cond_br.branch_hints.then_cov == .poi) try isel.branchCoveragePoint();
+    const else_label = isel.instructions.items.len;
+    const else_live_registers = isel.live_registers;
+    try isel.scope(cond_br.else_body);
+    if (cond_br.branch_hints.else_cov == .poi) try isel.branchCoveragePoint();
+    try isel.merge(&else_live_registers, .{});
+
+    const cond_vi = try isel.use(cond_br.condition);
+    const cond_mat = try cond_vi.matReg(isel);
+    try isel.emit(.tbnz(
+        cond_mat.ra.x(),
+        0,
+        @intCast((isel.instructions.items.len + 1 - else_label) << 2),
+    ));
+    try cond_mat.finish(isel);
+}
+
+fn emitSwitch(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const switch_br = isel.air.unwrapSwitch(air_inst_index);
+    const cond_ty = isel.air.typeOf(switch_br.operand, ip);
+    const cond_int_info: std.lang.Type.Int = if (cond_ty.toIntern() == .bool_type)
+        .{ .signedness = .unsigned, .bits = 1 }
+    else if (cond_ty.isAbiInt(zcu))
+        cond_ty.intInfo(zcu)
+    else if (cond_ty.isPtrAtRuntime(zcu))
+        .{ .signedness = .unsigned, .bits = 64 }
+    else
+        return isel.fail("bad switch cond {f}", .{isel.fmtType(cond_ty)});
+
+    var final_case = true;
+    if (switch_br.else_body_len > 0) {
+        var cases_it = switch_br.iterateCases();
+        while (cases_it.next()) |_| {}
+        try isel.scope(cases_it.elseBody());
+        assert(final_case);
+        final_case = false;
+    }
+    const zero_reg: Register = switch (cond_int_info.bits) {
+        else => unreachable,
+        1...32 => .wzr,
+        33...64 => .xzr,
+    };
+    var cond_mat: ?Value.Materialize = null;
+    var cond_reg: Register = undefined;
+    var cases_it = switch_br.iterateCases();
+    while (cases_it.next()) |case| {
+        const next_label = isel.instructions.items.len;
+        const next_live_registers = isel.live_registers;
+        try isel.scope(case.body);
+        if (final_case) {
+            final_case = false;
+            continue;
+        }
+        try isel.merge(&next_live_registers, .{});
+        if (cond_mat == null) {
+            var cond_vi = try isel.use(switch_br.operand);
+            cond_mat = try cond_vi.matReg(isel);
+            cond_reg = switch (cond_int_info.bits) {
+                else => unreachable,
+                1...32 => cond_mat.?.ra.w(),
+                33...64 => cond_mat.?.ra.x(),
+            };
+        }
+        if (case.ranges.len == 0 and case.items.len == 1 and Constant.fromInterned(
+            case.items[0].toInterned().?,
+        ).compareHetero(.eq, .zero_comptime_int, zcu)) {
+            try isel.emit(.cbnz(
+                cond_reg,
+                @intCast((isel.instructions.items.len + 1 - next_label) << 2),
+            ));
+            continue;
+        }
+        try isel.emit(.@"b."(
+            .invert(switch (case.ranges.len) {
+                0 => .eq,
+                else => .ls,
+            }),
+            @intCast((isel.instructions.items.len + 1 - next_label) << 2),
+        ));
+        var case_range_index = case.ranges.len;
+        while (case_range_index > 0) {
+            case_range_index -= 1;
+
+            const low_val: Constant = .fromInterned(case.ranges[case_range_index][0].toInterned().?);
+            var low_bigint_space: Constant.BigIntSpace = undefined;
+            const low_bigint = low_val.toBigInt(&low_bigint_space, zcu);
+            const low_int: i64 = if (low_bigint.positive) @bitCast(
+                low_bigint.toInt(u64) catch
+                    return isel.fail("too big case range start: {f}", .{isel.fmtConstant(low_val)}),
+            ) else low_bigint.toInt(i64) catch
+                return isel.fail("too big case range start: {f}", .{isel.fmtConstant(low_val)});
+
+            const high_val: Constant = .fromInterned(case.ranges[case_range_index][1].toInterned().?);
+            var high_bigint_space: Constant.BigIntSpace = undefined;
+            const high_bigint = high_val.toBigInt(&high_bigint_space, zcu);
+            const high_int: i64 = if (high_bigint.positive) @bitCast(
+                high_bigint.toInt(u64) catch
+                    return isel.fail("too big case range end: {f}", .{isel.fmtConstant(high_val)}),
+            ) else high_bigint.toInt(i64) catch
+                return isel.fail("too big case range end: {f}", .{isel.fmtConstant(high_val)});
+
+            const adjusted_ra = switch (low_int) {
+                0 => cond_mat.?.ra,
+                else => try isel.allocIntReg(),
+            };
+            defer if (adjusted_ra != cond_mat.?.ra) isel.freeReg(adjusted_ra);
+            const adjusted_reg = switch (cond_int_info.bits) {
+                else => unreachable,
+                1...32 => adjusted_ra.w(),
+                33...64 => adjusted_ra.x(),
+            };
+            const delta_int = high_int -% low_int;
+            if (case_range_index | case.items.len > 0) {
+                if (std.math.cast(u5, delta_int)) |pos_imm| try isel.emit(.ccmp(
+                    adjusted_reg,
+                    .{ .immediate = pos_imm },
+                    .{ .n = false, .z = true, .c = false, .v = false },
+                    if (case_range_index > 0) .hi else .ne,
+                )) else if (std.math.cast(u5, -%delta_int)) |neg_imm| try isel.emit(.ccmn(
+                    adjusted_reg,
+                    .{ .immediate = neg_imm },
+                    .{ .n = false, .z = true, .c = false, .v = false },
+                    if (case_range_index > 0) .hi else .ne,
+                )) else {
+                    const imm_ra = try isel.allocIntReg();
+                    defer isel.freeReg(imm_ra);
+                    const imm_reg = switch (cond_int_info.bits) {
+                        else => unreachable,
+                        1...32 => imm_ra.w(),
+                        33...64 => imm_ra.x(),
+                    };
+                    try isel.emit(.ccmp(
+                        cond_reg,
+                        .{ .register = imm_reg },
+                        .{ .n = false, .z = true, .c = false, .v = false },
+                        if (case_range_index > 0) .hi else .ne,
+                    ));
+                    try isel.movImmediate(imm_reg, @bitCast(delta_int));
+                }
+            } else {
+                if (std.math.cast(u12, delta_int)) |pos_imm| try isel.emit(.subs(
+                    zero_reg,
+                    adjusted_reg,
+                    .{ .immediate = pos_imm },
+                )) else if (std.math.cast(u12, -%delta_int)) |neg_imm| try isel.emit(.adds(
+                    zero_reg,
+                    adjusted_reg,
+                    .{ .immediate = neg_imm },
+                )) else if (if (@as(i12, @truncate(delta_int)) == 0)
+                    std.math.cast(u12, delta_int >> 12)
+                else
+                    null) |pos_imm_lsr_12| try isel.emit(.subs(
+                    zero_reg,
+                    adjusted_reg,
+                    .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
+                )) else if (if (@as(i12, @truncate(-%delta_int)) == 0)
+                    std.math.cast(u12, -%delta_int >> 12)
+                else
+                    null) |neg_imm_lsr_12| try isel.emit(.adds(
+                    zero_reg,
+                    adjusted_reg,
+                    .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
+                )) else {
+                    const imm_ra = try isel.allocIntReg();
+                    defer isel.freeReg(imm_ra);
+                    const imm_reg = switch (cond_int_info.bits) {
+                        else => unreachable,
+                        1...32 => imm_ra.w(),
+                        33...64 => imm_ra.x(),
+                    };
+                    try isel.emit(.subs(zero_reg, adjusted_reg, .{ .register = imm_reg }));
+                    try isel.movImmediate(imm_reg, @bitCast(delta_int));
+                }
+            }
+
+            switch (low_int) {
+                0 => {},
+                else => {
+                    if (std.math.cast(u12, low_int)) |pos_imm| try isel.emit(.sub(
+                        adjusted_reg,
+                        cond_reg,
+                        .{ .immediate = pos_imm },
+                    )) else if (std.math.cast(u12, -%low_int)) |neg_imm| try isel.emit(.add(
+                        adjusted_reg,
+                        cond_reg,
+                        .{ .immediate = neg_imm },
+                    )) else if (if (@as(i12, @truncate(low_int)) == 0)
+                        std.math.cast(u12, low_int >> 12)
+                    else
+                        null) |pos_imm_lsr_12| try isel.emit(.sub(
+                        adjusted_reg,
+                        cond_reg,
+                        .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
+                    )) else if (if (@as(i12, @truncate(-%low_int)) == 0)
+                        std.math.cast(u12, -%low_int >> 12)
+                    else
+                        null) |neg_imm_lsr_12| try isel.emit(.add(
+                        adjusted_reg,
+                        cond_reg,
+                        .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
+                    )) else {
+                        const imm_ra = try isel.allocIntReg();
+                        defer isel.freeReg(imm_ra);
+                        const imm_reg = switch (cond_int_info.bits) {
+                            else => unreachable,
+                            1...32 => imm_ra.w(),
+                            33...64 => imm_ra.x(),
+                        };
+                        try isel.emit(.sub(adjusted_reg, cond_reg, .{ .register = imm_reg }));
+                        try isel.movImmediate(imm_reg, @bitCast(low_int));
+                    }
+                },
+            }
+        }
+        var case_item_index = case.items.len;
+        while (case_item_index > 0) {
+            case_item_index -= 1;
+
+            const item_val: Constant = .fromInterned(case.items[case_item_index].toInterned().?);
+            var item_bigint_space: Constant.BigIntSpace = undefined;
+            const item_bigint = item_val.toBigInt(&item_bigint_space, zcu);
+            const item_int: i64 = if (item_bigint.positive) @bitCast(
+                item_bigint.toInt(u64) catch
+                    return isel.fail("too big case item: {f}", .{isel.fmtConstant(item_val)}),
+            ) else item_bigint.toInt(i64) catch
+                return isel.fail("too big case item: {f}", .{isel.fmtConstant(item_val)});
+
+            if (case_item_index > 0) {
+                if (std.math.cast(u5, item_int)) |pos_imm| try isel.emit(.ccmp(
+                    cond_reg,
+                    .{ .immediate = pos_imm },
+                    .{ .n = false, .z = true, .c = false, .v = false },
+                    .ne,
+                )) else if (std.math.cast(u5, -%item_int)) |neg_imm| try isel.emit(.ccmn(
+                    cond_reg,
+                    .{ .immediate = neg_imm },
+                    .{ .n = false, .z = true, .c = false, .v = false },
+                    .ne,
+                )) else {
+                    const imm_ra = try isel.allocIntReg();
+                    defer isel.freeReg(imm_ra);
+                    const imm_reg = switch (cond_int_info.bits) {
+                        else => unreachable,
+                        1...32 => imm_ra.w(),
+                        33...64 => imm_ra.x(),
+                    };
+                    try isel.emit(.ccmp(
+                        cond_reg,
+                        .{ .register = imm_reg },
+                        .{ .n = false, .z = true, .c = false, .v = false },
+                        .ne,
+                    ));
+                    try isel.movImmediate(imm_reg, @bitCast(item_int));
+                }
+            } else {
+                if (std.math.cast(u12, item_int)) |pos_imm| try isel.emit(.subs(
+                    zero_reg,
+                    cond_reg,
+                    .{ .immediate = pos_imm },
+                )) else if (std.math.cast(u12, -%item_int)) |neg_imm| try isel.emit(.adds(
+                    zero_reg,
+                    cond_reg,
+                    .{ .immediate = neg_imm },
+                )) else if (if (@as(i12, @truncate(item_int)) == 0)
+                    std.math.cast(u12, item_int >> 12)
+                else
+                    null) |pos_imm_lsr_12| try isel.emit(.subs(
+                    zero_reg,
+                    cond_reg,
+                    .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
+                )) else if (if (@as(i12, @truncate(-%item_int)) == 0)
+                    std.math.cast(u12, -%item_int >> 12)
+                else
+                    null) |neg_imm_lsr_12| try isel.emit(.adds(
+                    zero_reg,
+                    cond_reg,
+                    .{ .shifted_immediate = .{ .immediate = neg_imm_lsr_12, .lsl = .@"12" } },
+                )) else {
+                    const imm_ra = try isel.allocIntReg();
+                    defer isel.freeReg(imm_ra);
+                    const imm_reg = switch (cond_int_info.bits) {
+                        else => unreachable,
+                        1...32 => imm_ra.w(),
+                        33...64 => imm_ra.x(),
+                    };
+                    try isel.emit(.subs(zero_reg, cond_reg, .{ .register = imm_reg }));
+                    try isel.movImmediate(imm_reg, @bitCast(item_int));
+                }
+            }
+        }
+    }
+    if (cond_mat) |mat| try mat.finish(isel);
+}
+
+fn emitTry(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const unwrapped_try = isel.air.unwrapTry(air_inst_index);
+    const error_union_ty = isel.air.typeOf(unwrapped_try.error_union, &zcu.intern_pool);
+    const error_union_info = ip.indexToKey(error_union_ty.toIntern()).error_union_type;
+    const payload_ty: ZigType = .fromInterned(error_union_info.payload_type);
+
+    const error_union_vi = try isel.use(unwrapped_try.error_union);
+    if (isel.live_values.fetchRemove(air_inst_index)) |payload_vi| {
+        defer payload_vi.value.deref(isel);
+
+        var payload_part_it = error_union_vi.field(
+            error_union_ty,
+            codegen.errUnionPayloadOffset(payload_ty, zcu),
+            payload_vi.value.size(isel),
+        );
+        const payload_part_vi = try payload_part_it.onlyOrNull(isel);
+        // A payload that covers more than one part of the error union (a 12-byte struct returned
+        // in x0 and x1) has no single part to copy: copy it through the union's memory image.
+        if (payload_part_vi) |part_vi|
+            try payload_vi.value.copy(isel, payload_ty, part_vi)
+        else
+            try payload_vi.value.copyFromField(
+                isel,
+                payload_ty,
+                error_union_vi,
+                error_union_ty,
+                codegen.errUnionPayloadOffset(payload_ty, zcu),
+            );
+    }
+
+    const cont_label = isel.instructions.items.len;
+    const cont_live_registers = isel.live_registers;
+    try isel.scope(unwrapped_try.else_body);
+    try isel.branchCoveragePoint();
+    try isel.merge(&cont_live_registers, .{});
+
+    var error_set_part_it = error_union_vi.field(
+        error_union_ty,
+        codegen.errUnionErrorOffset(payload_ty, zcu),
+        ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
+    );
+    const error_set_part_vi = try error_set_part_it.only(isel);
+    const error_set_part_mat = try error_set_part_vi.?.matReg(isel);
+    try isel.emit(.cbz(
+        error_set_part_mat.ra.w(),
+        @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
+    ));
+    try error_set_part_mat.finish(isel);
+}
+
+fn emitTryPtr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const unwrapped_try = isel.air.unwrapTryPtr(air_inst_index);
+    const error_union_ty = isel.air.typeOf(unwrapped_try.error_union_ptr, ip).childType(zcu);
+    const error_union_info = ip.indexToKey(error_union_ty.toIntern()).error_union_type;
+    const payload_ty: ZigType = .fromInterned(error_union_info.payload_type);
+
+    const error_union_ptr_vi = try isel.use(unwrapped_try.error_union_ptr);
+    const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
+    if (isel.live_values.fetchRemove(air_inst_index)) |payload_ptr_vi| unused: {
+        defer payload_ptr_vi.value.deref(isel);
+        switch (codegen.errUnionPayloadOffset(unwrapped_try.error_union_payload_ptr_ty.childType(zcu), zcu)) {
+            0 => try payload_ptr_vi.value.move(isel, unwrapped_try.error_union_ptr),
+            else => |payload_offset| {
+                const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
+                try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
+            },
+        }
+    }
+
+    const cont_label = isel.instructions.items.len;
+    const cont_live_registers = isel.live_registers;
+    try isel.scope(unwrapped_try.else_body);
+    try isel.branchCoveragePoint();
+    try isel.merge(&cont_live_registers, .{});
+
+    const error_set_ra = try isel.allocIntReg();
+    defer isel.freeReg(error_set_ra);
+    // Instructions are emitted backwards: the discriminant load must
+    // execute before CBZ, rather than only in the error branch. A
+    // caller-clobbered register still holds an arbitrary call result
+    // until this load executes.
+    try isel.emit(.cbz(
+        error_set_ra.w(),
+        @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
+    ));
+    try isel.loadReg(
+        error_set_ra,
+        ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
+        .unsigned,
+        error_union_ptr_mat.ra,
+        codegen.errUnionErrorOffset(payload_ty, zcu),
+    );
+    try error_union_ptr_mat.finish(isel);
+}
+
+fn emitInlined(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
+    const dbg_block = isel.air.unwrapDbgBlock(air_inst_index);
+    // Backwards: the end comes first.
+    if (isel.wants_marks) try isel.mark(.leave_inline);
+    try isel.block(air_inst_index, dbg_block.ty, dbg_block.body);
+    if (isel.wants_marks) try isel.mark(.{ .enter_inline = dbg_block.func });
 }
 
 pub fn verify(isel: *Select, check_values: bool) void {

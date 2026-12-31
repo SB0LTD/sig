@@ -4,7 +4,6 @@ const expect = std.testing.expect;
 const assert = std.safety.assert;
 
 test "memcpy and memset intrinsics" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemcpyMemset();
@@ -24,7 +23,6 @@ fn testMemcpyMemset() !void {
 }
 
 test "@memcpy with both operands single-ptr-to-array, one is null-terminated" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemcpyBothSinglePtrArrayOneIsNullTerminated();
@@ -43,7 +41,6 @@ fn testMemcpyBothSinglePtrArrayOneIsNullTerminated() !void {
 }
 
 test "@memcpy dest many pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemcpyDestManyPtr();
@@ -64,7 +61,6 @@ fn testMemcpyDestManyPtr() !void {
 }
 
 test "@memcpy C pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemcpyCPointer();
@@ -83,7 +79,6 @@ fn testMemcpyCPointer() !void {
 }
 
 test "@memcpy slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemcpySlice();

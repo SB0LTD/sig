@@ -37,7 +37,6 @@ pub fn build(b: *std.Build) void {
         "../../tools/dump-cov.sig",
         "../../tools/fetch_them_macos_headers.sig",
         "../../tools/gen_macos_headers_c.sig",
-        "../../tools/gen_outline_atomics.sig",
         "../../tools/gen_parser_oracle.sig",
         "../../tools/gen_spirv_spec.sig",
         "../../tools/gen_stubs.sig",

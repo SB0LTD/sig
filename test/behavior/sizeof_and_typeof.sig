@@ -73,7 +73,6 @@ const P = bitpack struct {
 };
 
 test "@offsetOf" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     // Bitpack structs have fixed memory layout
@@ -102,7 +101,6 @@ test "@offsetOf" {
 
 test "@bitOffsetOf" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     // Bitpack structs have fixed memory layout
     try expect(@bitOffsetOf(P, "a") == 0);
@@ -246,7 +244,6 @@ test "lazy size cast to float" {
 
 test "runtime instructions inside typeof in comptime only scope" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     {
         var y: i8 = 2;
@@ -388,7 +385,6 @@ test "Peer resolution of extern function calls in @TypeOf" {
 
 test "Extern function calls, dereferences and field access in @TypeOf" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Test = struct {
         fn test_fn_1(a: c_long) @TypeOf(c_fopen("test", "r").*) {

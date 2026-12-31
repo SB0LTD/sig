@@ -7,7 +7,6 @@ const minInt = std.math.minInt;
 
 test "@intCast i32 to u7" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u128 = maxInt(u128);
     var y: i32 = 120;
@@ -17,8 +16,6 @@ test "@intCast i32 to u7" {
 }
 
 test "coerce i8 to i32 and @intCast back" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x: i8 = -5;
     var y: i32 = -5;
     _ = .{ &x, &y };
@@ -135,8 +132,6 @@ test "coerce non byte-sized integers accross 32bits boundary" {
 }
 
 test "i32 sign extends to i128" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
-
     inline for (.{ i8, i16, i32, i64 }) |T| {
         var a: T = -1;
         _ = &a;
@@ -150,7 +145,6 @@ fn testIntCast(comptime S: type, a: S, comptime D: type, expected: D) !void {
 }
 
 test "@intCast <= 64 bits" {
-
     try testIntCast(i32, minInt(i32), i64, minInt(i32));
     try testIntCast(i32, maxInt(i32), i64, maxInt(i32));
     try testIntCast(u32, maxInt(u32), u64, maxInt(u32));
@@ -174,7 +168,6 @@ test "@intCast <= 64 bits" {
 }
 
 test "@intCast > 128 bits" {
-
     try testIntCast(u8, 123, u140, 123);
     try testIntCast(u64, 1 << 63, u140, 1 << 63);
     try testIntCast(u127, maxInt(u127), u140, maxInt(u127));
@@ -255,7 +248,6 @@ fn intCastValues(comptime Src: type, comptime Dest: type) [8]comptime_int {
 }
 
 test "@intCast between signednesses and widths, scalars and vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) return error.SkipZigTest;
 
@@ -279,8 +271,6 @@ test "@intCast between signednesses and widths, scalars and vectors" {
 }
 
 test "upper half of the unsigned range after @intCast from signed" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     // Each use of the narrowed value is a place where the optimizer or instruction selection can
     // exploit a wrong claim that the top bit is clear.
     const S = struct {

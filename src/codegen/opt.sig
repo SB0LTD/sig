@@ -22,6 +22,7 @@ const Arm32 = @import("arm/opt.sig");
 const X86_32 = @import("x86/opt.sig");
 const Bpf = @import("bpf/opt.sig");
 const coverage = @import("coverage.sig");
+const shell = @import("shell.sig");
 const stack_protector = @import("stack_protector.sig");
 const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
@@ -84,6 +85,14 @@ pub const Ctx = struct {
         mul32: bool = false,
         /// The same value in all of many small lanes.
         small: bool = false,
+        /// Comparisons of vectors that give masks, choices by them and their bits (`ir.Op.bits`),
+        /// for lanes of up to 32 bits and floats.
+        masks: bool = false,
+        /// With `masks`: whether lanes of 64 bits are equal, and which is greater.
+        eq64: bool = false,
+        cmp64: bool = false,
+        /// The smaller and the greater of lanes of 8, 16 and 32 bits, with and without a sign.
+        ends: bool = false,
         round: bool = false,
         fma: bool = false,
         /// Bit counts, right for zero too.
@@ -308,9 +317,22 @@ pub const legalize: Air.Legalize.Features = blk: {
     break :blk set;
 };
 
+/// Whether the function has a call that must be a jump. Only the optimizer makes those, so such a
+/// function goes through it in every mode.
+pub fn mustJump(air: *const Air) bool {
+    return std.mem.findScalar(Air.Inst.Tag, air.instructions.items(.tag), .call_always_tail) != null;
+}
+
 /// Whether functions of this module are optimized at all.
-pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
+pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, air: *const Air) bool {
     const comp = pt.zcu.comp;
+    const airs = air.instructions.len;
+    if (mustJump(air)) {
+        // There are no instructions to patch in optimized code.
+        if (mod.patchable_function_entry == 0) return true;
+        why = "patchable function entries";
+        return false;
+    }
     // The other ways of generating code announce nothing to ThreadSanitizer, and have no guards.
     const announces = mod.sanitize_thread or coverage.guarded(pt.zcu, mod, func);
     if (!announces and (!Inliner.usable(mod) or airs > 40_000)) return false;
@@ -420,6 +442,7 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
         .val = try s.fill(u32, airs, none),
         .target = try s.fill(Build.Target, airs, .{ .block = none, .slot = none }),
         .leaves = try s.take(V, insts),
+        .masks = if (cg.can.masks) try s.fill(Build.Mask, airs, .{ .v = none, .ty = .void }) else &.{},
         .scratch = s,
         .syms = try s.take(Sym, airs + 1024),
         .switches = try s.take(Build.Case, insts / 8),
@@ -457,8 +480,13 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .riscv64_lp64 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
         .riscv32_ilp32 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
         .arm_aapcs, .arm_aapcs_vfp => cg.arch == .arm,
-        // An ordinary function to a microcontroller: the processor itself saves registers.
-        .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
+        // An ordinary function, for a microcontroller as it is and otherwise with a shell (shell.sig).
+        .arm_interrupt => cg.arch == .arm,
+        .riscv64_interrupt, .riscv64_preserve_most => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
+        .riscv32_interrupt, .riscv32_preserve_most => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
+        .aarch64_vfabi, .aarch64_preserve_most => cg.arch == .aarch64,
+        .mips_interrupt => cg.arch == .mips and cg.target.cpu.arch.isMips32(),
+        .m68k_interrupt => cg.arch == .m68k,
         .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
         .bpf_std => cg.arch == .bpf,
         .loongarch64_lp64 => cg.arch == .loongarch64,
@@ -733,6 +761,9 @@ pub const Sym = union(enum) {
     guard,
     /// "Called", x86-64 and ARM64 only: what `std.atomic.spinLoopHint` is there. It changes nothing.
     pause,
+    /// "Called", x86-64 and ARM64 only: fetches what the first register for an argument of C's
+    /// functions on Linux has the address of. It changes nothing.
+    prefetch: opt.prefetch.How,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -789,6 +820,8 @@ pub const Build = struct {
     val: []u32,
     target: []Target,
     leaves: []V,
+    /// Of instructions that give a vector of `bool`: the same as a mask, where that is known.
+    masks: []Mask = &.{},
     /// For what has to live as long as the function; it is only taken from while building.
     scratch: *ir.Scratch,
     nleaf: u32 = 0,
@@ -853,6 +886,9 @@ pub const Build = struct {
         },
     };
 
+    /// All bits of each lane of `v` that says true, and none of the others; the other way round if
+    /// `not`.
+    const Mask = struct { v: V, ty: Ty, not: bool = false };
     /// Of a block: where it ends and the slot of its result. Of a loop: its start.
     const Target = struct { block: B, slot: u32 };
     /// Everything from `lo` to `hi`, both included and without sign.
@@ -979,6 +1015,7 @@ pub const Build = struct {
                 .tls => |n| n == y.tls,
                 .breakpoint, .cas16, .count, .guard, .pause => true,
                 .assembly => |n| n == y.assembly,
+                .prefetch => |n| n == y.prefetch,
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;
@@ -1845,7 +1882,7 @@ pub const Build = struct {
         if (b.cg.arch != .x86_64) {
             // The processor adds what it needs to the symbol.
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
-                b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
+                (b.cg.target.ofmt != .elf and b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null)))
                 return no("thread-local variable");
             if ((b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) or
                 (b.cg.arch == .mips and Mips.threadPair(b.cg.pt.zcu)) or
@@ -2048,7 +2085,9 @@ pub const Build = struct {
         const c = cg.air.unwrapCall(at);
         const callee_ty = cg.typeOf(c.callee);
         const fn_ty = if (callee_ty.zigTypeTag(zcu) == .pointer) callee_ty.childType(zcu) else callee_ty;
-        const info = zcu.typeToFunc(fn_ty).?;
+        var info = zcu.typeToFunc(fn_ty).?;
+        // Such a function changes less than C lets it; its caller need not know.
+        if (info.cc == .x86_64_preserve_most) info.cc = shell.inside(cg.target, info.cc);
         if (!speaks(cg, info.cc)) return no("calling convention");
         if (c.args.len > max_args) return no("many arguments");
         var types: [max_args]Type = undefined;
@@ -2980,7 +3019,21 @@ pub const Build = struct {
                 // Parameters are counted.
                 if (b.cg.air.instructions.items(.tag)[@backingInt(i)] != .arg) continue;
             }
-            try b.inst(i);
+            const data = b.cg.air.instructions.items(.data)[@backingInt(i)];
+            switch (b.cg.air.instructions.items(.tag)[@backingInt(i)]) {
+                .block => {
+                    const x = b.cg.air.unwrapBlock(i);
+                    try b.block(i, x.ty, x.body);
+                },
+                .dbg_inline_block => try b.inlinedBlock(i),
+                .loop => try b.loop(i),
+                .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), b.cg.typeOf(data.pl_op.operand)),
+                .loop_switch_br => try b.loopSwitch(i),
+                .cond_br => try b.condBr(i),
+                .@"try", .try_cold => try b.tryBr(i),
+                .try_ptr, .try_ptr_cold => try b.tryPtr(i),
+                else => try b.inst(i),
+            }
         }
         if (!b.done) {
             _ = try b.add(.{ .op = .unreach });
@@ -3087,6 +3140,7 @@ pub const Build = struct {
             else => return no("float operation"),
         }, ty, &.{ try b.get(d.lhs), try b.get(d.rhs) }));
         if (b.big(ty)) return b.bigArith(i, op, ty, try b.get1(d.lhs), try b.get1(d.rhs));
+        if (b.boolLanes(ty)) return b.joinLanes(i, op, false, d.lhs, d.rhs);
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
@@ -3111,12 +3165,277 @@ pub const Build = struct {
             return b.set(i, &.{try b.bigShift(if (left) .shl else if (n.signed) .sar else .shr, ty, n, try b.get1(d.lhs), try b.amount(d.rhs))});
         }
         const t = try b.one(ty);
+        if (t.isVec()) {
+            const signed = b.num(ty.childType(b.cg.pt.zcu)).signed;
+            return b.set(i, &.{try b.shiftLanes(if (left) .shl else if (signed) .sar else .shr, t, try b.get1(d.lhs), d.rhs)});
+        }
         const st = try b.one(b.cg.typeOf(d.rhs));
-        if (t.isVec() or st.isVec()) return no("vector shift");
+        if (st.isVec()) return no("vector shift");
         const n = b.num(ty);
         const y = try b.resize(try b.get1(d.rhs), st, false, t);
         const r = try b.bin(if (left) .shl else if (n.signed) .sar else .shr, t, try b.get1(d.lhs), y);
         try b.set(i, &.{if (left) try b.wrap(r, t, n) else r});
+    }
+
+    // Vectors lane by lane. A vector of `bool` lies in memory like every other value without a type
+    // here, and besides may be known as a mask: that is what comparisons give, and choices take.
+
+    fn boolLanes(b: *Build, ty: Type) bool {
+        return ty.zigTypeTag(b.cg.pt.zcu) == .vector and b.ofBits(ty);
+    }
+    fn maskOf(b: *Build, ref: Air.Inst.Ref) ?Mask {
+        if (b.masks.len == 0) return null;
+        const m = b.masks[@backingInt(ref.toIndex() orelse return null)];
+        return if (m.v == none) null else m;
+    }
+    /// The number that has the bits of a vector of `bool`.
+    fn bitsTy(b: *Build, ty: Type) Error!Ty {
+        const t = switch (b.tySize(ty)) {
+            1, 2, 4, 8 => |n| Ty.int(@intCast(n)),
+            else => return no("a large vector of bool"),
+        };
+        return if (t.size() > b.ptr.size()) no("a large vector of bool") else t;
+    }
+    /// Instruction `i` gives mask `m`. Its bits go to memory too, which costs nothing when nobody
+    /// reads them there.
+    fn setMask(b: *Build, i: Air.Inst.Index, ty: Type, m: Mask) Error!void {
+        const t = try b.bitsTy(ty);
+        const n = m.ty.lanes();
+        if (n > t.bits() or n != ty.vectorLen(b.cg.pt.zcu)) return no("vector comparison");
+        var x = try b.conv(.bits, .i32, m.ty, m.v);
+        if (m.not) x = try b.imm(.xor, .i32, x, ones(n));
+        const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        try b.store(t, p, 0, try b.resize(x, .i32, false, t));
+        try b.set(i, &.{p});
+        b.masks[@backingInt(i)] = m;
+    }
+    /// `x` in every lane of `t`.
+    fn spread(b: *Build, t: Ty, x: V) Error!V {
+        const e = t.elem();
+        if (e.size() >= 4 or b.cg.can.small) return b.add(.{ .op = .splat, .ty = t, .from = e, .a = x });
+        // Several of them side by side are a number of 32 bits.
+        const w = try b.imm(.mul, .i32, try b.resize(x, e, false, .i32), if (e == .i8) 0x01010101 else 0x00010001);
+        const wide_ = Ty.vec(.i32, t.size());
+        return b.conv(.bitcast, t, wide_, try b.add(.{ .op = .splat, .ty = wide_, .from = .i32, .a = w }));
+    }
+    fn spreadCon(b: *Build, t: Ty, x: i64) Error!V {
+        return b.spread(t, try b.con(t.elem(), x));
+    }
+    /// `t` with integers as lanes.
+    fn asInts(t: Ty) Ty {
+        return Ty.vec(Ty.int(t.elem().size()), t.size());
+    }
+    fn recast(b: *Build, t: Ty, from: Ty, x: V) Error!V {
+        return if (t == from) x else b.conv(.bitcast, t, from, x);
+    }
+    fn ask(b: *Build, cc: ir.Cc, t: Ty, x: V, y: V) Error!V {
+        return b.add(.{ .op = .mask, .ty = t, .cc = cc, .a = x, .b = y });
+    }
+    /// Where `x op y` holds.
+    fn askLanes(b: *Build, op: std.math.CompareOperator, t: Ty, signed: bool, x: V, y: V) Error!Mask {
+        if (!b.cg.can.masks) return no("vector comparison");
+        if (t.isFloat()) return switch (op) {
+            .eq => .{ .v = try b.ask(.eq, t, x, y), .ty = t },
+            .neq => .{ .v = try b.ask(.eq, t, x, y), .ty = t, .not = true },
+            .lt => .{ .v = try b.ask(.ult, t, x, y), .ty = t },
+            .lte => .{ .v = try b.ask(.ule, t, x, y), .ty = t },
+            .gt => .{ .v = try b.ask(.ult, t, y, x), .ty = t },
+            .gte => .{ .v = try b.ask(.ule, t, y, x), .ty = t },
+        };
+        const e = t.elem();
+        if (op == .eq or op == .neq) {
+            if (e == .i64 and !b.cg.can.eq64) return no("vector comparison");
+            return .{ .v = try b.ask(.eq, t, x, y), .ty = t, .not = op == .neq };
+        }
+        if (e == .i64 and !b.cg.can.cmp64) return no("vector comparison");
+        const swap = op == .lt or op == .gte;
+        var p = if (swap) y else x;
+        var q = if (swap) x else y;
+        const not = op == .lte or op == .gte;
+        // Now it is p > q, or not.
+        if (!signed) {
+            if (e == .i8 or (e != .i64 and b.cg.can.ends)) {
+                // p <= q: q is the greater one.
+                return .{ .v = try b.ask(.eq, t, try b.bin(.umax, t, p, q), q), .ty = t, .not = !not };
+            }
+            const top = try b.spreadCon(t, @bitCast(@as(u64, 1) << @intCast(e.bits() - 1)));
+            p = try b.bin(.xor, t, p, top);
+            q = try b.bin(.xor, t, q, top);
+        }
+        return .{ .v = try b.ask(.sgt, t, p, q), .ty = t, .not = not };
+    }
+    fn choose(b: *Build, m: Mask, t: Ty, x: V, y: V) Error!V {
+        return b.add(.{ .op = .blend, .ty = t, .a = m.v, .b = if (m.not) y else x, .c = if (m.not) x else y });
+    }
+    fn compareLanes(b: *Build, i: Air.Inst.Index) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_pl;
+        const e = b.cg.air.extraData(Air.VectorCmp, d.payload).data;
+        const op = e.compareOperator();
+        const ty = b.cg.typeOf(e.lhs);
+        if (b.boolLanes(ty)) {
+            if (op != .eq and op != .neq) return no("vector comparison");
+            return b.joinLanes(i, .xor, op == .eq, e.lhs, e.rhs);
+        }
+        const t = try b.one(ty);
+        if (!t.isVec()) return no("vector comparison");
+        const signed = !t.isFloat() and b.num(ty.childType(b.cg.pt.zcu)).signed;
+        try b.setMask(i, d.ty, try b.askLanes(op, t, signed, try b.get1(e.lhs), try b.get1(e.rhs)));
+    }
+    /// `op`, which is one of bits, on vectors of `bool`; `not`: and then the opposite.
+    fn joinLanes(b: *Build, i: Air.Inst.Index, op: ir.Op, not: bool, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) Error!void {
+        const ty = b.cg.typeOf(lhs);
+        if (op != .@"and" and op != .@"or" and op != .xor) return no("vector of bool");
+        if (b.maskOf(lhs)) |p| if (b.maskOf(rhs)) |q| if (p.ty.size() == q.ty.size()) {
+            const t = asInts(p.ty);
+            var x = try b.recast(t, p.ty, p.v);
+            const y = try b.recast(t, q.ty, q.v);
+            // Without the "not"s: of an exclusive or they cancel or stay, and De Morgan for the others.
+            if (op == .xor) return b.setMask(i, ty, .{ .v = try b.bin(.xor, t, x, y), .ty = t, .not = (p.not != q.not) != not });
+            var z = y;
+            if (p.not != q.not) {
+                const u = Ty.vec(.i32, t.size());
+                const all = try b.recast(t, u, try b.ask(.eq, u, try b.recast(u, t, x), try b.recast(u, t, x)));
+                if (p.not) x = try b.bin(.xor, t, x, all) else z = try b.bin(.xor, t, y, all);
+            }
+            const both = p.not and q.not;
+            const o: ir.Op = if (!both) op else if (op == .@"and") .@"or" else .@"and";
+            return b.setMask(i, ty, .{ .v = try b.bin(o, t, x, z), .ty = t, .not = both != not });
+        };
+        const t = try b.bitsTy(ty);
+        var x = try b.bin(op, t, try b.load(t, try b.get1(lhs), 0), try b.load(t, try b.get1(rhs), 0));
+        if (not) x = try b.imm(.xor, t, x, ones(@intCast(ty.vectorLen(b.cg.pt.zcu))));
+        const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        try b.store(t, p, 0, x);
+        try b.set(i, &.{p});
+    }
+    fn notLanes(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
+        const ty = b.cg.typeOf(ref);
+        if (b.maskOf(ref)) |m| return b.setMask(i, ty, .{ .v = m.v, .ty = m.ty, .not = !m.not });
+        const t = try b.bitsTy(ty);
+        const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        try b.store(t, p, 0, try b.imm(.xor, t, try b.load(t, try b.get1(ref), 0), ones(@intCast(ty.vectorLen(b.cg.pt.zcu)))));
+        try b.set(i, &.{p});
+    }
+    /// Whether any lane says true, or all of them, or an odd number.
+    fn reduceBools(b: *Build, ref: Air.Inst.Ref, how: std.lang.ReduceOp) Error!V {
+        const ty = b.cg.typeOf(ref);
+        const n: u32 = @intCast(ty.vectorLen(b.cg.pt.zcu));
+        if (how != .And and how != .Or and how != .Xor) return no("reduction");
+        if (how != .Xor) if (b.maskOf(ref)) |m| {
+            // All say "not": none says "yes".
+            const every = (how == .And) != m.not;
+            const near = b.cg.arch == .aarch64;
+            const t: Ty = if (near) .i64 else .i32;
+            const x = try b.add(.{ .op = .bits, .ty = t, .from = m.ty, .a = m.v, .imm = @intFromBool(near) });
+            return b.cmp(if (every != m.not) .eq else .ne, t, x, try b.con(t, if (!every) 0 else if (near) -1 else ones(n)));
+        };
+        const t = try b.bitsTy(ty);
+        var x = try b.load(t, try b.get1(ref), 0);
+        if (n < t.bits()) x = try b.imm(.@"and", t, x, ones(n));
+        if (how == .Or) return b.cmp(.ne, t, x, try b.con(t, 0));
+        if (how == .And) return b.cmp(.eq, t, x, try b.con(t, ones(n)));
+        const w: Ty = if (t.size() < 4) .i32 else t;
+        x = try b.resize(x, t, false, w);
+        var k = w.bits() / 2;
+        while (k != 0) : (k /= 2) x = try b.bin(.xor, w, x, try b.imm(.shr, w, x, k));
+        return b.resize(try b.imm(.@"and", w, x, 1), w, false, .i8);
+    }
+    /// The greater of each pair of lanes, or the smaller.
+    fn endsOfLanes(b: *Build, max: bool, t: Ty, signed: bool, x: V, y: V) Error!V {
+        if (!b.cg.can.masks) return no("vector minimum");
+        if (t.isFloat()) {
+            // The machine's gives y when either is NaN; the other operand is wanted.
+            const r = try b.bin(if (max) .fmax else .fmin, t, x, y);
+            return b.choose(.{ .v = try b.ask(.eq, t, y, y), .ty = t }, t, r, x);
+        }
+        const e = t.elem();
+        if (e != .i64 and (b.cg.can.ends or (e == .i8 and !signed) or (e == .i16 and signed)))
+            return b.bin(if (max) (if (signed) .smax else .umax) else if (signed) .smin else .umin, t, x, y);
+        return b.choose(try b.askLanes(if (max) .gt else .lt, t, signed, x, y), t, x, y);
+    }
+    /// The number that every lane of `ref` is shifted by.
+    fn sameAmount(b: *Build, ref: Air.Inst.Ref) Error!?u32 {
+        const pt = b.cg.pt;
+        const ty = b.cg.typeOf(ref);
+        if (ty.zigTypeTag(pt.zcu) != .vector) return if (b.f.constOf(try b.get1(ref))) |k| @intCast(k) else null;
+        const val: Value = .fromInterned(ref.toInterned() orelse return null);
+        if (val.isUndef(pt.zcu)) return null;
+        var r: ?u32 = null;
+        for (0..ty.vectorLen(pt.zcu)) |k| {
+            const x = try val.elemValue(pt, k);
+            if (x.isUndef(pt.zcu)) continue;
+            const y: u32 = @intCast(x.toUnsignedInt(pt.zcu));
+            if (r != null and r.? != y) return null;
+            r = y;
+        }
+        return r;
+    }
+    fn shiftLanes(b: *Build, op: ir.Op, t: Ty, x: V, by: Air.Inst.Ref) Error!V {
+        const k = try b.sameAmount(by) orelse return no("vector shift");
+        const e = t.elem();
+        if (!b.cg.can.masks or k >= e.bits()) return no("vector shift");
+        if (k == 0) return x;
+        const arm = b.cg.arch == .aarch64;
+        if (arm or (e != .i8 and !(e == .i64 and op == .sar))) return b.add(.{ .op = op, .ty = t, .a = x, .imm = k });
+        if (e == .i64) return no("vector shift");
+        // Bytes two by two, without what comes from the neighbour.
+        const w = Ty.vec(.i16, t.size());
+        const moved = try b.recast(t, w, try b.add(.{ .op = if (op == .shl) .shl else .shr, .ty = w, .a = try b.recast(w, t, x), .imm = k }));
+        const r = try b.bin(.@"and", t, moved, try b.spreadCon(t, if (op == .shl) @as(i64, 0xff) << @intCast(k) else @as(i64, 0xff) >> @intCast(k)));
+        if (op != .sar) return r;
+        const sign = try b.spreadCon(t, @as(i64, 0x80) >> @intCast(k));
+        return b.bin(.sub, t, try b.bin(.xor, t, r, sign), sign);
+    }
+    fn flipLanes(b: *Build, t: Ty, x: V) Error!V {
+        if (!b.cg.can.masks) return no("vector not");
+        const u = Ty.vec(.i32, t.size());
+        return b.bin(.xor, t, x, try b.recast(t, u, try b.ask(.eq, u, try b.recast(u, t, x), try b.recast(u, t, x))));
+    }
+    /// -x, or without its sign.
+    fn signLanes(b: *Build, t: Ty, x: V, away: bool) Error!V {
+        if (!b.cg.can.masks) return no("the sign of a vector");
+        if (!t.isFloat()) {
+            const y = try b.bin(.sub, t, try b.con(t, 0), x);
+            return if (away) b.endsOfLanes(true, t, true, x, y) else y;
+        }
+        const w = asInts(t);
+        const top: u64 = @as(u64, 1) << @intCast(t.elem().bits() - 1);
+        const by = try b.spreadCon(w, @bitCast(if (away) top - 1 else top));
+        return b.recast(t, w, try b.bin(if (away) .@"and" else .xor, w, try b.recast(w, t, x), by));
+    }
+    /// All lanes of `x` in one.
+    fn reduceLanes(b: *Build, ty: Type, t: Ty, x: V, how: std.lang.ReduceOp) Error!V {
+        const e = t.elem();
+        const signed = !t.isFloat() and b.num(ty.childType(b.cg.pt.zcu)).signed;
+        const op: ir.Op = switch (how) {
+            .Add => if (t.isFloat()) .fadd else .add,
+            .Mul => if (t.isFloat()) .fmul else .mul,
+            .And => .@"and",
+            .Or => .@"or",
+            .Xor => .xor,
+            .Min, .Max => .nop,
+        };
+        var r: V = none;
+        if (e.size() < 4 and (how == .And or how == .Or or how == .Xor) and b.ptr == .i64) {
+            const w = Ty.vec(.i64, t.size());
+            const y = try b.recast(w, t, x);
+            for (0..w.lanes()) |k| {
+                const z = try b.add(.{ .op = .extract, .ty = .i64, .from = w, .a = y, .imm = @intCast(k) });
+                r = if (r == none) z else try b.bin(op, .i64, r, z);
+            }
+            var k: u32 = 32;
+            while (k >= e.bits()) : (k /= 2) r = try b.bin(op, .i64, r, try b.imm(.shr, .i64, r, k));
+            return b.resize(r, .i64, false, e);
+        }
+        const p = if (e.size() < 4) try b.inMemory(ty, &.{x}) else none;
+        for (0..t.lanes()) |k| {
+            const y = if (p != none)
+                try b.load(e, p, @intCast(k * e.size()))
+            else
+                try b.add(.{ .op = .extract, .ty = e, .from = t, .a = x, .imm = @intCast(k) });
+            r = if (r == none) y else if (op == .nop) try b.larger(how == .Max, e, signed, r, y) else try b.bin(op, e, r, y);
+        }
+        return r;
     }
 
     fn compare(b: *Build, i: Air.Inst.Index, op: std.math.CompareOperator) Error!void {
@@ -3633,6 +3952,25 @@ pub const Build = struct {
         const others = try b.imm(.@"and", .i32, try b.resize(old, .i8, false, .i32), 0xff & ~(@as(i64, 1) << @intCast(k % 8)));
         const new = try b.bin(.@"or", .i32, others, try b.imm(.shl, .i32, try b.resize(x, .i8, false, .i32), k % 8));
         _ = try b.add(.{ .op = .store, .ty = .i8, .a = p, .imm = k / 8, .c = try b.resize(new, .i32, false, .i8), .flags = .{ .@"volatile" = vol } });
+    }
+
+    fn prefetch(b: *Build, x: @FieldType(Air.Inst.Data, "prefetch")) Error!void {
+        const how: opt.prefetch.How = .{
+            .write = x.rw == .write,
+            .instruction = x.cache == .instruction,
+            .locality = x.locality,
+        };
+        const loc = ir.Loc.gp(switch (b.cg.arch) {
+            .x86_64 => 7,
+            .aarch64 => 0,
+            // Sema has made inline assembly where the processor has an instruction.
+            else => return,
+        });
+        // Those that cannot be asked for.
+        if (how.instruction and (how.write or b.cg.arch == .x86_64)) return;
+        const v = (try b.emitCall(.auto, try b.number(.{ .prefetch = how }), none, &.{try b.slicePtr(x.ptr)}, &.{loc}, 0, &.{}))[0];
+        b.f.call(v).gp_clobber = 0;
+        b.f.call(v).sse_clobber = 0;
     }
 
     // Inline assembly.
@@ -4283,7 +4621,7 @@ pub const Build = struct {
         if (b.oddFloat(ty)) return b.set(i, try b.floatOp(if (max) .__fmaxh else .__fminh, ty, &.{ try b.get(d.lhs), try b.get(d.rhs) }));
         if (b.big(ty)) return b.set(i, &.{try b.bigBin(if (max) "__maxei4" else "__minei4", ty, try b.bigNum(ty), try b.get1(d.lhs), try b.get1(d.rhs))});
         const t = try b.one(ty);
-        if (t.isVec()) return no("vector minimum");
+        if (t.isVec()) return b.set(i, &.{try b.endsOfLanes(max, t, !t.isFloat() and b.num(ty.childType(b.cg.pt.zcu)).signed, try b.get1(d.lhs), try b.get1(d.rhs))});
         try b.set(i, &.{try b.larger(max, t, b.num(ty).signed, try b.get1(d.lhs), try b.get1(d.rhs))});
     }
     /// The larger of two numbers, or the smaller.
@@ -5009,7 +5347,101 @@ pub const Build = struct {
         try b.set(i, &.{try b.cmp(cc, t, v, try b.con(t, 0))});
     }
 
-    fn inst(b: *Build, i: Air.Inst.Index) Error!void {
+    fn inlinedBlock(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapDbgBlock(i);
+        const loc = b.loc;
+        const scope = b.scope;
+        const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
+        if (inner) |to| b.scope = to else b.inlined += 1;
+        defer {
+            if (inner == null) b.inlined -= 1;
+            b.scope = scope;
+            b.loc = loc;
+        }
+        try b.block(i, x.ty, x.body);
+    }
+
+    fn loop(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapBlock(i);
+        const head = try b.newBlock();
+        b.target[@backingInt(i)] = .{ .block = head, .slot = none };
+        try b.goto(head);
+        b.enter(head);
+        try b.body(x.body);
+    }
+
+    fn loopSwitch(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const data = cg.air.instructions.items(.data)[@backingInt(i)];
+        const ty = cg.typeOf(data.pl_op.operand);
+        const s = try b.slotOf(ty);
+        const head = try b.newBlock();
+        b.target[@backingInt(i)] = .{ .block = head, .slot = s };
+        try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
+        try b.goto(head);
+        b.enter(head);
+        try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
+    }
+
+    fn condBr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapCondBr(i);
+        const t = try b.newBlock();
+        const e = try b.newBlock();
+        const h = x.branch_hints;
+        const rare = h.true == .unlikely or h.true == .cold or h.false == .likely;
+        const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
+        try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
+        b.enter(t);
+        if (h.then_cov == .poi) try b.point();
+        try b.body(x.then_body);
+        b.enter(e);
+        if (h.else_cov == .poi) try b.point();
+        try b.body(x.else_body);
+        b.done = true;
+    }
+
+    fn tryBr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const zcu = cg.pt.zcu;
+        const x = cg.air.unwrapTry(i);
+        const e = try b.errPart(x.error_union);
+        const bad = try b.newBlock();
+        const ok = try b.newBlock();
+        try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
+        b.enter(bad);
+        try b.point();
+        try b.body(x.else_body);
+        b.enter(ok);
+        const ty = cg.typeOf(x.error_union);
+        const p = ty.errorUnionPayload(zcu);
+        try b.sub(i, ty, try b.get(x.error_union), p, 0, codegen.errUnionPayloadOffset(p, zcu));
+    }
+
+    fn tryPtr(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const zcu = cg.pt.zcu;
+        const x = cg.air.unwrapTryPtr(i);
+        const ty = cg.typeOf(x.error_union_ptr).childType(zcu);
+        const p = ty.errorUnionPayload(zcu);
+        const et = try b.one(ty.errorUnionSet(zcu));
+        const at = try b.get1(x.error_union_ptr);
+        const e = try b.load(et, at, @intCast(codegen.errUnionErrorOffset(p, zcu)));
+        const bad = try b.newBlock();
+        const ok = try b.newBlock();
+        try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
+        b.enter(bad);
+        try b.point();
+        try b.body(x.else_body);
+        b.enter(ok);
+        try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
+    }
+
+    /// An instruction without bodies. Apart from `body`: the values this keeps on the stack are many,
+    /// and not needed once for every level of nested blocks.
+    noinline fn inst(b: *Build, i: Air.Inst.Index) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const tag = cg.air.instructions.items(.tag)[@backingInt(i)];
@@ -5138,8 +5570,9 @@ pub const Build = struct {
                     return b.set(i, &try b.wrapWide(.{ try b.un(.not, .i64, x[0]), try b.un(.not, .i64, x[1]) }, b.num(ty)));
                 }
                 if (b.big(ty)) return b.set(i, &.{try b.bigUn("__notei4", ty, try b.bigNum(ty), try b.get1(data.ty_op.operand))});
+                if (b.boolLanes(ty)) return b.notLanes(i, data.ty_op.operand);
                 const t = try b.one(ty);
-                if (t.isVec()) return no("vector not");
+                if (t.isVec()) return b.set(i, &.{try b.flipLanes(t, try b.get1(data.ty_op.operand))});
                 const x = try b.get1(data.ty_op.operand);
                 if (ty.zigTypeTag(zcu) == .bool) return b.set(i, &.{try b.imm(.xor, .i8, x, 1)});
                 try b.set(i, &.{try b.wrap(try b.un(.not, t, x), t, b.num(ty))});
@@ -5178,31 +5611,6 @@ pub const Build = struct {
                 if (b.flat(to) == null) return no("union");
                 try b.cast(i, to, data.ty_op.operand);
             },
-            .block => {
-                const x = cg.air.unwrapBlock(i);
-                try b.block(i, x.ty, x.body);
-            },
-            .dbg_inline_block => {
-                const x = cg.air.unwrapDbgBlock(i);
-                const loc = b.loc;
-                const scope = b.scope;
-                const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
-                if (inner) |to| b.scope = to else b.inlined += 1;
-                defer {
-                    if (inner == null) b.inlined -= 1;
-                    b.scope = scope;
-                    b.loc = loc;
-                }
-                try b.block(i, x.ty, x.body);
-            },
-            .loop => {
-                const x = cg.air.unwrapBlock(i);
-                const head = try b.newBlock();
-                b.target[@backingInt(i)] = .{ .block = head, .slot = none };
-                try b.goto(head);
-                b.enter(head);
-                try b.body(x.body);
-            },
             .repeat => try b.goto(b.target[@backingInt(data.repeat.loop_inst)].block),
             .br => {
                 const t = b.target[@backingInt(data.br.block_inst)];
@@ -5213,17 +5621,6 @@ pub const Build = struct {
                     }
                 }
                 try b.goto(t.block);
-            },
-            .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
-            .loop_switch_br => {
-                const ty = cg.typeOf(data.pl_op.operand);
-                const s = try b.slotOf(ty);
-                const head = try b.newBlock();
-                b.target[@backingInt(i)] = .{ .block = head, .slot = s };
-                try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
-                try b.goto(head);
-                b.enter(head);
-                try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
             },
             .switch_dispatch => {
                 const t = b.target[@backingInt(data.br.block_inst)];
@@ -5408,7 +5805,7 @@ pub const Build = struct {
                 const ty = cg.typeOf(data.un_op);
                 if (b.oddFloat(ty)) return b.set(i, try b.onSign(ty, try b.get(data.un_op), .xor));
                 const t = try b.one(ty);
-                if (t.isVec()) return no("vector negation");
+                if (t.isVec()) return b.set(i, &.{try b.signLanes(t, try b.get1(data.un_op), false)});
                 try b.set(i, &.{try b.un(.fneg, t, try b.get1(data.un_op))});
             },
             .abs => {
@@ -5420,69 +5817,25 @@ pub const Build = struct {
                 if (b.oddFloat(ty)) return b.set(i, try b.onSign(ty, try b.get(data.ty_op.operand), .@"and"));
                 if (b.big(ty)) return b.set(i, &.{try b.bigUn("__absei4", ty, try b.bigNum(ty), try b.get1(data.ty_op.operand))});
                 const t = try b.one(ty);
-                if (t.isVec()) return no("vector absolute value");
+                if (t.isVec()) return b.set(i, &.{try b.signLanes(t, try b.get1(data.ty_op.operand), true)});
                 const x = try b.get1(data.ty_op.operand);
                 if (t.isFloat()) return b.set(i, &.{try b.un(.fabs, t, x)});
                 const neg = try b.un(.neg, t, x);
                 try b.set(i, &.{try b.sel(t, try b.cmp(.slt, t, x, try b.con(t, 0)), neg, x)});
             },
+            .cmp_vector, .cmp_vector_optimized => try b.compareLanes(i),
             .cmp_lt, .cmp_lt_optimized => try b.compare(i, .lt),
             .cmp_lte, .cmp_lte_optimized => try b.compare(i, .lte),
             .cmp_eq, .cmp_eq_optimized => try b.compare(i, .eq),
             .cmp_gte, .cmp_gte_optimized => try b.compare(i, .gte),
             .cmp_gt, .cmp_gt_optimized => try b.compare(i, .gt),
             .cmp_neq, .cmp_neq_optimized => try b.compare(i, .neq),
-            .cond_br => {
-                const x = cg.air.unwrapCondBr(i);
-                const t = try b.newBlock();
-                const e = try b.newBlock();
-                const h = x.branch_hints;
-                const rare = h.true == .unlikely or h.true == .cold or h.false == .likely;
-                const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
-                try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
-                b.enter(t);
-                if (h.then_cov == .poi) try b.point();
-                try b.body(x.then_body);
-                b.enter(e);
-                if (h.else_cov == .poi) try b.point();
-                try b.body(x.else_body);
-                b.done = true;
-            },
-            .@"try", .try_cold => {
-                const x = cg.air.unwrapTry(i);
-                const e = try b.errPart(x.error_union);
-                const bad = try b.newBlock();
-                const ok = try b.newBlock();
-                try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
-                b.enter(bad);
-                try b.point();
-                try b.body(x.else_body);
-                b.enter(ok);
-                const ty = cg.typeOf(x.error_union);
-                const p = ty.errorUnionPayload(zcu);
-                try b.sub(i, ty, try b.get(x.error_union), p, 0, codegen.errUnionPayloadOffset(p, zcu));
-            },
-            .try_ptr, .try_ptr_cold => {
-                const x = cg.air.unwrapTryPtr(i);
-                const ty = cg.typeOf(x.error_union_ptr).childType(zcu);
-                const p = ty.errorUnionPayload(zcu);
-                const et = try b.one(ty.errorUnionSet(zcu));
-                const at = try b.get1(x.error_union_ptr);
-                const e = try b.load(et, at, @intCast(codegen.errUnionErrorOffset(p, zcu)));
-                const bad = try b.newBlock();
-                const ok = try b.newBlock();
-                try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
-                b.enter(bad);
-                try b.point();
-                try b.body(x.else_body);
-                b.enter(ok);
-                try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
-            },
             .dbg_stmt => if (b.inlined == 0) {
                 const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
                 if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
             },
-            .dbg_empty_stmt, .prefetch => {},
+            .dbg_empty_stmt => {},
+            .prefetch => try b.prefetch(data.prefetch),
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => try b.nameVar(tag, data.pl_op.operand, @fromBackingInt(@intCast(data.pl_op.payload))),
             .is_null => try b.isNull(i, data.un_op, false, .eq),
             .is_non_null => try b.isNull(i, data.un_op, false, .ne),
@@ -5767,35 +6120,26 @@ pub const Build = struct {
             },
             .reduce, .reduce_optimized => {
                 const ty = cg.typeOf(data.reduce.operand);
+                if (b.boolLanes(ty)) return b.set(i, &.{try b.reduceBools(data.reduce.operand, data.reduce.operation)});
                 const t = try b.one(ty);
-                if (!t.isVec() or t.elem().size() < 4) return no("reduction");
-                const e = t.elem();
-                const op: ir.Op = switch (data.reduce.operation) {
-                    .Add => if (t.isFloat()) .fadd else .add,
-                    .Mul => if (t.isFloat()) .fmul else .mul,
-                    .And => .@"and",
-                    .Or => .@"or",
-                    .Xor => .xor,
-                    else => return no("reduction"),
-                };
-                const x = try b.get1(data.reduce.operand);
-                var r: V = none;
-                for (0..t.lanes()) |k| {
-                    const y = try b.add(.{ .op = .extract, .ty = e, .from = t, .a = x, .imm = @intCast(k) });
-                    r = if (r == none) y else try b.bin(op, e, r, y);
-                }
-                try b.set(i, &.{r});
+                if (!t.isVec()) return no("reduction");
+                try b.set(i, &.{try b.reduceLanes(ty, t, try b.get1(data.reduce.operand), data.reduce.operation)});
             },
             .splat => {
                 const t = try b.one(data.ty_op.ty);
                 if (!t.isVec()) return no("splat");
-                if (t.elem().size() < 4 and !cg.can.small) return no("splat");
-                try b.set(i, &.{try b.add(.{ .op = .splat, .ty = t, .from = t.elem(), .a = try b.get1(data.ty_op.operand) })});
+                try b.set(i, &.{try b.spread(t, try b.get1(data.ty_op.operand))});
             },
             .select => {
                 const e = cg.air.extraData(Air.Bin, data.pl_op.payload).data;
                 const c = cg.typeOf(data.pl_op.operand);
-                if (c.zigTypeTag(zcu) != .bool) return no("vector select");
+                if (c.zigTypeTag(zcu) != .bool) {
+                    // Each lane its own.
+                    const m = b.maskOf(data.pl_op.operand) orelse return no("vector select");
+                    const t = try b.one(cg.typeOf(e.lhs));
+                    if (t.size() != m.ty.size() or t.lanes() != m.ty.lanes()) return no("vector select");
+                    return b.set(i, &.{try b.choose(m, t, try b.get1(e.lhs), try b.get1(e.rhs))});
+                }
                 const on = try b.get1(data.pl_op.operand);
                 const x = try b.get(e.lhs);
                 const y = try b.get(e.rhs);
@@ -5940,6 +6284,8 @@ pub const Build = struct {
                 for ([_]Type{ data.ty_op.ty, cg.typeOf(data.ty_op.operand) }) |ty| if (!b.isPlain(ty.scalarType(zcu).ptrAddressSpace(zcu))) return no("address space");
                 try b.set(i, try b.get(data.ty_op.operand));
             },
+            // `body` has them.
+            .block, .dbg_inline_block, .loop, .switch_br, .loop_switch_br, .cond_br, .@"try", .try_cold, .try_ptr, .try_ptr_cold => unreachable,
             else => return no(@tagName(tag)),
         }
     }

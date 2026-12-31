@@ -79,12 +79,16 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
 
 pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*const Air.Legalize.Features {
     const zcu = pt.zcu;
-    if (zcu.comp.config.legalize_all) {
-        return &Air.Legalize.all_features;
-    }
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
+    if (zcu.comp.config.legalize_all) {
+        if (zcu.comp.config.use_llvm) return &Air.Legalize.all_features;
+        // 32-bit LoongArch computes floats in the library, whatever else is asked for.
+        if (target.cpu.arch != .loongarch32) return &Air.Legalize.all_features_own;
+    }
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
+        // No code is generated, see `Config.resolve`.
+        .other => return null,
         inline .stage2_llvm,
         .stage2_c,
         .stage2_wasm,
@@ -106,7 +110,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         => |backend| {
             dev.check(devFeatureForBackend(backend));
             const Backend = importBackend(backend);
-            if (backend == .stage2_aarch64 and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
+            if ((backend == .stage2_aarch64 or backend == .stage2_x86_64) and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
             return Backend.legalizeFeatures(target);
         },
     }
@@ -1304,6 +1308,8 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 test {
     _ = aarch64;
     _ = @import("codegen/assembler.sig");
+    _ = @import("codegen/code_model.sig");
+    _ = @import("codegen/shell.sig");
     _ = @import("link/global_asm.sig");
     _ = loongarch;
 }

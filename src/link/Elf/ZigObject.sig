@@ -1111,7 +1111,7 @@ pub fn getOrCreateMetadataForNav(self: *ZigObject, zcu: *Zcu, nav_index: InternP
     if (!gop.found_existing) {
         const symbol_index = try self.newSymbolWithAtom(gpa, 0);
         const sym = self.symbol(symbol_index);
-        if (ip.getNav(nav_index).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) {
+        if (ip.getNav(nav_index).resolved.?.@"threadlocal" and zcu.comp.config.hasTls()) {
             sym.flags.is_tls = true;
         }
         gop.value_ptr.* = .{ .symbol_index = symbol_index };
@@ -1249,6 +1249,32 @@ fn getNavShdrIndex(
         }
         return osec;
     }
+    const config = &elf_file.base.comp.config;
+    if (elf_file.base.isRelocatable() and (if (is_func) config.function_sections else config.data_sections)) {
+        // The linker that gets the object file can leave each of them out.
+        const zero = !is_func and self.symbol(sym_index).atom(elf_file).?.relocs(elf_file).len == 0 and
+            std.mem.allEqual(u8, code, 0);
+        const tls = nav.resolved.?.@"threadlocal" and config.hasTls();
+        const base: []const u8 = if (is_func)
+            ".text"
+        else if (tls)
+            (if (zero) ".tbss" else ".tdata")
+        else if (nav.resolved.?.@"const")
+            ".data.rel.ro"
+        else if (zero) ".bss" else ".data";
+        const no_bits = std.mem.endsWith(u8, base, "bss");
+        const name = try gpa.printSentinel("{s}.{s}", .{ base, nav.fqn.toSlice(ip) }, 0);
+        defer gpa.free(name);
+        if (elf_file.sectionByName(name)) |osec| return osec;
+        const osec = try elf_file.addSection(.{
+            .type = @intFromEnum(if (no_bits) elf.SHT.NOBITS else elf.SHT.PROGBITS),
+            .flags = @as(u64, @as(elf.Word, @bitCast(elf.SHF{ .ALLOC = true, .EXECINSTR = is_func, .WRITE = !is_func, .TLS = tls }))),
+            .name = try elf_file.insertShString(name),
+            .addralign = 1,
+        });
+        _ = try self.addSectionSymbol(gpa, try self.addString(gpa, name), osec);
+        return osec;
+    }
     if (is_func) {
         if (self.text_index) |symbol_index|
             return self.symbol(symbol_index).outputShndx(elf_file).?;
@@ -1262,7 +1288,7 @@ fn getNavShdrIndex(
         return osec;
     }
     const has_relocs = self.symbol(sym_index).atom(elf_file).?.relocs(elf_file).len > 0;
-    if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.any_non_single_threaded) {
+    if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.hasTls()) {
         const is_bss = !has_relocs and for (code) |byte| {
             if (byte != 0) break false;
         } else true;
@@ -1382,7 +1408,8 @@ fn updateNavCode(
             Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)
         else switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-            .small => target_util.minFunctionAlignment(target),
+            // Addresses among the code have eight bytes.
+            .small => if (mod.code_model == .large and target.cpu.arch.isAarch64()) InternPool.Alignment.@"8" else target_util.minFunctionAlignment(target),
         }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
@@ -1654,12 +1681,14 @@ pub fn updateNav(
     switch (ip.indexToKey(nav.resolved.?.value)) {
         else => {},
         .@"extern" => |@"extern"| {
+            // The program refers to another symbol instead, see `Sema.emulatedTls`.
+            if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls) return;
             const sym_index = try self.getGlobalSymbol(
                 elf_file,
                 nav.name.toSlice(ip),
                 @"extern".lib_name.toSlice(ip),
             );
-            if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.any_non_single_threaded) {
+            if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.hasTls()) {
                 self.symbol(sym_index).flags.is_tls = true;
             }
             if (self.dwarf) |*dwarf| {
