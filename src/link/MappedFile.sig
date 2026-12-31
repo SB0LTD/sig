@@ -258,6 +258,19 @@ pub fn unmap(mf: *MappedFile) void {
     mf.memory_map.file = file;
 }
 
+/// Cuts the file to what the nodes take. A mapping has the length of whole blocks, and on Windows the
+/// file gets it too. Nothing can be read or written with the mapping afterwards.
+pub fn cut(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
+    if (mf.memory_map.memory.len == 0) return; // the file was written in another way
+    _, const size = Node.Index.root.location(mf).resolve(mf);
+    if (mf.memory_map.memory.len == size) return;
+    mf.unmap();
+    mf.setFileLength(size) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
+}
+
 pub fn flush(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
     mf.flushInner() catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -2519,6 +2532,18 @@ pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Err
     _, const old_size = ni.location(mf).resolve(mf);
     const new_size = ni.alignment(mf).forward(used_size);
     if (new_size < old_size) try ni.resizeLeaf(gpa, mf, new_size);
+}
+
+/// Lets `ni` be at a multiple of only `alignment`, or of what its children need. While a file grows,
+/// large nodes are at blocks of the file system, which can move without a copy; in the finished file
+/// that is lost space. To be called before `trim`, and before `compact`, which moves the nodes.
+pub fn relax(mf: *MappedFile, ni: Node.Index, alignment: Alignment) void {
+    assert(mf.compacts);
+    var least = alignment;
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) least = least.max(child_ni.alignment(mf));
+    const flags = &ni.get(mf).flags;
+    if (least.compare(.lt, flags.alignment)) flags.alignment = least;
 }
 
 /// Takes everything out of the leaf node `ni` and lets it be anywhere, if `compacts` is set. The

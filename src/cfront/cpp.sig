@@ -160,6 +160,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             if (job.language == .assembly_with_cpp) return job.fail("'-CC' is not supported for assembly", .{});
             s.comments = x.emit == .preprocessed;
             s.macro_comments = s.comments;
+        } else if (cut(u8, arg, "-msve-vector-bits=")) |bits| {
+            if (job.target.cpu.arch != .aarch64) continue;
+            // `scalable`, and `512+` for at least so many: nothing that is known.
+            const n = std.fmt.parseInt(u16, if (eql(u8, bits, "scalable") or std.mem.endsWith(u8, bits, "+")) "0" else bits, 10) catch 1;
+            if (n % 128 != 0 or n > 2048) return job.fail("'{s}' is no size of the vectors of SVE", .{arg});
+            s.o.sve_bits = n;
+            try s.text.appendSlice(arena, "#undef __ARM_FEATURE_SVE_BITS\n");
+            if (n != 0) try s.text.print(arena, "#define __ARM_FEATURE_SVE_BITS {d}\n", .{n});
         } else if (eql(u8, arg, "-pthread")) {
             if (job.target.os.tag != .windows) try s.text.appendSlice(arena, "#define _REENTRANT 1\n");
         } else if (cfront.anyStart(arg, &.{ "-iprefix", "-iwithprefix" })) {
@@ -472,7 +480,12 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     } else {
         const F = std.Target.aarch64.Feature;
         const vectors = cpu.arch == .aarch64;
-        // Nothing about SVE and SME, whose functions there are not.
+        // Nothing about SME, whose functions there are not, and nothing about operators on vectors of SVE.
+        if (vectors and !x.o.general_only and cpu.has(.aarch64, .sve)) for ([_]struct { F, []const u8 }{
+            .{ .sve, "SVE" },           .{ .sve2, "SVE2" },             .{ .sve2p1, "SVE2p1" },     .{ .sve_aes, "SVE2_AES" },
+            .{ .sve_sha3, "SVE2_SHA3" }, .{ .sve_sm4, "SVE2_SM4" },      .{ .sve_bitperm, "SVE2_BITPERM" }, .{ .bf16, "SVE_BF16" },
+            .{ .i8mm, "SVE_MATMUL_INT8" }, .{ .f32mm, "SVE_MATMUL_FP32" }, .{ .f64mm, "SVE_MATMUL_FP64" },
+        }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
         for ([_]struct { F, []const u8 }{
             .{ .lse, "ATOMICS" },        .{ .crc, "CRC32" },    .{ .aes, "AES" },         .{ .sha2, "SHA2" },
             .{ .dotprod, "DOTPROD" },    .{ .rdm, "QRDMX" },    .{ .i8mm, "MATMUL_INT8" }, .{ .fullfp16, "FP16_SCALAR_ARITHMETIC" },
@@ -2104,6 +2117,23 @@ test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
         }
         _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
     };
+}
+
+test "C++ with arm_sve.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/arm_sve.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.callsScalable(arena.allocator(), "arm_sve.h", text, 0, 1);
+    _ = try testText(arena.allocator(), made.source, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-O2" });
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        _ = try testText(arena.allocator(), recipes_test.program_sve, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", level });
+        // The names of others: "Calls to them are mangled as vendor extended types".
+        const parts = try testText(arena.allocator(), "#include <arm_sve.h>\nsvint8_t f(svint8_t a, svbool_t p) { return svneg_x(p, a); }\n", "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{ "_Z1fu10__SVInt8_tu10__SVBool_t:", ".variant_pcs _Z1fu10__SVInt8_tu10__SVBool_t", "bl _Z1fu10__SVInt8_tu10__SVBool_t.sve" });
+        const sized = "#include <arm_sve.h>\ntypedef svfloat32_t fixed __attribute__((arm_sve_vector_bits(512)));\nfixed f(fixed a) { return a + a; }\n";
+        try expectParts(try testText(arena.allocator(), sized, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-S", "-msve-vector-bits=512", level }), &.{"_Z1f9__SVE_VLSIu13__SVFloat32_tLj512EE:"});
+    }
 }
 
 test "C++ with arm_neon.h on 32-bit ARM: every function, and programs" {

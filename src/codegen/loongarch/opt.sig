@@ -154,7 +154,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // Counting ones takes a few more instructions than the others.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = hasDouble(target), .clz = true, .ctz = true, .popcnt = true },
+        .can = .{ .strict = @import("../../cfront/cfront.sig").strict(&target.cpu), .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = hasDouble(target), .clz = true, .ctz = true, .popcnt = true },
         .arch = .{ .loongarch64 = .{ .float = floatOf(target) } },
         .registers = &registers,
         .va_list = .{ .kind = .pointer },

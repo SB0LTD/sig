@@ -2703,6 +2703,20 @@ test "assembly for a shared library: what -fPIC and -Wa,--defsym mean" {
     try testing.expect(std.mem.find(u8, o, "_gp_disp") != null and std.mem.find(u8, o, "\x24\x02\x00\x0c") != null);
 }
 
+test "bytes that were copied are not read as one number where that needs an aligned address" {
+    const source = "int f(const char *p) { int x; __builtin_memcpy(&x, p, 4); return x; }\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "mips-linux-musleabihf", ".long 0x8c820000" },
+        .{ "sparc64-linux-gnu", ".long 0xf0462000" },
+        .{ "riscv64-linux-musl", "lw a0, 0(a0)" },
+    }) |t| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-S", "-O2" });
+        try testing.expect(std.mem.find(u8, text, t[1]) == null);
+    }
+}
+
 test "rules of make, errors only, and precompiled headers" {
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
@@ -3049,31 +3063,38 @@ test "C: typedefs with a smaller alignment are read in parts where the processor
         \\unsigned half(const u32h *p) { return p[1]; }
         \\
     ;
-    // An access of one byte, of two, and what must not be there.
-    inline for (.{
-        .{ "riscv64-linux-musl", "", "lbu", "lhu", "lw" },
-        .{ "mips-linux-musl", "", "lbu", "lhu", "lw" },
-        .{ "sparc64-linux-gnu", "", "ldub", "lduh", "lduw" },
-        .{ "arm-linux-gnueabihf", "-mno-unaligned-access", "ldrb", "ldrh", "ldr" },
-        .{ "aarch64-linux-gnu", "-mstrict-align", "ldrb", "ldrh", "ldr" },
-    }) |t| {
+    // The bits that say which instruction it is and what they are: for a load of one byte, of two, and
+    // of four, which must not be there.
+    const Load = struct { u32, u32 };
+    const tests = [_]struct { []const u8, []const u8, [3]Load }{
+        .{ "riscv64-linux-musl", "", .{ .{ 0x707f, 0x4003 }, .{ 0x707f, 0x5003 }, .{ 0x307f, 0x2003 } } },
+        .{ "mips-linux-musl", "", .{ .{ 0xfc000000, 0x90000000 }, .{ 0xfc000000, 0x94000000 }, .{ 0xfc000000, 0x8c000000 } } },
+        .{ "sparc64-linux-gnu", "", .{ .{ 0xc1f80000, 0xc0080000 }, .{ 0xc1f80000, 0xc0100000 }, .{ 0xc1f80000, 0xc0000000 } } },
+        .{ "arm-linux-gnueabihf", "-mno-unaligned-access", .{ .{ 0x0c500000, 0x04500000 }, .{ 0x0e1000f0, 0x001000b0 }, .{ 0x0c500000, 0x04100000 } } },
+        .{ "aarch64-linux-gnu", "-mstrict-align", .{ .{ 0xffc00000, 0x39400000 }, .{ 0xffc00000, 0x79400000 }, .{ 0xffc00000, 0xb9400000 } } },
+    };
+    for (tests) |t| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
             defer c.deinit();
-            const text = try testCompile(&c, source, .c, if (t[1].len == 0) &.{ level, "-S" } else &.{ level, "-S", t[1] });
+            const text = try testCompile(&c, source, .c, if (t[1].len == 0) &.{ level, "-S", "-fomit-frame-pointer" } else &.{ level, "-S", "-fomit-frame-pointer", t[1] });
             errdefer std.debug.print("{s} {s}:\n{s}\n", .{ t[0], level, text });
-            for ([_][]const u8{ t[2], t[3] }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            var seen: [3]bool = @splat(false);
+            var words = std.mem.tokenizeAny(u8, text[0 .. std.mem.find(u8, text, ".section\t.debug") orelse text.len], " \t\n");
+            while (words.next()) |word| {
+                if (word.len != 10 or !std.mem.startsWith(u8, word, "0x")) continue;
+                const n = try std.fmt.parseInt(u32, word[2..], 16);
+                for (&seen, t[2]) |*s, x| s.* = s.* or n & x[0] == x[1];
+            }
             // Without the optimizer there are variables in the frame.
-            if (level[2] == '0') continue;
-            var lines = std.mem.tokenizeAny(u8, text, " \t\n");
-            while (lines.next()) |word| try testing.expect(!std.mem.eql(u8, word, t[4]));
+            try testing.expect(seen[0] and seen[1] and (!seen[2] or level[2] == '0'));
         }
     }
 }
 
 test "MIPS and PowerPC: where the table of addresses comes from" {
     inline for (.{
-        .{ "mips-linux-musl", ".cpload $25" },
+        .{ "mips-linux-musl", "%hi(_gp_disp+" },
         .{ "mips64-linux-musl", "%gp_rel(sum)" },
         .{ "powerpc64le-linux-musl", ".localentry sum, 8" },
         .{ "powerpc-linux-musl", "other@plt" },
@@ -3142,6 +3163,48 @@ test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
             _ = try testCompile(&c, recipes_test.program, .c, args);
         }
     }
+}
+
+test "C with arm_sve.h: every function, and programs" {
+    for ([_]struct { []const u8, []const u8, usize }{ .{ "aarch64-linux-gnu", "-O0", 1 }, .{ "aarch64-linux-gnu", "-O2", 1 }, .{ "aarch64-macos-none", "-O2", 8 } }) |x| {
+        for ([_]struct { []const u8, usize }{ .{ "arm_sve.h", 7728 }, .{ "arm_neon_sve_bridge.h", 36 } }) |h| {
+            var c: Case = try .init(x[0]);
+            defer c.deinit();
+            const arena = c.arena.allocator();
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "lib/include/{s}", .{h[0]}), arena, .unlimited);
+            const made = try recipes_test.callsScalable(arena, h[0], text, 0, x[2]);
+            try testing.expectEqual(h[1] / x[2], made.count);
+            _ = try testCompile(&c, made.source, .c, &.{ x[1], "-c" });
+        }
+        var c: Case = try .init(x[0]);
+        defer c.deinit();
+        _ = try testCompile(&c, recipes_test.program_sve, .c, &.{ x[1], "-c" });
+        _ = try testCompile(&c, recipes_test.program_sized, .c, &.{ x[1], "-c", "-msve-vector-bits=512" });
+    }
+}
+
+test "C with arm_sve.h: what is wrong is said, and the processor's macros" {
+    for (recipes_test.wrong_sve) |x| {
+        var c: Case = try .init("aarch64-linux-gnu");
+        defer c.deinit();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = x[0] });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[1]) != null) break;
+        } else return error.WrongMessage;
+    }
+    var c: Case = try .init("aarch64-linux-gnu");
+    defer c.deinit();
+    _ = try testCompile(&c, "#ifdef __ARM_FEATURE_SVE\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
+    var d: Case = try .init("aarch64-linux-gnu");
+    defer d.deinit();
+    d.target.cpu.features.addFeature(@backingInt(std.Target.aarch64.Feature.sve2));
+    d.target.cpu.features.populateDependencies(d.target.cpu.arch.allFeaturesList());
+    _ = try testCompile(&d, "#if !__ARM_FEATURE_SVE || !__ARM_FEATURE_SVE2 || defined __ARM_FEATURE_SVE2p1\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
 }
 
 /// NEON as processors with ARMv7 have it, or with ARMv8.
@@ -3219,9 +3282,7 @@ test "C with arm_neon.h and wasm_simd128.h: what is wrong is said" {
 
 test "C: headers of vectors that are not done say so, and no macro promises them" {
     inline for (.{
-        .{ "aarch64-linux-gnu", "arm_sve.h", "not supported yet", "__ARM_FEATURE_SVE" },
         .{ "aarch64-linux-gnu", "arm_sme.h", "not supported yet", "__ARM_FEATURE_SME" },
-        .{ "aarch64-linux-gnu", "arm_neon_sve_bridge.h", "not supported yet", "__ARM_FEATURE_SVE2" },
         .{ "riscv64-linux-musl", "riscv_vector.h", "not supported yet", "__riscv_v_intrinsic" },
         .{ "loongarch64-linux-musl", "lsxintrin.h", "not supported yet", "__loongarch_sx" },
         .{ "loongarch64-linux-musl", "lasxintrin.h", "not supported yet", "__loongarch_asx" },

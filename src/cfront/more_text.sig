@@ -419,8 +419,10 @@ fn Text(comptime A: type) type {
 
         /// $28 <- its value, from this function's address in $25.
         fn mipsTable(t: *Self) Error!void {
-            if (!t.m.arch.is64()) return t.p("\t.cpload $25\n", .{});
             const name = try t.m.quoted(t.l.g.link);
+            // `_gp_disp` counts from where it is used. `.cpload` would be wrong here: $25 is the
+            // address of the function, and its frame is made in front of this.
+            if (!t.m.arch.is64()) return t.p(".LG{d}:\n\tlui $28, %hi(_gp_disp+(.LG{d}-{s}))\n\taddiu $28, $28, %lo(_gp_disp+(.LG{d}-{s}))\n\taddu $28, $28, $25\n", .{ t.number, t.number, name, t.number, name });
             try t.p("\tlui $28, %hi(%neg(%gp_rel({s})))\n\tdaddiu $28, $28, %lo(%neg(%gp_rel({s})))\n\tdaddu $28, $28, $25\n", .{ name, name });
         }
         fn mipsCall(t: *Self, s: *const Module.Sym, slot: ?*const M) Error!void {
