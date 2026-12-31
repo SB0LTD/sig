@@ -16,6 +16,7 @@ const image_file = @import("Elf2/image.sig");
 const ScriptLayout = @import("Elf2/ScriptLayout.sig");
 const rewrite = @import("Elf2/rewrite.sig");
 const riscv = @import("Elf2/riscv.sig");
+const ifunc = @import("Elf2/ifunc.sig");
 const unwind = @import("Elf2/unwind.sig");
 const finish = @import("Elf/finish.sig");
 const property = @import("Elf/property.sig");
@@ -109,7 +110,13 @@ shndx: struct {
     fini_array: Section.Index,
     preinit_array: Section.Index,
     symtab_shndx: Section.Index,
+    /// The stubs and the words of `ifuncs`, and their relocations if there are no dynamic ones.
+    iplt: Section.Index,
+    igot: Section.Index,
+    rela_iplt: Section.Index,
 },
+/// The functions that are chosen when the program starts, in the order of their stubs.
+ifuncs: std.ArrayList(Ifunc),
 dynamic: struct {
     flags: u32,
     flags_1: u32,
@@ -2032,6 +2039,22 @@ const MachineRelocType = union {
             // static and relocation-free (FEAT-001 PC2/PC3), so every absolute
             // address is resolved at link time rather than left for the loader.
             .BPF, .AVR => unreachable,
+        };
+    }
+    /// Only for what `ifunc.supports`.
+    fn irelative(elf: *const Elf) MachineRelocType {
+        return switch (elf.ehdrMachine()) {
+            .AARCH64 => .{ .AARCH64 = .IRELATIVE },
+            .LOONGARCH => .{ .LARCH = .IRELATIVE },
+            .PPC64 => .{ .PPC64 = .IRELATIVE },
+            .PPC => .{ .PPC = .IRELATIVE },
+            .RISCV => .{ .RISCV = .IRELATIVE },
+            .SPARCV9 => .{ .SPARC = .IRELATIVE },
+            .X86_64 => .{ .X86_64 = .IRELATIVE },
+            .@"386" => .{ .@"386" = .IRELATIVE },
+            .S390 => .{ .S390 = .IRELATIVE },
+            .ARM => .{ .ARM = .IRELATIVE },
+            .SPARC, .@"68K", .MIPS, .BPF, .AVR => unreachable,
         };
     }
     fn jumpSlot(elf: *const Elf) MachineRelocType {
@@ -7326,6 +7349,9 @@ fn create(
             .dynamic = .UNDEF,
             .hash = .UNDEF,
             .gnu_hash = .UNDEF,
+            .iplt = .UNDEF,
+            .igot = .UNDEF,
+            .rela_iplt = .UNDEF,
             .tdata = .UNDEF,
             .rela_dyn = .UNDEF,
             .rela_plt = .UNDEF,
@@ -7422,6 +7448,7 @@ fn create(
         .textrel_count = 0,
         .entry_gsi = undefined,
         .linker_symbols = .empty,
+        .ifuncs = .empty,
         .bpf = .{},
 
         .dwarf = .init(&elf.base, switch (comp.config.debug_format) {
@@ -7523,6 +7550,7 @@ pub fn deinit(elf: *Elf) void {
     elf.section_by_name.deinit(gpa);
     elf.changed_symtab_index.deinit(gpa);
     elf.linker_symbols.deinit(gpa);
+    elf.ifuncs.deinit(gpa);
     elf.bpf.deinit(gpa);
 
     elf.dwarf.deinit();
@@ -11870,11 +11898,8 @@ fn loadObject(
                             ),
                             std.elf.SHN_COMMON => .COMMON,
                         },
-                        .GNU_IFUNC => return diags.failParse(
-                            path,
-                            "function {q} is chosen when the program starts (STT_GNU_IFUNC), which this linker does not support",
-                            .{name},
-                        ),
+                        // For all others in a loaded file the stub is an ordinary function.
+                        .GNU_IFUNC => if (elf.ehdrType() == .REL) .GNU_IFUNC else .FUNC,
                         .FILE, _ => continue,
                     };
 
@@ -11906,7 +11931,7 @@ fn loadObject(
                         },
                     };
 
-                    const symbol_oni: MappedFile.Node.Index.Optional, const output_shndx: Section.Index, const symbol_value: u64 = switch (input_symbol.shndx) {
+                    var symbol_oni: MappedFile.Node.Index.Optional, var output_shndx: Section.Index, var symbol_value: u64 = switch (input_symbol.shndx) {
                         std.elf.SHN_UNDEF => switch (input_symbol.info.bind) {
                             else => |bind| return diags.failParse(
                                 path,
@@ -11995,6 +12020,31 @@ fn loadObject(
                             };
                         },
                     };
+
+                    if (input_symbol.info.type == .GNU_IFUNC and sym_type != .GNU_IFUNC) {
+                        if (symbol_oni == .none) return diags.failParse(path, "function {q} is chosen when the program starts (STT_GNU_IFUNC), but it has no code", .{name});
+                        if (elf.base.comp.config.incremental or !ifunc.supports(elf.base.comp.getTarget())) return diags.failParse(
+                            path,
+                            "function {q} is chosen when the program starts (STT_GNU_IFUNC), which this linker does not support {s}",
+                            .{ name, if (elf.base.comp.config.incremental) "with incremental compilation" else "for this processor" },
+                        );
+                        // The symbol's own code only finds out which function it is.
+                        const resolver = try elf.addLocalSymbol(.{
+                            .node = symbol_oni,
+                            .name = name,
+                            .value = symbol_value,
+                            .size = input_symbol.size,
+                            .type = .FUNC,
+                            .shndx = output_shndx,
+                            .other = input_symbol.other.unused,
+                        });
+                        const offset = try elf.addIfunc(resolver.id());
+                        symbol_oni = elf.shndx.iplt.ptr(elf).node;
+                        output_shndx = elf.shndx.iplt;
+                        symbol_value = elf.shndx.iplt.vaddr(elf) + offset;
+                        input_symbol.size = ifunc.size;
+                        input_symbol.other.unused = 0;
+                    }
 
                     switch (input_symbol.info.bind) {
                         else => |bind| return diags.failParse(
@@ -12874,6 +12924,123 @@ fn getOrCreateInitFiniArraySection(
         try elf.updateGlobalDynamic(end_gsi, true);
     }
     return shndx.*;
+}
+const Ifunc = struct {
+    /// Returns the address of the function.
+    resolver: Symbol.Id,
+    /// In `.rela.dyn`, if there is one.
+    rela: Section.RelaIndex.Optional,
+};
+/// Makes a stub that stands for a function. Returns where it is in `.iplt`.
+fn addIfunc(elf: *Elf, resolver: Symbol.Id) Error!u64 {
+    const gpa = elf.base.comp.gpa;
+    const index = elf.ifuncs.items.len;
+    try elf.ifuncs.ensureUnusedCapacity(gpa, 1);
+    if (index == 0) {
+        elf.shndx.iplt = try elf.addOwnSection(elf.ni.text, ".iplt", .{ .ALLOC = true, .EXECINSTR = true }, .@"16");
+        elf.shndx.igot = try elf.addOwnSection(elf.ni.data_rel_ro, ".igot", .{ .ALLOC = true, .WRITE = true }, .@"8");
+        // The start code of a program without a dynamic section finds these by two symbols.
+        if (elf.shndx.rela_dyn == .UNDEF)
+            elf.shndx.rela_iplt = try elf.addOwnSection(elf.ni.rodata, if (elf.outputsRel()) ".rel.iplt" else ".rela.iplt", .{ .ALLOC = true }, .@"8");
+    }
+    const count: u64 = index + 1;
+    try elf.setOwnSectionSize(elf.shndx.iplt, count * ifunc.size);
+    try elf.setOwnSectionSize(elf.shndx.igot, count * 8);
+    var ifunc_entry: Ifunc = .{ .resolver = resolver, .rela = .none };
+    if (elf.shndx.rela_iplt != .UNDEF) {
+        const entry_size: u64 = switch (elf.identClass()) {
+            .NONE, _ => unreachable,
+            inline else => |class| if (elf.outputsRel()) @sizeOf(class.ElfN().Rel) else @sizeOf(class.ElfN().Rela),
+        };
+        try elf.setOwnSectionSize(elf.shndx.rela_iplt, count * entry_size);
+    } else {
+        // `finishIfuncs` knows the addresses.
+        try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, 1);
+        ifunc_entry.rela = elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
+            .type = .irelative(elf),
+            .offset = 0,
+            .raw_sym_index = 0,
+            .addend = 0,
+        }).toOptional();
+    }
+    elf.ifuncs.appendAssumeCapacity(ifunc_entry);
+    return index * ifunc.size + ifunc.entryOffset(elf.base.comp.getTarget().cpu.arch);
+}
+/// A section that only the linker puts something into.
+fn addOwnSection(elf: *Elf, segment_ni: MappedFile.Node.Index, name: []const u8, shf: std.elf.SHF, alignment: Alignment) Error!Section.Index {
+    assert(elf.section_by_name.count() == elf.shdrs.items.len);
+    try elf.section_by_name.ensureUnusedCapacity(elf.base.comp.gpa, 1);
+    if (elf.sectionByName(name) != null) return elf.base.comp.link_diags.fail("an input has a section {q}, which only the linker can make", .{name});
+    const shndx = try elf.addSection(segment_ni, .{
+        .name = name,
+        .flags = shf,
+        .addralign = alignment,
+        .node_tag = .custom,
+    });
+    elf.section_by_name.putAssumeCapacityNoClobber(shndx.name(elf), {});
+    return shndx;
+}
+fn setOwnSectionSize(elf: *Elf, shndx: Section.Index, size: u64) Error!void {
+    try shndx.node(elf).ensureMinimumSize(elf.base.comp.gpa, &elf.mf, size);
+    shndx.setSize(elf, size);
+}
+/// All addresses are final.
+fn finishIfuncs(elf: *Elf) Error!void {
+    if (elf.ifuncs.items.len == 0) return;
+    const comp = elf.base.comp;
+    const endian = elf.targetEndian();
+    const stubs = elf.shndx.iplt.node(elf).slice(&elf.mf);
+    const slots = elf.shndx.igot.node(elf).slice(&elf.mf);
+    const rel = elf.outputsRel();
+    for (elf.ifuncs.items, 0..) |entry, i| {
+        const slot = elf.shndx.igot.vaddr(elf) + 8 * i;
+        const resolver = entry.resolver.value(elf);
+        ifunc.write(
+            comp.getTarget().cpu.arch,
+            stubs[ifunc.size * i ..][0..ifunc.size],
+            elf.shndx.iplt.vaddr(elf) + ifunc.size * i,
+            slot,
+            elf.ehdrType() == .DYN,
+        ) catch |err| switch (err) {
+            error.TooFar => return comp.link_diags.fail("the code is too far from its data for functions that are chosen when the program starts", .{}),
+        };
+        if (entry.rela.unwrap()) |rela_index| {
+            elf.shndx.rela_dyn.relaSetOffset(elf, rela_index, slot);
+            elf.shndx.rela_dyn.relaSetAddend(elf, rela_index, resolver);
+            continue;
+        }
+        const table = elf.shndx.rela_iplt.node(elf).slice(&elf.mf);
+        switch (elf.identClass()) {
+            .NONE, _ => unreachable,
+            inline else => |class| {
+                const ElfN = class.ElfN();
+                const info: ElfN.Rel.Info = .{ .type = @intCast(MachineRelocType.irelative(elf).unwrap(elf)), .sym = 0 };
+                if (rel) {
+                    // The addend is in the place that is relocated.
+                    std.mem.writeInt(ElfN.Addr, slots[8 * i ..][0..@sizeOf(ElfN.Addr)], @intCast(resolver), endian);
+                    var out: ElfN.Rel = .{ .offset = @intCast(slot), .info = info };
+                    if (endian != std.lang.Endian.native) {
+                        out.offset = @byteSwap(out.offset);
+                        elf.targetStore(&out.info, info);
+                    }
+                    table[@sizeOf(ElfN.Rel) * i ..][0..@sizeOf(ElfN.Rel)].* = std.mem.asBytes(&out).*;
+                } else {
+                    var out: ElfN.Rela = .{ .offset = @intCast(slot), .info = info, .addend = @bitCast(@as(ElfN.Addr, @intCast(resolver))) };
+                    if (endian != std.lang.Endian.native) std.mem.byteSwap(ElfN.Rela, &out);
+                    table[@sizeOf(ElfN.Rela) * i ..][0..@sizeOf(ElfN.Rela)].* = std.mem.asBytes(&out).*;
+                }
+            },
+        }
+    }
+    if (elf.shndx.rela_iplt != .UNDEF) switch (elf.shdrPtr(elf.shndx.rela_iplt)) {
+        inline else => |shdr, class| {
+            const Rel = class.ElfN().Rel;
+            const Rela = class.ElfN().Rela;
+            elf.targetStore(&shdr.type, if (rel) .REL else .RELA);
+            elf.targetStore(&shdr.entsize, if (rel) @sizeOf(Rel) else @sizeOf(Rela));
+            elf.targetStore(&shdr.info, elf.shndx.igot.toSectionIndex().?);
+        },
+    };
 }
 fn addInputSectionName(elf: *Elf, name: []const u8) std.mem.Allocator.Error!u32 {
     const offset: u32 = @intCast(elf.input_section_names.items.len);
@@ -15754,7 +15921,9 @@ const LinkerSymbol = struct {
         section_end,
         /// What RISC-V's `gp` is set to. Nothing is addressed relative to it.
         global_pointer,
-        /// The start and the end of a table that we never have.
+        /// The bounds of `.rela.iplt`, or the same number twice without it.
+        iplt_start,
+        iplt_end,
         zero,
     };
 
@@ -15764,8 +15933,8 @@ const LinkerSymbol = struct {
         .{ "__bss_start", .data_end },           .{ "edata", .data_end },
         .{ "_edata", .data_end },                .{ "end", .image_end },
         .{ "_end", .image_end },                 .{ "__global_pointer$", .global_pointer },
-        .{ "__rela_iplt_start", .zero },         .{ "__rela_iplt_end", .zero },
-        .{ "__rel_iplt_start", .zero },          .{ "__rel_iplt_end", .zero },
+        .{ "__rela_iplt_start", .iplt_start },   .{ "__rela_iplt_end", .iplt_end },
+        .{ "__rel_iplt_start", .iplt_start },    .{ "__rel_iplt_end", .iplt_end },
         .{ "__exidx_start", .section_start },    .{ "__exidx_end", .section_end },
     };
 
@@ -15777,7 +15946,7 @@ const LinkerSymbol = struct {
             .data_end, .section_start => symbol.shndx.vaddr(elf),
             .text_end, .image_end, .section_end => symbol.shndx.vaddr(elf) + symbol.shndx.size(elf),
             .global_pointer => symbol.shndx.vaddr(elf) + 0x800,
-            .zero => 0,
+            .iplt_start, .iplt_end, .zero => 0, // others by now
         };
     }
 };
@@ -15800,7 +15969,7 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
     for (LinkerSymbol.names) |entry| {
         const name, const place = entry;
         // Such a script says what the bounds of the program are.
-        if (elf.opts.placesSections() and place != .zero) continue;
+        if (elf.opts.placesSections() and place != .iplt_start and place != .iplt_end) continue;
         // Some C libraries look for the end of the program.
         const for_library = elf.base.comp.config.output_mode == .Exe and elf.libraries.used.contains(name) and elf.dso_globals.find(name, null) == null;
         const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse gsi: {
@@ -15827,6 +15996,10 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
             .text_end => .{ .gsi = gsi, .shndx = .text, .place = place },
             .data_end, .image_end => .{ .gsi = gsi, .shndx = elf.shndx.bss, .place = place },
             .global_pointer => .{ .gsi = gsi, .shndx = .data, .place = place },
+            .iplt_start, .iplt_end => if (elf.shndx.rela_iplt == .UNDEF)
+                .{ .gsi = gsi, .shndx = .ABS, .place = .zero }
+            else
+                .{ .gsi = gsi, .shndx = elf.shndx.rela_iplt, .place = if (place == .iplt_start) .section_start else .section_end },
             .zero => .{ .gsi = gsi, .shndx = .ABS, .place = place },
             .section_start, .section_end => if (elf.sectionByName(".ARM.exidx")) |shndx|
                 .{ .gsi = gsi, .shndx = shndx, .place = place }
@@ -16188,6 +16361,7 @@ fn markUsed(elf: *Elf, removal: *Removal) Error!void {
         }
         try removal.push(gpa, elf.sectionOfTarget(reloc.target()));
     }
+    for (elf.ifuncs.items) |entry| try removal.push(gpa, elf.sectionOfSymbol(entry.resolver));
     if (elf.entry_gsi.unwrap()) |gsi| try removal.push(gpa, elf.sectionOfSymbol(gsi.id()));
     for ([_][]const []const u8{ elf.opts.wanted, &.{ "_init", "_fini" } }) |names| for (names) |name| {
         const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse continue;
@@ -17541,6 +17715,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     if (elf.textrel_count > 0 and (!elf.options.z_notext or comp.getTarget().os.tag == .openbsd)) elf.reportTextRelocations();
     if (elf.arm_unwinds) try elf.finishArmUnwind();
     try elf.finishUnwindTable();
+    try elf.finishIfuncs();
     elf.finishPhdrs();
     try elf.finishGnuHash();
     if (elf.outputsRel()) if (elf.ehdrMachine() == .BPF) elf.finishBpfRel() else elf.finishRel();
