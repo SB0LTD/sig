@@ -32,6 +32,14 @@
         .os = .{ .linux = .{} },
         .abi = .{ .none = .{} },
         .cache_mode = .whole,
+        .backend = .selfhosted,
+    },
+
+    .{
+        .cpu = .{ .aarch64 = .{} },
+        .os = .{ .linux = .{} },
+        .abi = .{ .none = .{} },
+        .cache_mode = .whole,
         .backend = .llvm,
         .frame_pointers = .keep,
         .unwind_tables = .none,
@@ -3572,5 +3580,21 @@
         .backend = .llvm,
         .link_libc = .lc,
         .frame_pointers = .omit,
+    },
+
+    // The rest of what this compiler makes without LLVM.
+    .{
+        .cpu = .{ .x86_64 = .{} },
+        .os = .{ .windows = .{} },
+        .abi = .{ .gnu = .{} },
+        .cache_mode = .whole,
+        .backend = .selfhosted,
+    },
+    .{
+        .cpu = .{ .aarch64 = .{} },
+        .os = .{ .windows = .{} },
+        .abi = .{ .gnu = .{} },
+        .cache_mode = .whole,
+        .backend = .selfhosted,
     },
 }
