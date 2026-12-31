@@ -46,6 +46,20 @@ for arch in bpfel bpfeb; do
       bpftool prog loadall "$out" "/sys/fs/bpf/sig-probe-$cpu"
       rm -r "/sys/fs/bpf/sig-probe-$cpu"
     fi
+    # The same in C, by the compiler's own front end.
+    out="$TMP/$arch-$cpu-c.o"
+    "$SIG" build-obj -target "$arch-freestanding" -mcpu "$cpu" -OReleaseSmall ${BPF_SIG_FLAGS:--fno-llvm} \
+      --Sig-lib-dir "$ROOT/lib" --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" \
+      -femit-bin="$out" "$ROOT/test/bpf_kernel_probe.c"
+    test "$(bytes "$out" 0 4)" = 7f454c46
+    for name in license .maps .bss .rodata .BTF .BTF.ext c_counts c_next c_count max_entries; do
+      grep -aqF "$name" "$out" || { echo "bpf-kernel: C, $arch $cpu: no $name" >&2; exit 1; }
+    done
+    od -An -v -tx1 "$out" | tr -d ' \n' | grep -q "$btf" || { echo "bpf-kernel: C, $arch $cpu: no BTF" >&2; exit 1; }
+    if [ "${BPF_LOAD:-0}" = 1 ] && [ "$arch" = bpfel ]; then
+      bpftool prog loadall "$out" "/sys/fs/bpf/sig-probe-c-$cpu"
+      rm -r "/sys/fs/bpf/sig-probe-c-$cpu"
+    fi
     echo "bpf-kernel: $arch $cpu passed"
   done
 done

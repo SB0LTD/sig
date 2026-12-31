@@ -802,6 +802,10 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         if (t.os.tag != .solana) {
             o.function_sections = false;
             o.data_sections = false;
+        } else {
+            // The linker keeps whole sections, and refuses a variable only where something uses it.
+            o.function_sections = true;
+            o.data_sections = true;
         }
     }
     o.visibility = comp.langopts.default_symbol_visibility;

@@ -176,6 +176,13 @@ for v in 0 1 2 3; do
     fi
     echo "sbpf-solana: version $v, $source passed"
   done
+  # C, by the compiler's own front end.
+  so="$TMP/c$v.so"
+  build lib "sbpfv$v" "$so" sbpf_solana_probe.c -dynamic
+  test "$(od -An -tx1 -j16 -N4 "$so" | tr -d ' \n')" = 0300f700
+  test "$(od -An -tx1 -j48 -N4 "$so" | tr -d ' \n')" = "0${v}000000"
+  grep -aqF 'hello from C' "$so"
+  echo "sbpf-solana: version $v, C passed"
   obj="$TMP/$v.o"
   build obj "sbpfv$v" "$obj" sbpf_solana_deep_probe.sig ""
   test "$(od -An -tx1 -j16 -N4 "$obj" | tr -d ' \n')" = 0100f700
