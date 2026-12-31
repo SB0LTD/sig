@@ -7469,7 +7469,7 @@ const build_id_name = ".note.gnu.build-id";
 fn addPromises(elf: *Elf, promises: u32) Error!void {
     elf.promises = promises & (elf.promises orelse std.math.maxInt(u32));
     // Our own code makes no promise.
-    if (elf.promises.? == 0 or elf.property_shndx != .UNDEF or elf.extra_phdrs.len == 0 or elf.base.comp.zcu != null) return;
+    if (elf.promises.? == 0 or elf.property_shndx != .UNDEF or (elf.ehdrType() != .REL and elf.extra_phdrs.len == 0) or elf.base.comp.zcu != null) return;
     const target = elf.base.comp.getTarget();
     const name_ref: Section.Merge.Entry.Ref(.shstrtab) = try .fromString(property.name, elf);
     try elf.section_by_name.ensureUnusedCapacity(elf.base.comp.gpa, 1);
@@ -10905,7 +10905,7 @@ fn loadObject(
             };
             defer gpa.free(shstrtab);
 
-            if (elf.ehdrType() != .REL) {
+            {
                 var promises: u32 = 0;
                 for (sections[1..]) |*section| {
                     const shdr = &section.shdr;
@@ -20605,6 +20605,19 @@ const openbsd_phdrs = [_]struct { []const u8, std.elf.PT, std.elf.PF }{
 };
 /// Program headers for sections that only inputs have. All addresses are final.
 fn finishPhdrs(elf: *Elf) void {
+    if (elf.property_shndx != .UNDEF) {
+        var buffer: [property.max_size]u8 = undefined;
+        const note = property.write(elf.base.comp.getTarget(), elf.finalPromises(), &buffer);
+        @memcpy(elf.property_shndx.node(elf).slice(&elf.mf)[0..note.len], note);
+    }
+    if (elf.ehdrType() == .REL) for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        const name = shndx.name(elf).slice(elf);
+        if (!std.mem.startsWith(u8, name, ".note.") or std.mem.eql(u8, name, ".note.GNU-stack")) continue;
+        switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| elf.targetStore(&shdr.type, .NOTE),
+        }
+    };
     if (elf.extra_phdrs.len == 0) return;
     const os_tag = elf.base.comp.getTarget().os.tag;
     switch (elf.phdrSlice()) {
@@ -20630,11 +20643,7 @@ fn finishPhdrs(elf: *Elf) void {
                 }
             }
             if (elf.property_shndx != .UNDEF) {
-                const promises = elf.finalPromises();
-                var buffer: [property.max_size]u8 = undefined;
-                const note = property.write(elf.base.comp.getTarget(), promises, &buffer);
-                @memcpy(elf.property_shndx.node(elf).slice(&elf.mf)[0..note.len], note);
-                if (promises != 0)
+                if (elf.finalPromises() != 0)
                     elf.describeSection(&extra[extra.len - 1], @field(elf.shdrPtr(elf.property_shndx), @tagName(class)), .GNU_PROPERTY, .{ .R = true });
             }
             if (os_tag != .openbsd) return;

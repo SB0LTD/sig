@@ -2024,6 +2024,47 @@ fn initOutputSections(self: *Elf) !void {
     }
 }
 
+/// `.note.gnu.property`, if all inputs promise something.
+pub fn initPropertySection(self: *Elf) !void {
+    const target = self.getTarget();
+    self.promises = if (self.zigObjectPtr() != null or self.objects.items.len == 0) 0 else promises: {
+        var all: u32 = std.math.maxInt(u32);
+        for (self.objects.items) |index| all &= self.file(index).?.object.promises;
+        break :promises all;
+    };
+    if (self.promises != 0 and self.section_indexes.property == null and !self.scriptDiscards(property.name)) {
+        const index = try self.addSection(.{
+            .name = try self.insertShString(property.name),
+            .type = shtInt(.NOTE),
+            .flags = shfInt(.{ .ALLOC = true }),
+            .addralign = property.alignment(target),
+        });
+        self.section_indexes.property = index;
+        self.sections.items(.shdr)[index].size = property.sizeOf(target);
+    }
+}
+
+pub fn writePropertySection(self: *Elf) !void {
+    const shndx = self.section_indexes.property orelse return;
+    const target = self.getTarget();
+    // Where our own code leads to with an indirect jump: these tables have entries that are the
+    // addresses of functions, and thunks reach functions that only expect calls.
+    const unmarked = target.cpu.arch.isAarch64() and unmarked: {
+        for (self.thunks.items) |*th| if (th.symbols.count() != 0) break :unmarked true;
+        for ([_][]const Ref{ self.plt.symbols.items, self.plt_got.symbols.items }) |refs| {
+            for (refs) |ref| if (self.symbol(ref).?.flags.is_canonical) break :unmarked true;
+        }
+        break :unmarked false;
+    };
+    var buffer: [property.max_size]u8 = undefined;
+    try self.pwriteAll(property.write(target, property.withLinkerCode(
+        target,
+        self.promises,
+        self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
+        unmarked,
+    ), &buffer), self.sections.items(.shdr)[shndx].offset);
+}
+
 fn initSyntheticSections(self: *Elf) !void {
     const comp = self.base.comp;
     const target = self.getTarget();
@@ -2058,21 +2099,7 @@ fn initSyntheticSections(self: *Elf) !void {
         self.sections.items(.shdr)[index].size = finish.build_id_header_size + finish.buildIdSize(self.base.build_id);
     }
 
-    self.promises = if (self.zigObjectPtr() != null or self.objects.items.len == 0) 0 else promises: {
-        var all: u32 = std.math.maxInt(u32);
-        for (self.objects.items) |index| all &= self.file(index).?.object.promises;
-        break :promises all;
-    };
-    if (self.promises != 0 and self.section_indexes.property == null and !self.scriptDiscards(property.name)) {
-        const index = try self.addSection(.{
-            .name = try self.insertShString(property.name),
-            .type = shtInt(.NOTE),
-            .flags = shfInt(.{ .ALLOC = true }),
-            .addralign = property.alignment(target),
-        });
-        self.section_indexes.property = index;
-        self.sections.items(.shdr)[index].size = property.sizeOf(target);
-    }
+    try self.initPropertySection();
 
     if (needs_eh_frame) {
         if (self.section_indexes.eh_frame == null) {
@@ -2323,7 +2350,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 pub fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 12);
+    comptime assert(max_number_of_special_phdrs == 13);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -3608,25 +3635,7 @@ fn writeSyntheticSections(self: *Elf) !void {
         try self.pwriteAll(buffer.written(), shdr.offset + existing_size);
     }
 
-    if (self.section_indexes.property) |shndx| {
-        const target = self.getTarget();
-        // Where our own code leads to with an indirect jump: these tables have entries that are the
-        // addresses of functions, and thunks reach functions that only expect calls.
-        const unmarked = target.cpu.arch.isAarch64() and unmarked: {
-            for (self.thunks.items) |*th| if (th.symbols.count() != 0) break :unmarked true;
-            for ([_][]const Ref{ self.plt.symbols.items, self.plt_got.symbols.items }) |refs| {
-                for (refs) |ref| if (self.symbol(ref).?.flags.is_canonical) break :unmarked true;
-            }
-            break :unmarked false;
-        };
-        var buffer: [property.max_size]u8 = undefined;
-        try self.pwriteAll(property.write(target, property.withLinkerCode(
-            target,
-            self.promises,
-            self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
-            unmarked,
-        ), &buffer), slice.items(.shdr)[shndx].offset);
-    }
+    try self.writePropertySection();
 
     if (self.section_indexes.eh_frame_hdr) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
@@ -4589,7 +4598,7 @@ pub fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 12;
+const max_number_of_special_phdrs = 13;
 
 const default_entry_addr = 0x8000000;
 
