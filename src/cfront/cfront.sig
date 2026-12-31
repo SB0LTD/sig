@@ -209,7 +209,10 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
     const windows = target.os.tag == .windows or target.os.tag == .uefi;
     return switch (target.cpu.arch) {
         .x86_64 => if (windows) .win64 else .sysv,
-        .x86 => if (!windows) .sysv32_cdecl else if (target.abi.isGnu()) .mingw32_cdecl else .msvc32_cdecl,
+        .x86 => if (!windows) switch (target.os.tag) {
+            .freebsd, .openbsd, .dragonfly => .bsd32_cdecl,
+            else => .sysv32_cdecl,
+        } else if (target.abi.isGnu()) .mingw32_cdecl else .msvc32_cdecl,
         .riscv64, .loongarch64 => .lp64d,
         .riscv32 => .ilp32d,
         .mips, .mipsel, .mipsr6, .mipsr6el => .o32,
@@ -454,7 +457,7 @@ pub fn compile(job: *Job) Error!void {
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     // Aro reads no blocks, and no Objective-C.
-    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and (x.zpm_front or hasBlocks(job.args)))) {
+    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and (x.zpm_front or hasBlocks(job.args))) or (job.language == .assembly_with_cpp and x.zpm_front)) {
         try @import("cpp.sig").compile(job, &x);
         if (x.header) try command.writeHeader(job, &x, source);
         return;

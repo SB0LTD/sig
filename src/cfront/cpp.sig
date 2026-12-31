@@ -65,6 +65,16 @@ const Setup = struct {
     hidden: bool = false,
     /// Something for debuggers.
     debug: bool = false,
+    /// `text` from here on is the program's: with -undef only that is defined.
+    own_text: usize = 0,
+    undef: bool = false,
+    /// -dM: only the macros; -dD and -dN: they stand among the rest, with what they are or without.
+    dump: enum { no, macros, definitions, names } = .no,
+    /// Without -P a line says where what follows comes from.
+    marks: bool = true,
+    comments: bool = false,
+    common: bool = false,
+    prefixes: std.ArrayList([2][]const u8) = .empty,
     /// The assembler did not take the text.
     failed: bool = false,
 };
@@ -76,7 +86,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         .objc => s.o = .{ .c = true, .objc = true, .standard = 17, .rtti = false },
         .objcpp => s.o.objc = true,
         // One with blocks, which Aro does not have, or by -fc-front=zpm.
-        .c => s.o = .{ .c = true, .standard = 17, .exceptions = false, .rtti = false },
+        .c, .assembly_with_cpp => s.o = .{ .c = true, .standard = 17, .exceptions = false, .rtti = false },
         else => {},
     }
     // Apple's system library has what blocks need.
@@ -88,7 +98,6 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     var frameworks: std.ArrayList(cxx.pp.Dir) = .empty;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
-    if (x.short_wchar and (cpp_target.of(job.target) orelse cxx.target.Target{}).wcharSize() != 2) return job.fail("'-fshort-wchar' is not supported for C++ without Clang", .{});
     try s.text.appendSlice(arena, x.text.items);
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
@@ -100,7 +109,12 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     var room: [2][2][]const u8 = undefined;
     for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
+    if (job.language == .assembly_with_cpp) try s.text.appendSlice(arena, "#define __ASSEMBLER__ 1\n");
     s.o.gnu_inline = s.o.c and x.o.gnu_inline;
+    s.own_text = s.text.items.len;
+    // Files are read behind all macros of the command line, those for their macros first.
+    var macros: std.ArrayList(u8) = .empty;
+    var included: std.ArrayList(u8) = .empty;
     const args = job.args;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -117,8 +131,21 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (value(args, &i, "-idirafter")) |dir| {
             try after.append(arena, .{ .path = dir, .system = true });
         } else if (value(args, &i, "-include")) |file| {
-            try s.text.print(arena, "#include \"{s}\"\n", .{file});
-        } else if (cfront.anyStart(arg, &.{ "-imacros", "-iprefix", "-iwithprefix" })) {
+            try included.print(arena, "#include \"{s}\"\n", .{file});
+        } else if (value(args, &i, "-imacros")) |file| {
+            try macros.print(arena, "#__imacros \"{s}\"\n", .{file});
+        } else if (eql(u8, arg, "-undef")) {
+            s.undef = true;
+        } else if (eql(u8, arg, "-P")) {
+            s.marks = false;
+        } else if (eql(u8, arg, "-C")) {
+            if (job.language == .assembly_with_cpp) return job.fail("'-C' is not supported for assembly without Clang", .{});
+            s.comments = x.emit == .preprocessed;
+        } else if (eql(u8, arg, "-CC")) {
+            return job.fail("'-CC' is not supported without Clang: -C keeps the comments that are not in macros", .{});
+        } else if (eql(u8, arg, "-pthread")) {
+            if (job.target.os.tag != .windows) try s.text.appendSlice(arena, "#define _REENTRANT 1\n");
+        } else if (cfront.anyStart(arg, &.{ "-iprefix", "-iwithprefix" })) {
             return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
         } else if (value(args, &i, "-iframeworkwithsysroot")) |dir| {
             return job.fail("'-iframeworkwithsysroot {s}' is not supported without Clang", .{dir});
@@ -150,17 +177,41 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
+            if (eql(u8, name, "digraphs") or eql(u8, name, "dollars-in-identifiers")) return job.fail("'{s}' is not supported without Clang", .{arg});
+            if (eql(u8, name, "char8_t") and s.o.c and s.o.standard >= 23) return job.fail("'{s}' is not supported for C23 without Clang", .{arg});
             try switch_(&s, name, false);
         } else if (cut(u8, arg, "-f")) |name| {
-            if (cut(u8, name, "visibility=")) |v| {
+            if (cut(u8, name, "macro-prefix-map=") orelse cut(u8, name, "file-prefix-map=")) |v| {
+                const end = std.mem.findScalar(u8, v, '=') orelse return job.fail("'{s}' needs '=' between the old path and the new one", .{arg});
+                try s.prefixes.append(arena, .{ v[0..end], v[end + 1 ..] });
+            } else if (cut(u8, name, "gnuc-version=")) |v| {
+                try gnuVersion(job, &s, arg, v);
+            } else if (cut(u8, name, "fp-eval-method=")) |v| {
+                if (!eql(u8, v, "source")) return job.fail("'{s}' is not supported: every type is calculated as it is", .{arg});
+            } else if (eql(u8, name, "char8_t") and s.o.c and s.o.standard < 23) {
+                return job.fail("'-fchar8_t' is not supported for C before C23 without Clang", .{});
+            } else if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
             } else if (cut(u8, name, "ms-compatibility-version=") orelse cut(u8, name, "msc-version=")) |v| {
                 s.o.msc_version = visualVersion(v) orelse return job.fail("'{s}' is no version of Visual C++", .{arg});
             } else if (s.o.objc and cfront.anyStart(name, &.{ "gnu-runtime", "gnustep", "objc-runtime=", "objc-gc" }) and !starts(u8, name, "objc-runtime=macosx")) {
                 return job.fail("'{s}' is not supported: Objective-C has only Apple's runtime here", .{arg});
             } else try switch_(&s, name, true);
-        } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
+        } else if (starts(u8, arg, "-d") and x.emit == .preprocessed) {
+            // Every letter is one; the others change nothing of the text.
+            for (arg[2..]) |letter| switch (letter) {
+                'M' => s.dump = .macros,
+                'D' => if (s.dump != .macros) {
+                    s.dump = .definitions;
+                },
+                'N' => if (s.dump == .no) {
+                    s.dump = .names;
+                },
+                else => {},
+            };
+        }
     }
+    if (job.language == .assembly_with_cpp and (s.dump == .definitions or s.dump == .names)) return job.fail("-dD and -dN are not supported for assembly without Clang", .{});
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, frameworks.items);
     try s.dirs.appendSlice(arena, after.items);
@@ -172,15 +223,35 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (own_headers) try s.dirs.append(arena, .{ .path = try std.fs.path.join(arena, &.{ job.lib_dir, "include" }), .system = true });
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
-    if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
+    if (s.pie and !s.undef) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
+    try s.text.appendSlice(arena, macros.items);
+    try s.text.appendSlice(arena, included.items);
     // Nothing there would look at the tables that `-fexceptions` gives a program in C.
     if (s.o.c and cpp_target.neverUnwinds(job.target)) s.o.exceptions = false;
     if (s.o.msvc and s.o.exceptions and job.target.os.tag != .uefi and x.cpu.arch != .x86 and x.emit != .preprocessed) {
         // In front of the program's macros; the result of the preprocessor gets it when it is compiled.
         const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
-        try s.text.insertSlice(arena, 0, try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path}));
+        const line = try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path});
+        try s.text.insertSlice(arena, 0, line);
+        s.own_text += line.len;
     }
     return s;
+}
+/// `-fgnuc-version=4.2.1`: the GCC that this one says to be; 0: none.
+fn gnuVersion(job: *Job, s: *Setup, arg: []const u8, text: []const u8) Error!void {
+    var parts: [3]u32 = .{ 0, 0, 0 };
+    var it = std.mem.splitScalar(u8, text, '.');
+    var n: usize = 0;
+    while (it.next()) |x| : (n += 1) {
+        if (n == 3) return job.fail("'{s}' is no version", .{arg});
+        parts[n] = std.fmt.parseInt(u32, x, 10) catch return job.fail("'{s}' is no version", .{arg});
+    }
+    const names = [_][]const u8{ "__GNUC__", "__GNUC_MINOR__", "__GNUC_PATCHLEVEL__" };
+    for (names, parts) |name, x| {
+        try s.text.print(job.arena, "#undef {s}\n", .{name});
+        if (parts[0] != 0) try s.text.print(job.arena, "#define {s} {d}\n", .{ name, x });
+    }
+    if (parts[0] == 0) try s.text.appendSlice(job.arena, "#undef __GNUG__\n#undef __GXX_WEAK__\n");
 }
 /// The word behind the option `name`, in the same or in the next argument.
 fn value(args: []const []const u8, i: *usize, name: []const u8) ?[]const u8 {
@@ -217,6 +288,10 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
         s.o.char_unsigned = on;
     } else if (eql(u8, name, "signed-char")) {
         s.o.char_unsigned = !on;
+    } else if (eql(u8, name, "short-enums")) {
+        s.o.short_enums = on;
+    } else if (eql(u8, name, "common")) {
+        s.common = on;
     }
 }
 /// 19.44.35207, 19.44 or 1944 as 1944.
@@ -448,7 +523,13 @@ const Files = struct {
     }
     fn load(f: *Files, path: []const u8) error{OutOfMemory}!?[]const u8 {
         if (f.known.get(path)) |text| return text;
-        const text: ?[]const u8 = Io.Dir.cwd().readFileAlloc(f.job.io, path, f.arena, .unlimited) catch |e| switch (e) {
+        const text: ?[]const u8 = if (eql(u8, path, "-")) standard: {
+            var in = Io.File.stdin().readerStreaming(f.job.io, &.{});
+            break :standard in.interface.allocRemaining(f.arena, .unlimited) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        } else Io.Dir.cwd().readFileAlloc(f.job.io, path, f.arena, .unlimited) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
@@ -461,17 +542,19 @@ const Files = struct {
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
-    const target = cpp_target.of(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
+    var target = cpp_target.of(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
         .c => "C with blocks or -fc-front=zpm",
+        .assembly_with_cpp => "assembly with -fc-front=zpm",
         else => "C++",
     }});
+    if (x.short_wchar) target.short_wchar = true;
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
     if (s.o.exceptions and x.emit != .preprocessed) if (cpp_target.noExceptions(job.target, x.wasm_exceptions)) |name|
         return job.fail("exceptions are not supported on {s}: compile this with -fno-exceptions", .{name});
-    const text = blk: {
+    const text = if (s.undef) s.text.items[s.own_text..] else blk: {
         const buffer = try arena.allocator().alloc(u8, 1 << 17);
         var w: Io.Writer = .fixed(buffer);
         cxx.target.predefined(target, s.o, &w) catch return job.fail("the macros of the target do not fit", .{});
@@ -525,11 +608,16 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     var a: cxx.base.Arena = .{ .mem = mem };
     var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
     var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
+    const assembly = job.language == .assembly_with_cpp;
     var pp: cxx.pp.Preprocessor = cxx.pp.Preprocessor.init(&a, &symbols, &log, .{ .ctx = in.files, .read = Files.read }, .{
         .quote_dirs = s.quote.items,
         .dirs = s.dirs.items,
         .predefined = in.predefined,
         .features = s.o,
+        .assembly = assembly,
+        .events = s.dump == .definitions or s.dump == .names,
+        .comments = s.comments,
+        .prefixes = s.prefixes.items,
     }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (in.files.no_memory) return error.OutOfMemory;
@@ -538,11 +626,14 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         try dependencies(job, x, in.source, &pp);
         if (x.dep.alone) return;
     }
-    if (x.emit == .preprocessed) {
+    if (assembly or x.emit == .preprocessed) {
         var text: Io.Writer.Allocating = .init(job.gpa);
         defer text.deinit();
-        preprocessed(&pp, &text.writer) catch return error.OutOfMemory;
-        return cfront.writeOut(job, x.output, text.written());
+        const w = &text.writer;
+        (if (s.dump == .macros) cxx.pp_text.macros(&pp, w) else if (assembly) cxx.pp_text.assembly(&pp, w) else preprocessed(&pp, s, w)) catch return error.OutOfMemory;
+        try tell(job, &pp, &log);
+        if (x.emit != .object) return cfront.writeOut(job, x.output, text.written());
+        return cfront.assembleTo(job, x, text.written(), null);
     }
 
     var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), scaled(cxx.unit.Caps{}, in.part)) catch |e| return broken(job, e);
@@ -587,12 +678,18 @@ fn tell(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) err
 }
 
 /// The tokens as text, with lines like those of the source.
-fn preprocessed(pp: *const cxx.pp.Preprocessor, w: *Io.Writer) Io.Writer.Error!void {
+fn preprocessed(pp: *const cxx.pp.Preprocessor, s: *const Setup, w: *Io.Writer) Io.Writer.Error!void {
+    var event: u32 = 0;
     var path: []const u8 = "";
     var line: u32 = 0;
     var word = false;
     var glued = false;
-    for (pp.out.slice()) |t| {
+    for (pp.out.slice(), 0..) |t, i| {
+        if ((s.dump == .definitions or s.dump == .names) and try cxx.pp_text.events(pp, &event, @intCast(i), s.dump == .names, w)) {
+            path = "";
+            word = false;
+            glued = true;
+        }
         if (t.kind == .eof) break;
         if (t.kind == .pragma) {
             // A line of its own; what follows says again where it is.
@@ -607,12 +704,12 @@ fn preprocessed(pp: *const cxx.pp.Preprocessor, w: *Io.Writer) Io.Writer.Error!v
         if (t.flags.bol or path.len == 0) {
             const at = pp.where(t.loc);
             if (!eql(u8, at.path, path) or at.line < line or at.line > line + 8) {
-                try w.print("\n# {d} \"", .{at.line});
-                for (at.path) |c| {
+                if (!s.marks) try w.writeByte('\n') else try w.print("\n# {d} \"", .{at.line});
+                if (s.marks) for (at.path) |c| {
                     if (c == '\\' or c == '"') try w.writeByte('\\');
                     try w.writeByte(c);
-                }
-                try w.writeAll("\"\n");
+                };
+                if (s.marks) try w.writeAll("\"\n");
             } else for (line..at.line) |_| try w.writeByte('\n');
             path = at.path;
             line = at.line;
@@ -620,6 +717,14 @@ fn preprocessed(pp: *const cxx.pp.Preprocessor, w: *Io.Writer) Io.Writer.Error!v
         try w.writeAll(spelled);
         word = is_word;
         glued = t.flags.glued;
+        // A comment. Behind one that ends with its line nothing may stand, and one may have several.
+        if (t.kind == .other and spelled.len > 1 and spelled[0] == '/') {
+            line += @intCast(std.mem.count(u8, spelled, "\n"));
+            if (std.mem.indexOf(u8, spelled, "//") != null) {
+                try w.writeByte('\n');
+                path = "";
+            }
+        }
     }
     try w.writeByte('\n');
 }
@@ -760,6 +865,10 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .off = o.off,
             .contract = if (pp.no_contract) .none else o.contract,
             .emulated_tls = o.emulated_tls,
+            .common = s.common,
+            .general_only = o.general_only,
+            .float_registers = if (!machine.isRiscV(c.arch)) 0 else if (c.riscv.d) 8 else if (c.riscv.f) 4 else 0,
+            .microcontroller = c.arch == .thumb and !c.arm.thread_register,
         },
         .debug = if (s.debug) .{
             .types = o.debug_types,
@@ -1029,6 +1138,8 @@ const Backend = struct {
         }
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
+        // Only AVR's printer asks: for the others interrupts.sig of the front end writes the entry.
+        const called: cxx.attr_more.Interrupt = if (from.what != .function) .no else if (l.u.linkageOf(from.decl)) |k| k.interrupt else .no;
         var g: Module.Global = .{
             .name = from.name,
             .link = from.link,
@@ -1047,6 +1158,8 @@ const Backend = struct {
             .section = from.section,
             .alignment = from.alignment,
             .force_align = if (from.what == .function) if (l.u.linkageOf(from.decl)) |k| k.force_align else false else false,
+            .interrupt = called == .yes,
+            .signal = called == .signal,
             .tok = 0,
         };
         var to: Lower = .{
