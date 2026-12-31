@@ -38,7 +38,12 @@ pub const Options = struct {
     unwind_tables: bool = true,
     /// The command line names them: ARM, where C has none otherwise.
     unwind_asked: bool = false,
+    /// Functions and lines for debuggers; types and variables too.
     debug_lines: bool = false,
+    debug_types: bool = false,
+    /// As CodeView, or as DWARF of this version.
+    codeview: bool = false,
+    dwarf: u16 = 4,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
     wrapv: bool = false,
@@ -261,6 +266,14 @@ statics_queue: std.ArrayList(*Static) = .empty,
 files: std.array_hash_map.Auto(aro.Source.Id, void) = .empty,
 /// Of C++: the names behind those numbers.
 paths: ?*const std.ArrayList([]const u8) = null,
+/// What debuggers read besides lines. Of C only: cpp.sig has another one.
+debug: ?@import("debug.sig").Debug = null,
+/// Where relative paths begin, and the version of this compiler.
+directory: []const u8 = "",
+version: [4]u16 = @splat(0),
+/// For the checksums of sources in CodeView, and the names those have there.
+io: ?std.Io = null,
+spelled: std.ArrayList([]const u8) = .empty,
 /// Constants that are used, written at the end: the text of a function may be thrown away.
 pool: std.ArrayList(Constant) = .empty,
 ranges: std.ArrayList(Range) = .empty,
@@ -288,6 +301,7 @@ pub fn deinit(m: *Module) void {
     m.statics.deinit(gpa);
     m.statics_queue.deinit(gpa);
     m.files.deinit(gpa);
+    m.spelled.deinit(gpa);
     m.signatures.deinit(gpa);
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
@@ -673,6 +687,7 @@ pub fn header(m: *Module) Error!void {
     if (m.arch.isMips()) try m.print("\t{s}\n\t.nan {s}\n", .{ if (m.o.pic or m.o.pie) ".abicalls" else ".option pic0", if (m.mips.nan2008) "2008" else "legacy" });
 }
 pub fn run(m: *Module) Error!void {
+    if (m.o.debug_lines) m.debug = .{ .m = m };
     try m.header();
     for (m.tree.root_decls.items) |node| switch (node.get(m.tree)) {
         .function => _ = try m.declare(node),
@@ -728,7 +743,7 @@ pub fn run(m: *Module) Error!void {
             } else if (g.used and g.needed and g.def != null) try m.print("\t.no_dead_strip {s}\n", .{try m.quoted(g.link)});
         }
     }
-    if (m.o.debug_lines) try m.debugEnd();
+    if (m.debug) |*d| try d.end();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
     switch (m.format) {
         .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
@@ -1230,10 +1245,31 @@ pub fn fileNumber(m: *Module, id: aro.Source.Id) Error!u32 {
     const e = try m.files.getOrPut(m.gpa, id);
     const n: u32 = @intCast(e.index + 1);
     if (e.found_existing) return n;
+    const path = if (m.paths) |p| p.items[@as(u32, @bitCast(id))] else m.comp.getSource(id).path;
+    if (m.o.codeview) {
+        try m.codeviewFile(n, path);
+        return n;
+    }
     try m.print("\t.file {d} ", .{n});
-    try m.writeText(if (m.paths) |p| p.items[@as(u32, @bitCast(id))] else m.comp.getSource(id).path);
+    try m.writeText(path);
     try m.print("\n", .{});
     return n;
+}
+/// Debuggers on Windows want whole paths, and compare what they find there with the checksum.
+fn codeviewFile(m: *Module, n: u32, path: []const u8) Error!void {
+    const full = if (m.directory.len == 0) path else try std.fs.path.resolveAlloc(m.arena, &.{ m.directory, path });
+    // The text of a function may be thrown away, and the numbers of its files with it.
+    m.spelled.shrinkRetainingCapacity(n - 1);
+    try m.spelled.append(m.gpa, full);
+    try m.print("\t.cv_file {d} ", .{n});
+    try m.writeText(full);
+    if (m.io) |io| if (std.Io.Dir.cwd().readFileAlloc(io, path, m.gpa, .unlimited)) |text| {
+        defer m.gpa.free(text);
+        var sum: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &sum, .{});
+        try m.print(" \"{x}\" 3", .{&sum});
+    } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    try m.print("\n", .{});
 }
 /// In quotes, as `.ascii` and `.file` read it.
 fn writeText(m: *Module, text: []const u8) Error!void {
@@ -1247,53 +1283,4 @@ fn writeText(m: *Module, text: []const u8) Error!void {
 }
 
 /// A function's code is between the two labels.
-pub const Range = struct { name: []const u8, start: []const u8, end: []const u8, external: bool };
-
-fn debugSection(m: *Module, name: []const u8) Error!void {
-    switch (m.format) {
-        .elf => try m.print("\t.section .{s},\"\",{c}progbits\n", .{ name, m.sigil() }),
-        .coff => try m.print("\t.section .{s},\"dr\"\n", .{name}),
-        .macho => try m.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
-    }
-}
-/// The place of `label` in its section.
-fn debugOffset(m: *Module, label: []const u8, start: []const u8) Error!void {
-    switch (m.format) {
-        .elf => try m.print("\t.long {s}\n", .{label}),
-        .coff => try m.print("\t.secrel32 {s}\n", .{label}),
-        .macho => try m.print("\t.long {s}-{s}\n", .{ label, start }),
-    }
-}
-
-/// DWARF 4: one unit with the functions by name; the assembler makes the line table from `.loc`.
-fn debugEnd(m: *Module) Error!void {
-    const l = if (m.format == .macho) "L" else ".L";
-    const word = m.pointerData();
-    try m.debugSection("debug_line");
-    try m.print("{s}line0:\n", .{l});
-    try m.debugSection("debug_abbrev");
-    try m.print("{s}abbrev0:\n", .{l});
-    // DW_TAG_compile_unit: language data2, name string, stmt_list sec_offset, low_pc addr, ranges sec_offset
-    try m.print("\t.byte 1, 0x11, 1, 0x13, 0x05, 0x03, 0x08, 0x10, 0x17, 0x11, 0x01, 0x55, 0x17, 0, 0\n", .{});
-    // DW_TAG_subprogram: name string, low_pc addr, high_pc data8, external flag
-    try m.print("\t.byte 2, 0x2e, 0, 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3f, 0x0c, 0, 0, 0\n", .{});
-    try m.debugSection("debug_ranges");
-    try m.print("{s}ranges0:\n", .{l});
-    for (m.ranges.items) |r| try m.print("\t{s} {s}, {s}\n", .{ word, r.start, r.end });
-    try m.print("\t{s} 0, 0\n", .{word});
-    try m.debugSection("debug_info");
-    try m.print("{s}info0:\n\t.long {s}info2-{s}info1\n{s}info1:\n\t.short 4\n", .{ l, l, l, l });
-    try m.debugOffset(try m.fmtText("{s}abbrev0", .{l}), try m.fmtText("{s}abbrev0", .{l}));
-    try m.print("\t.byte {d}, 1\n\t.short 0x0c\n\t.ascii ", .{machine.word(m.arch)});
-    try m.writeText(m.main_path);
-    try m.print("\n\t.byte 0\n", .{});
-    try m.debugOffset(try m.fmtText("{s}line0", .{l}), try m.fmtText("{s}line0", .{l}));
-    try m.print("\t{s} 0\n", .{word});
-    try m.debugOffset(try m.fmtText("{s}ranges0", .{l}), try m.fmtText("{s}ranges0", .{l}));
-    for (m.ranges.items) |r| {
-        try m.print("\t.byte 2\n\t.ascii ", .{});
-        try m.writeText(r.name);
-        try m.print("\n\t.byte 0\n\t{s} {s}\n\t.quad {s}-{s}\n\t.byte {d}\n", .{ word, r.start, r.end, r.start, @intFromBool(r.external) });
-    }
-    try m.print("\t.byte 0\n{s}info2:\n", .{l});
-}
+pub const Range = struct { start: []const u8, end: []const u8 };

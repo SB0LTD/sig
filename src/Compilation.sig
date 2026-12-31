@@ -5494,6 +5494,7 @@ fn compileWithoutClang(
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
         .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+        .version = .{ @intCast(build_options.semver.major), @intCast(build_options.semver.minor), @intCast(build_options.semver.patch), 0 },
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,

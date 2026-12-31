@@ -296,8 +296,7 @@ fn Text(comptime A: type) type {
                 if (A == Sparc) if (m.op == .gone) continue;
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m, before);
                 before = m;

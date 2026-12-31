@@ -215,8 +215,7 @@ fn Text(comptime A: type) type {
                 const m = &list[k];
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m.op);
                 if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else try t.p("\t.word 0x{x:0>8}\n", .{A.as.encode(m.*) catch return error.Unsupported});

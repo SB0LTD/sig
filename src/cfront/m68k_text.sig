@@ -103,8 +103,7 @@ const Text = struct {
             const m = &list[k];
             if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                 t.loc = m.loc;
-                const where = t.l.locs.items[m.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(m.loc);
             }
             open = switch (m.op) {
                 .bra, .jmp, .jmp_sym, .rts, .rtd, .rte, .rtr, .illegal => false,

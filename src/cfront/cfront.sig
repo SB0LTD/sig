@@ -43,6 +43,8 @@ pub const Job = struct {
     language: Language,
     /// The source and Clang's options, without the program's name.
     args: []const []const u8,
+    /// Of this compiler, for debuggers.
+    version: [4]u16 = @splat(0),
     messages: std.ArrayList(Message) = .empty,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
@@ -354,6 +356,8 @@ pub const Flags = struct {
     /// WebAssembly: exceptions by the engine's own instructions.
     wasm_exceptions: bool = false,
     version: bool = false,
+    /// What `-gcodeview` and `-gdwarf` say.
+    codeview: ?bool = null,
     o: Module.Options = .{},
 };
 
@@ -431,7 +435,13 @@ const without_effect_machine = [_][]const u8{
     "zarch", "no-packed-stack", "hard-dfp", "no-hard-dfp", "v8plus", "hard-quad-float", "soft-quad-float", "no-faster-structs",
     "prefer-vector-width=", "branch-protection=none", "sign-return-address=none", "execute-only", "no-execute-only", "global-merge", "no-global-merge", "harden-sls=none", "small-data-limit=", "default-build-version", "linker-version=",
 };
-const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV", "-g", "-g0", "-gcodeview", "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5", "-gdwarf32", "-gdwarf64", "-nostdinc" };
+const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV", "-nostdinc" };
+/// Behind `-g` or `-gno-`: size, speed and names of what debuggers read, and what is as it is asked for.
+const without_effect_debug = [_][]const u8{
+    "column-info", "strict-dwarf", "dwarf32", "pubnames", "gnu-pubnames", "record-gcc-switches", "record-command-line", "command-line", "inline-line-tables",
+    "simple-template-names", "codeview-ghash", "codeview-command-line", "modules", "embed-source", "omit-unreferenced-methods", "key-instructions", "template-alias",
+    "structor-decl-linkage-names", "statement-frontiers", "variable-location-views", "as-loc-support", "as-locview-support", "internal-reset-location-views", "describe-dies", "split-dwarf", "z=none",
+};
 /// With a path in the same or in the next argument.
 const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "-MF" };
 
@@ -523,6 +533,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
             // Clang's sets of warnings; Aro shows its own.
+        } else if (starts(u8, arg, "-g")) {
+            try debugFlag(job, x, arg);
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
             // -Wa, -Wp and -Wl are for other programs.
             if (starts(u8, arg, "-Wa,") or starts(u8, arg, "-Wp,") or starts(u8, arg, "-Wl,")) continue;
@@ -542,6 +554,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         }
         // The rest is about messages, or about linking.
     }
+    try debugKind(job, x);
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
@@ -602,6 +615,54 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
             }
         }
     } else if (!anyStart(base, &without_effect)) try dropped(job, arg);
+}
+/// The last one that says something counts. Of DWARF there are versions 4, which stays the usual one,
+/// and 5.
+fn debugFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    const o = &x.o;
+    const how = arg[2..];
+    if (eql(u8, how, "0") or eql(u8, how, "gdb0")) {
+        o.debug_lines = false;
+        o.debug_types = false;
+        return;
+    }
+    if (eql(u8, how, "no-codeview")) {
+        x.codeview = false;
+        return;
+    }
+    if (any(how, &.{ "split-dwarf", "split-dwarf=split", "split-dwarf=single" })) return job.fail("'{s}' is not supported without Clang: what debuggers read stays in the object", .{arg});
+    if (any(how, &.{ "z", "z=zlib", "z=zstd", "z=zlib-gnu", "z=zlib-gabi" })) return job.fail("'{s}' is not supported without Clang: sections for debuggers are not compressed", .{arg});
+    if (any(how, &.{ "dwarf-2", "dwarf-3", "dwarf64" })) return job.fail("'{s}' is not supported without Clang: there are versions 4 and 5 of DWARF, with 32 bits", .{arg});
+    if (eql(u8, how, "embed-source")) return job.fail("'{s}' is not supported without Clang", .{arg});
+    if (any(how, &.{ "1", "gdb1", "mlt", "line-tables-only", "line-directives-only" })) {
+        o.debug_lines = true;
+        o.debug_types = false;
+        return;
+    }
+    const all = any(how, &.{ "", "2", "3", "gdb", "gdb2", "gdb3", "lldb", "dbx", "sce", "full", "used" });
+    if (eql(u8, how, "codeview")) {
+        x.codeview = true;
+    } else if (any(how, &.{ "dwarf", "dwarf-4", "dwarf-5" })) {
+        x.codeview = false;
+        o.dwarf = if (eql(u8, how, "dwarf-5")) 5 else 4;
+    } else if (!all) {
+        if (!any(if (starts(u8, how, "no-")) how[3..] else how, &without_effect_debug)) try dropped(job, arg);
+        return;
+    }
+    // One that only names the format does not add types to `-g1`.
+    if (all or !o.debug_lines) o.debug_types = true;
+    o.debug_lines = true;
+}
+/// CodeView is for Windows, and the usual thing with Microsoft's library.
+fn debugKind(job: *Job, x: *Flags) Error!void {
+    if (!x.o.debug_lines) return;
+    // Those that cpuOf in debug.sig knows.
+    const windows = job.target.ofmt == .coff and switch (job.target.cpu.arch) {
+        .x86, .x86_64, .arm, .thumb, .aarch64 => true,
+        else => false,
+    };
+    x.o.codeview = x.codeview orelse (windows and job.target.abi == .msvc);
+    if (x.o.codeview and !windows) return job.fail("'-gcodeview' is only for Windows", .{});
 }
 fn dropped(job: *Job, arg: []const u8) Error!void {
     try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'{s}' is not known here and has no effect", .{arg}) });
@@ -777,7 +838,6 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     o.hosted = !x.freestanding;
     o.common = comp.code_gen_options.common;
     o.visibility = comp.langopts.default_symbol_visibility;
-    o.debug_lines = comp.code_gen_options.debug == .dwarf;
     switch (comp.langopts.standard) {
         .c89, .gnu89, .iso9899 => o.gnu_inline = true,
         else => {},
@@ -811,6 +871,9 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
             .main_path = path,
+            .directory = try directory(job, arena.allocator(), o),
+            .version = job.version,
+            .io = job.io,
             .out = .init(job.gpa),
         };
         defer m.deinit();
@@ -836,17 +899,27 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             // Better no lines than no program.
             if (e == error.Failed and o.debug_lines) {
                 o.debug_lines = false;
+                o.debug_types = false;
                 const why = job.messages.pop().?;
                 try job.messages.append(job.arena, .{
                     .kind = .warning,
                     .path = try job.arena.dupe(u8, path),
-                    .text = try std.fmt.allocPrint(job.arena, "no line numbers for debuggers in this object: {s}", .{why.text}),
+                    .text = try std.fmt.allocPrint(job.arena, "nothing for debuggers in this object: {s}", .{why.text}),
                 });
                 continue;
             }
             return e;
         };
     }
+}
+
+/// Where paths that debuggers find in the object begin.
+pub fn directory(job: *Job, arena: Allocator, o: *const Module.Options) error{OutOfMemory}![]const u8 {
+    if (!o.debug_lines) return "";
+    return std.process.currentPathAlloc(job.io, arena) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => "",
+    };
 }
 
 pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
@@ -1221,6 +1294,69 @@ const small_source =
     \\unsigned char status(void) { unsigned char r; __asm__ __volatile__("in %0, %1\n\tcli" : "=r"(r) : "I"(0x3f) : "memory"); return r; }
     \\
 ;
+const debug_source =
+    \\typedef struct node { struct node *next; unsigned kind : 3, rest : 5; union { int i; const char *s; }; } node;
+    \\enum color { red, green = 7, blue = -2 };
+    \\extern enum color last; enum color last = green;
+    \\static int table[3] = { 1, 2, 3 };
+    \\static int sum(const node *list, int limit) {
+    \\    static int calls;
+    \\    int total = ++calls;
+    \\    for (int i = 0; i < limit; i++) {
+    \\        long long inner = table[i % 3];
+    \\        total += (int)inner + list->kind;
+    \\    }
+    \\    return total;
+    \\}
+    \\int run(int n) { node one = { 0, 1, 2, { n } }; return sum(&one, n) + (int)last; }
+    \\
+;
+test "C for debuggers" {
+    const Want = struct { []const []const u8, []const []const u8, []const []const u8 };
+    inline for (.{ "x86_64-linux-gnu", "aarch64-macos", "x86-linux-gnu", "x86_64-windows-gnu" }) |triple| {
+        for ([_]Want{
+            .{ &.{"-g"}, &.{ "\t.file 1 ", "\t.loc 1 5 0\n", "\t.loc 1 9 0\n", "\t.asciz \"total\"\n", "\t.asciz \"inner\"\n", "\t.asciz \"calls\"\n", "\t.asciz \"rest\"\n", "\t.asciz \"blue\"\n", "\t.asciz \"unsigned int\"\n", "\t.asciz \"table\"\n", "block" }, &.{".cv_"} },
+            .{ &.{"-gdwarf-5"}, &.{ "\t.asciz \"total\"\n", "debug_rnglists" }, &.{} },
+            .{ &.{"-g1"}, &.{ "\t.loc 1 5 0\n", "\t.asciz \"sum\"\n" }, &.{ "\"total\"", "\"node\"" } },
+            .{ &.{ "-g", "-g0" }, &.{}, &.{ "\t.loc", "debug_" } },
+        }) |x| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const text = try testCompile(&c, debug_source, .c, try std.mem.concat(c.arena.allocator(), []const u8, &.{ &.{ "-O0", "-S" }, x[0] }));
+            for (x[1]) |part| if (std.mem.find(u8, text, part) == null) {
+                std.debug.print("{s} {s}: no '{s}' in:\n{s}\n", .{ triple, x[0][0], part, text });
+                return error.TestUnexpectedResult;
+            };
+            for (x[2]) |part| try testing.expect(std.mem.find(u8, text, part) == null);
+        }
+    }
+    // What is not made is an error.
+    for ([_][]const u8{ "-gsplit-dwarf", "-gz", "-gdwarf-2", "-gcodeview" }) |arg| {
+        var c: Case = try .init("x86_64-linux-gnu");
+        defer c.deinit();
+        var j = c.job(.c, &.{ "a.c", arg });
+        var x: Flags = .{ .cpu = c.target.cpu };
+        try testing.expectError(error.Failed, flags(&j, &x));
+    }
+}
+test "C for debuggers: CodeView" {
+    inline for (.{ "x86_64-windows-gnu", "aarch64-windows-gnu", "x86-windows-gnu", "x86_64-windows-msvc" }) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const text = try testCompile(&c, debug_source, .c, &.{ level, "-S", "-g", "-gcodeview" });
+            for ([_][]const u8{ "\t.cv_file 1 \"", "\" 3\n", "\t.cv_func_id 0\n", "\t.cv_func_id 1\n", "\t.cv_loc 1 1 ", "\t.cv_linetable 1, ", "\t.cv_filechecksums\n", "\t.cv_stringtable\n", "\t.section .debug$T,\"drD\"\n" }) |part| if (std.mem.find(u8, text, part) == null) {
+                std.debug.print("{s} {s}: no '{s}' in:\n{s}\n", .{ triple, level, part, text });
+                return error.TestUnexpectedResult;
+            };
+            try testing.expect(std.mem.find(u8, text, "\t.loc ") == null);
+            // The assembler takes it: it would be left out with a warning.
+            const object = try testCompile(&c, debug_source, .c, &.{ level, "-c", "-g", "-gcodeview" });
+            for ([_][]const u8{ ".debug$S", ".debug$T", "total", "node" }) |part| try testing.expect(std.mem.find(u8, object, part) != null);
+        }
+    }
+}
+
 test "C to an object: AVR" {
     for ([_][]const []const u8{ &.{ "-O0", "-c", "-g" }, &.{ "-O2", "-c" }, &.{ "-Os", "-c", "-fPIC" } }) |args| {
         var c: Case = try .init("avr-freestanding-none");

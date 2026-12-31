@@ -110,9 +110,8 @@ const Setup = struct {
     pic: bool = false,
     pie: bool = false,
     hidden: bool = false,
-    /// Lines for a debugger; types and variables too.
+    /// Something for debuggers.
     debug: bool = false,
-    debug_types: bool = true,
     /// The assembler did not take the text.
     failed: bool = false,
     dep: Dep = .{},
@@ -120,7 +119,7 @@ const Setup = struct {
 
 fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     const arena = job.arena;
-    var s: Setup = .{};
+    var s: Setup = .{ .debug = x.o.debug_lines };
     var own_headers = true;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
@@ -176,18 +175,6 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
             } else try switch_(&s, name, true);
-        } else if (starts(u8, arg, "-g")) {
-            const how = arg[2..];
-            if (cfront.any(how, &.{ "0", "codeview", "no-codeview" })) {
-                // CodeView is not written.
-                s.debug = false;
-            } else if (cfront.any(how, &.{ "1", "line-tables-only", "mlt" })) {
-                s.debug = true;
-                s.debug_types = false;
-            } else if (cfront.any(how, &.{ "", "2", "3", "full" }) or cfront.anyStart(how, &.{ "gdb", "dwarf", "lldb" })) {
-                s.debug = true;
-                s.debug_types = true;
-            }
         } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
     }
     try s.dirs.appendSlice(arena, system.items);
@@ -621,6 +608,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .main_path = in.source,
+        .directory = try cfront.directory(job, arena.allocator(), o),
+        .version = job.version,
+        .io = job.io,
         .out = .init(job.gpa),
     };
     defer c.deinit();
@@ -674,7 +664,16 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .debug_lines = s.debug,
             .hosted = !x.freestanding,
         },
-        .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
+        .debug = if (s.debug) .{
+            .types = o.debug_types,
+            .codeview = if (o.codeview) @import("debug.sig").cpuOf(c.arch) else null,
+            .producer_version = job.version,
+            .files = Lines.names,
+            .version = o.dwarf,
+            .directory = c.directory,
+            .ctx = &lines,
+            .place = Lines.place,
+        } else null,
         .features = c.features,
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
@@ -752,6 +751,11 @@ const Lines = struct {
             try x.paths.append(x.arena, try x.arena.dupe(u8, name));
         }
         return .{ .file = @bitCast(n.value_ptr.*), .line = @intCast(line) };
+    }
+    /// What CodeView calls the files.
+    fn names(ctx: *anyopaque) []const []const u8 {
+        const x: *Lines = @ptrCast(@alignCast(ctx));
+        return x.c.spelled.items;
     }
     /// For debug.sig.
     fn place(ctx: *anyopaque, loc: u32) cxx.module.Error!?cxx.debug.Place {
@@ -957,7 +961,7 @@ const Backend = struct {
             const r = c.ranges.items[ranges];
             // These registers have the same number in DWARF.
             const keeps: ?u32 = if (!l.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
-            try d.function(l, r.start, r.end, keeps);
+            try d.function(l, .{ .start = r.start, .end = r.end, .keeps = keeps, .marks = to.marks.items });
         }
     }
     /// Puts the line of its place in the source into every instruction, as the printers want it.
@@ -965,27 +969,28 @@ const Backend = struct {
         const gpa = b.c.gpa;
         var known: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer known.deinit(gpa);
-        var by_line: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        var by_line: std.AutoHashMapUnmanaged(Lower.Source, u32) = .empty;
         defer by_line.deinit(gpa);
+        const spots = l.m.spots.slice();
         for (l.f.insts[0..l.f.n]) |*i| {
             if (i.loc == 0) continue;
-            i.loc = try b.lineOf(i.loc, to, &known, &by_line);
+            const e = try known.getOrPut(gpa, i.loc);
+            if (!e.found_existing) e.value_ptr.* = try b.lineOf(spots[i.loc - 1], to, &by_line);
+            i.loc = e.value_ptr.*;
         }
-        if (l.g.decl != cxx.base.none) to.first_loc = try b.lineOf(l.u.decl(l.g.decl).loc, to, &known, &by_line);
+        if (l.g.decl != cxx.base.none) to.first_loc = try b.lineOf(.{ .loc = l.u.decl(l.g.decl).loc, .block = 0 }, to, &by_line);
     }
     /// One more than an index in `locs`; 0: it is in no file.
-    fn lineOf(b: *Backend, loc: u32, to: *Lower, known: *std.AutoHashMapUnmanaged(u32, u32), by_line: *std.AutoHashMapUnmanaged(u64, u32)) Module.Error!u32 {
+    fn lineOf(b: *Backend, spot: cxx.lower.Spot, to: *Lower, by_line: *std.AutoHashMapUnmanaged(Lower.Source, u32)) Module.Error!u32 {
         const gpa = b.c.gpa;
-        const e = try known.getOrPut(gpa, loc);
-        if (e.found_existing) return e.value_ptr.*;
-        e.value_ptr.* = 0;
-        const at = try b.lines.find(loc) orelse return 0;
-        const n = try by_line.getOrPut(gpa, (@as(u64, @as(u32, @bitCast(at.file))) << 32) | at.line);
+        const at = try b.lines.find(spot.loc) orelse return 0;
+        const x: Lower.Source = .{ .file = at.file, .line = at.line, .scope = spot.block };
+        const n = try by_line.getOrPut(gpa, x);
         if (!n.found_existing) {
-            try to.locs.append(gpa, .{ .file = at.file, .line = at.line });
+            errdefer _ = by_line.remove(x);
+            try to.locs.append(gpa, x);
             n.value_ptr.* = @intCast(to.locs.items.len);
         }
-        e.value_ptr.* = n.value_ptr.*;
         return n.value_ptr.*;
     }
     /// Gives the function whose text begins at `start` a section of its own that others may have too.
@@ -1227,6 +1232,10 @@ test "C++ for debuggers" {
             std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
             return error.TestUnexpectedResult;
         };
+        // The variable of the loop is in a block of its own.
+        if (eql(u8, level, "-O0")) try std.testing.expect(std.mem.find(u8, text, "block") != null);
+        const five = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-gdwarf-5", level });
+        try expectParts(five, &.{ "debug_rnglists", "\t.asciz \"total\"\n" });
         // Only lines and functions.
         const less = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g1", level });
         try std.testing.expect(std.mem.find(u8, less, "\t.loc 1 6 0\n") != null);
@@ -1246,6 +1255,22 @@ test "C++ for debuggers as objects" {
             try std.testing.expect(std.mem.find(u8, object, "debug_info") != null or std.mem.find(u8, object, "debug_abbrev") != null);
         };
     }
+}
+
+test "C++ for debuggers: CodeView" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g", "-gcodeview", level });
+        try expectParts(text, &.{ "\t.cv_file 1 \"", "\t.cv_func_id 0\n", "\t.cv_loc ", " 1 6 0\n", "\t.cv_linetable 0, ", "\t.section .debug$S,\"drD\",associative,_ZN4shop3BoxIcLi4EE3addEc\n", "\t.cv_filechecksums\n", "\t.section .debug$T,\"drD\"\n" });
+        try std.testing.expect(std.mem.find(u8, text, "\t.loc ") == null and std.mem.find(u8, text, "debug_info") == null);
+        for ([_][]const u8{ test_debug, test_exceptions }) |source| {
+            const object = try testText(arena.allocator(), source, triple, &.{ "-g", "-gcodeview", level });
+            try std.testing.expect(std.mem.find(u8, object, ".debug$S") != null and std.mem.find(u8, object, ".debug$T") != null);
+            // As Microsoft writes it, without a space.
+            if (source.ptr == test_debug.ptr) try expectParts(object, &.{ "shop::Box<char,4>\x00", "by_value\x00", "total\x00", "green\x00" });
+        }
+    };
 }
 
 const dwarf = [_][]const u8{ "\t.cfi_personality 155, .LW", "\t.cfi_lsda 27, .Lexception", "\t.section .gcc_except_table,\"a\",@progbits\n", "\t.long .LW" };

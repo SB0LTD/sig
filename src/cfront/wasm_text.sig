@@ -77,8 +77,7 @@ const Text = struct {
         for (list[0 .. list.len - 1]) |*i| {
             if (i.loc != t.loc and i.loc != 0 and t.m.o.debug_lines) {
                 t.loc = i.loc;
-                const where = t.l.locs.items[i.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(i.loc);
             }
             if (t.blobOf(i)) |text| {
                 if (std.mem.cutPrefix(u8, text, with_locals)) |rest| {

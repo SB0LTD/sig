@@ -25,6 +25,7 @@ const Data = @import("Data.sig");
 const builtins = @import("builtins.sig");
 const inline_asm = @import("inline_asm.sig");
 const machine = @import("machine.sig");
+const debug = @import("debug.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
 const x86 = @import("x86_text.sig");
@@ -53,8 +54,15 @@ ret_qt: QualType,
 cur: B = 0,
 loc: u32 = 0,
 locs: std.ArrayList(Source) = .empty,
-/// From cpp.sig: one more than the index in `locs` of the line the function begins at.
+/// One more than the index in `locs` of the line the function begins at.
 first_loc: u32 = 0,
+/// For debuggers: the blocks of the function, of which the first is itself, the one that is being
+/// made and the one that is being written, and where the code goes from one to another.
+debug_scopes: std.ArrayList(debug.Scope) = .empty,
+scope: u32 = 0,
+written: u32 = 0,
+marks: std.ArrayList(debug.Mark) = .empty,
+names: std.ArrayList(debug.Name) = .empty,
 
 locals: std.AutoHashMapUnmanaged(Node.Index, Local) = .empty,
 /// Lengths of arrays of variable length, by the expression that gave them.
@@ -94,7 +102,7 @@ ehabi: enum { none, ends, tables } = .none,
 pops: u32 = 0,
 trap_block: B = none,
 
-pub const Source = struct { file: aro.Source.Id, line: u32 };
+pub const Source = struct { file: aro.Source.Id, line: u32, scope: u32 = 0 };
 /// What the printers note for the tables of the unwinder, which cpp.sig has written.
 pub const Pads = struct {
     /// Lines behind `.cfi_startproc` or `.seh_proc`.
@@ -117,7 +125,7 @@ pub const Pads = struct {
     }
 };
 const Exit = struct { block: B, depth: usize };
-const Local = union(enum) {
+pub const Local = union(enum) {
     slot: u32,
     /// The slot holds its address.
     pointer: u32,
@@ -222,6 +230,8 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
     const body = m.bodyTokens(g.def.?);
     var insts: u32 = @max(4000, @as(u32, @min(body[1] - body[0], 1 << 20)) * 8);
     var full = m.o.optimize;
+    // For debuggers variables stay in memory. AVR has no way to reach that many.
+    var keep = m.o.debug_types and !full and m.arch != .avr;
     m.why = null;
     while (true) {
         const size = @as(usize, insts) * 260 + (1 << 16);
@@ -230,7 +240,7 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
             m.mem = &.{};
             m.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
         }
-        attempt(m, g, insts, full) catch |e| switch (e) {
+        attempt(m, g, insts, full, keep) catch |e| switch (e) {
             error.NoSpace => {
                 undo(m, text, files);
                 if (insts >= 1 << 24) return m.fail(g.tok, "'{s}' is too large to compile", .{g.name});
@@ -239,6 +249,11 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
             },
             error.Unsupported => {
                 undo(m, text, files);
+                if (keep) {
+                    keep = false;
+                    m.why = null;
+                    continue;
+                }
                 if (!full) return if (m.why) |x|
                     m.fail(g.tok, "not supported on this processor, in '{s}': {s}", .{ g.name, x })
                 else
@@ -258,7 +273,7 @@ fn undo(m: *Module, text: usize, files: usize) void {
     m.files.shrinkRetainingCapacity(files);
 }
 
-fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
+fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
     defer arena_state.deinit();
     const nsyms = m.syms.items.len;
@@ -292,6 +307,11 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     l.cur = try f.newBlock();
     if (l.volatile_locals and machine.isWasm(m.arch)) return m.fail(g.tok, "not supported yet: setjmp and other functions that return twice, which on WebAssembly need its exceptions, in '{s}'", .{g.name});
     if (g.naked) return l.nakedFunction();
+    if (m.o.debug_lines) {
+        try l.debug_scopes.append(l.arena, .{});
+        try l.mark(g.def.?);
+        l.first_loc = l.loc;
+    }
     try l.parameters(fn_ty);
     try l.stmt(node.body.?);
     // Only a block that nothing reaches can be open now: the parser ends every body with a return.
@@ -317,9 +337,10 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     } else {
         try opt.cfg.analyze(&f, &s);
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
-        try opt.mem2reg.run(&f, &s);
+        if (!keep) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
     }
+    const nranges = m.ranges.items.len;
     switch (m.arch) {
         .x86_64 => try x86_64.write(&l, &s),
         .aarch64 => try aarch64.write(&l, &s),
@@ -334,6 +355,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
+    if (m.debug) |*d| if (m.ranges.items.len != nranges) try d.function(&l);
     // Blobs are of one function only.
     var i = m.syms.items.len;
     while (i > nsyms) {
@@ -1091,7 +1113,10 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                 break :blk .{ .slot = slot };
             },
         };
-        if (node) |n| try l.locals.put(l.arena, n, local);
+        if (node) |n| {
+            try l.locals.put(l.arena, n, local);
+            if (l.m.o.debug_types and p.name != .empty) try l.names.append(l.arena, .{ .node = n, .tok = p.name_tok, .name = p.name.lookup(l.comp), .qt = qt, .scope = 0, .kind = .parameter });
+        }
     }
     l.pops = s.pops();
     if (variadic) try l.saveRegisters(&s);
@@ -3406,15 +3431,35 @@ fn mark(l: *Lower, node: Node.Index) Error!void {
     const at_ = node.loc(l.tree);
     if (at_.id.index == .generated or at_.id.index == .unused) return;
     const last = l.locs.items.len;
-    if (last != 0 and l.locs.items[last - 1].line == at_.line and l.locs.items[last - 1].file == at_.id) {
+    if (last != 0 and l.locs.items[last - 1].line == at_.line and l.locs.items[last - 1].file == at_.id and l.locs.items[last - 1].scope == l.scope) {
         l.loc = @intCast(last);
         return;
     }
-    try l.locs.append(l.arena, .{ .file = at_.id, .line = at_.line });
+    try l.locs.append(l.arena, .{ .file = at_.id, .line = at_.line, .scope = l.scope });
     l.loc = @intCast(last + 1);
+}
+/// Of the printers, in front of the first instruction of `loc`: its line, and a label where another
+/// block begins.
+pub fn line(l: *Lower, loc: u32) Error!void {
+    const m = l.m;
+    const s = l.locs.items[loc - 1];
+    if (s.scope != l.written) {
+        l.written = s.scope;
+        const label = try m.localLabel("block");
+        try m.print("{s}:\n", .{label});
+        try l.marks.append(l.arena, .{ .scope = s.scope, .label = label });
+    }
+    const file = try m.fileNumber(s.file);
+    if (m.o.codeview) return m.print("\t.cv_loc {d} {d} {d} 0\n", .{ m.ranges.items.len, file, s.line });
+    try m.print("\t.loc {d} {d} 0\n", .{ file, s.line });
 }
 
 fn openScope(l: *Lower, node: Node.Index) Error!void {
+    // The outermost one is the function.
+    if (l.m.o.debug_types and l.scopes.items.len != 0) {
+        try l.debug_scopes.append(l.arena, .{ .parent = l.scope });
+        l.scope = @intCast(l.debug_scopes.items.len - 1);
+    }
     try l.scopes.append(l.arena, node);
 }
 fn closeScope(l: *Lower) Error!void {
@@ -3423,6 +3468,7 @@ fn closeScope(l: *Lower) Error!void {
         const c = l.cleanups.pop().?;
         try l.clean(c);
     }
+    if (l.scope != 0) l.scope = l.debug_scopes.items[l.scope].parent;
 }
 fn clean(l: *Lower, c: Cleanup) Error!void {
     switch (c.what) {
@@ -3755,6 +3801,7 @@ fn variable(l: *Lower, node: Node.Index, x: Node.Variable) Error!void {
         _ = try l.m.globalOf(node);
         return;
     }
+    if (l.m.o.debug_types and !x.implicit) try l.names.append(l.arena, .{ .node = node, .tok = x.name_tok, .name = l.tree.tokSlice(x.name_tok), .qt = x.qt, .scope = l.scope, .kind = if (x.storage_class == .static) .static else .local });
     if (x.storage_class == .static) return;
     const qt = x.qt;
     if (l.fixedSize(qt) == null) {

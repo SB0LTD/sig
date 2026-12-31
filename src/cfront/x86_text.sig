@@ -93,8 +93,7 @@ const Text = struct {
         var m = m0;
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
         if (t.phase != .body) return t.prologue(m);
         if (!t.l.dynamic or t.ended) return t.write(m);

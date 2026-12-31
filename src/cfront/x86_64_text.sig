@@ -220,8 +220,7 @@ const Text = struct {
     pub fn inst(t: *Text, m: emit.M) Error!void {
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
         const ty = m.ty;
         t.open = switch (m.op) {
@@ -570,10 +569,9 @@ pub const Around = struct {
             p.last = x.last;
             try m.print("{s}", .{p.head});
         }
-        if (l.first_loc != 0) {
-            const s = l.locs.items[l.first_loc - 1];
-            try m.print("\t.loc {d} {d} 0\n", .{ try m.fileNumber(s.file), s.line });
-        }
+        // Functions have the number of their place in `ranges`, which is that in debug.sig too.
+        if (m.o.debug_lines and m.o.codeview) try m.print("\t.cv_func_id {d}\n", .{m.ranges.items.len});
+        if (l.first_loc != 0) try l.line(l.first_loc);
         return x;
     }
     /// The section of the function.
@@ -595,7 +593,7 @@ pub const Around = struct {
         if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
         try m.print("{s}:\n", .{x.last});
         if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
-        if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });
+        if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .start = x.first, .end = x.last });
         if (l.ehabi != .none) {
             if (l.ehabi == .ends) try m.print("\t.cantunwind\n", .{});
             // The table follows what the unwinder does with the registers, in one section.

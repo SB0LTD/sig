@@ -182,8 +182,7 @@ const Text = struct {
         }
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
         // Only the end of a function moves the stack pointer. Where it starts with loads they may
         // still count as the body: the registers are in memory until the stack pointer moves.
