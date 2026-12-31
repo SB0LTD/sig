@@ -261,6 +261,25 @@ const Text = struct {
             },
             .vcmpeq => try t.ints("pcmpeq", &m),
             .vcmpgt => try t.ints("pcmpgt", &m),
+            .lengthen => {
+                if (m.b != .reg) return error.Unsupported;
+                const name: []const u8 = switch (m.from) {
+                    .i8 => switch (ty.elem()) {
+                        .i16 => "bw",
+                        .i32 => "bd",
+                        else => "bq",
+                    },
+                    .i16 => if (ty.elem() == .i32) "wd" else "wq",
+                    .i32 => "dq",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}pmov{s}{s} {f}, {f}\n", .{ t.v(), if (m.imm != 0) "sx" else "zx", name, Reg{ .n = m.b.reg, .ty = .v4i32 }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .unpack => try t.three(switch (ty.elem()) {
+                .i8 => "punpcklbw",
+                .i16 => "punpcklwd",
+                else => "punpckldq",
+            }, &m, ty),
             .vandn => try t.three("pandn", &m, ty),
             .vcmp => {
                 if (m.b != .reg or (!t.avx and m.a != m.d)) return error.Unsupported;
@@ -338,6 +357,10 @@ const Text = struct {
             .shl, .shr, .sar => {
                 const name = @tagName(m.op);
                 if (m.b == .imm) try t.p("\t{s}{c} ${d}, {s}\n", .{ name, letter(ty), m.b.imm & 63, gp(m.d, ty) }) else try t.p("\t{s}{c} %cl, {s}\n", .{ name, letter(ty), gp(m.d, ty) });
+            },
+            .ror => {
+                if (m.b != .imm) return error.Unsupported;
+                try t.p("\tror{c} ${d}, {s}\n", .{ letter(ty), m.b.imm, gp(m.d, ty) });
             },
             .shlx, .shrx, .sarx => {
                 if (m.b != .reg) return error.Unsupported;

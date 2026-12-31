@@ -328,6 +328,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keeping: bool)
             .tables = machine.isWasm(m.arch) or (x86_or_arm and m.o.jump_tables),
             .masks = simd or x86_or_arm,
             .cmp64 = simd or m.arch == .aarch64 or m.features.sse42,
+            .unaligned = x86_or_arm and !m.o.strict_align,
+            .widen = x86_or_arm,
         });
         try Inline.needLeft(m, &f);
     } else {

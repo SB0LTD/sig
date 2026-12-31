@@ -265,6 +265,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .tables = true,
         .masks = true,
         .cmp64 = cg.hasFeature(.sse4_2),
+        .unaligned = true,
+        .widen = true,
     });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
@@ -564,6 +566,7 @@ const Sink = struct {
                     else => try cg.asmRegisterRegister(tag, r(m.d, ty), .cl),
                 }
             },
+            .ror => try cg.asmRegisterImmediate(.{ ._r, .ro }, r(m.d, ty), .u(@intCast(m.b.imm))),
             .shlx => try cg.asmRegisterRegisterRegister(.{ ._lx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .shrx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .sarx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sa }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
@@ -741,6 +744,22 @@ const Sink = struct {
             .vmaxu => try s.three(s.ints(.maxu, ty), &m),
             .vcmpeq => try s.three(s.ints(.cmpeq, ty), &m),
             .vcmpgt => try s.three(s.ints(.cmpgt, ty), &m),
+            .lengthen => {
+                const d = r(m.d, ty);
+                const x = r(m.b.reg, .v4i32);
+                const tag: Tag = switch (m.from) {
+                    .i8 => if (m.imm != 0) s.ints(.movsxb, ty) else s.ints(.movzxb, ty),
+                    .i16 => if (m.imm != 0) s.ints(.movsxw, ty) else s.ints(.movzxw, ty),
+                    .i32 => if (m.imm != 0) s.ints(.movsxd, ty) else s.ints(.movzxd, ty),
+                    else => return error.Unsupported,
+                };
+                try cg.asmRegisterRegister(tag, d, x);
+            },
+            .unpack => try s.three(if (s.avx) return error.Unsupported else switch (ty.elem()) {
+                .i8 => .{ .p_, .unpcklbw },
+                .i16 => .{ .p_, .unpcklwd },
+                else => .{ .p_, .unpckldq },
+            }, &m),
             .vandn => try s.three(if (s.avx) .{ .vp_, .andn } else .{ .p_, .andn }, &m),
             .vcmp => {
                 const by: bits.Immediate = .u(@intCast(m.imm));
