@@ -1,6 +1,5 @@
-#skip aarch64-linux-musl-baseline-whole-llvm-debug
-#skip aarch64-macos-none-baseline-whole-llvm-debug
-#skip wasm32-wasi-none-baseline-whole-llvm-debug
+#skip aarch64-linux-musl-baseline-whole-selfhosted-debug
+#skip aarch64-macos-none-baseline-whole-selfhosted-debug
 #skip wasm32-wasi-none-baseline-whole-selfhosted-debug
 
 #sig build-exe {

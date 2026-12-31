@@ -836,7 +836,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_assert")) |case| case: {
-        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -896,7 +896,7 @@ pub fn addCases(ctx: *LinkContext) void {
         run.expectStdErrEqual("42 0\n");
     }
 
-    // The options below are only in the linker that replaces LLD, and in LLD.
+    // The options below are not in the linker for incremental builds.
     if (ctx.includeTest("wrap")) |case| case: {
         if (ctx.use_new_linker or ctx.link_libc) break :case;
         const obj = case.addObject(.{
@@ -941,8 +941,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("identical_code")) |case| case: {
-        // Assembly needs LLVM.
-        if (ctx.use_new_linker or ctx.link_libc or !ctx.use_llvm) break :case;
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
         const obj = case.addObject(.{
             .name = "obj",
             // Never called. `first` and `second` refer to equal functions, `third` to another one.
@@ -1007,14 +1006,14 @@ pub fn addCases(ctx: *LinkContext) void {
 
     if (ctx.includeTest("emit_relocs")) |case| case: {
         // The self-hosted code generator does not keep all relocations.
-        if (ctx.use_new_linker or ctx.use_lld or !ctx.use_llvm) break :case;
+        if (ctx.use_new_linker) break :case;
         const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{"--emit-relocs"});
         case.checkElf(exe, &.{"relocs"});
         case.addRunFile(exe).expectStdErrEqual("hello\n");
     }
 
     if (ctx.includeTest("zlib_debug_sections")) |case| case: {
-        if (ctx.use_new_linker or ctx.use_lld) break :case;
+        if (ctx.use_new_linker) break :case;
         const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{ "-fno-strip", "--compress-debug-sections=zlib" });
         case.checkElf(exe, &.{ "zlib", ".debug_info" });
         case.addRunFile(exe).expectStdErrEqual("hello\n");
@@ -1046,8 +1045,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_firmware")) |case| case: {
-        // LLD has no `FILL`.
-        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
         const exe = case.addExecutable(.{
             .name = "test",
             .pic = false,
@@ -1120,7 +1118,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_region_full")) |case| case: {
-        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
         const exe = case.addExecutable(.{
             .name = "test",
             .pic = false,

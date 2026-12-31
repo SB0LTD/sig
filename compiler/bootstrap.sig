@@ -153,8 +153,6 @@ pub const Windows_Cross_Config = struct {
     host: Target_Triple = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
     /// Windows target.
     target: Target_Triple = .{ .arch = .x86_64, .os = .windows, .abi = .msvc },
-    /// Whether LLVM backend is available (for -fllvm -flld).
-    has_llvm: bool = false,
 
     pub fn init() Windows_Cross_Config {
         return .{};
@@ -165,7 +163,6 @@ pub const Windows_Cross_Config = struct {
 /// Requirements:
 /// 1. Host must be Linux (not Windows — C-backend UB crashes on Windows native)
 /// 2. Target must be Windows
-/// 3. LLVM should be available for -fllvm -flld
 pub fn validateWindowsCross(config: Windows_Cross_Config) bool {
     // Host must be Linux
     if (config.host.os != .linux) return false;
@@ -174,18 +171,15 @@ pub fn validateWindowsCross(config: Windows_Cross_Config) bool {
     return true;
 }
 
-/// Get the cross-compilation flags needed for Windows target.
+/// Get the cross-compilation flags needed for Windows target. Sig's own backend and linker do
+/// the work: no flag selects them.
 pub const Windows_Cross_Flags = struct {
-    use_llvm: bool = true, // -fllvm
-    use_lld: bool = true, // -flld
     target_str: [32]u8 = undefined,
     target_str_len: u8 = 0,
 };
 
-pub fn getWindowsCrossFlags(config: Windows_Cross_Config) Windows_Cross_Flags {
+pub fn getWindowsCrossFlags(_: Windows_Cross_Config) Windows_Cross_Flags {
     var flags = Windows_Cross_Flags{};
-    flags.use_llvm = config.has_llvm;
-    flags.use_lld = config.has_llvm;
     // Build target string: "x86_64-windows"
     const target_str = "x86_64-windows";
     for (target_str, 0..) |c, i| {
@@ -286,7 +280,6 @@ test "validateWindowsCross linux to windows valid" {
     const config = Windows_Cross_Config{
         .host = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .target = .{ .arch = .x86_64, .os = .windows, .abi = .msvc },
-        .has_llvm = true,
     };
     try testing.expect(!(!validateWindowsCross(config))); // linux→windows cross should be valid
 }
@@ -295,7 +288,6 @@ test "validateWindowsCross windows host invalid" {
     const config = Windows_Cross_Config{
         .host = .{ .arch = .x86_64, .os = .windows, .abi = .msvc },
         .target = .{ .arch = .x86_64, .os = .windows, .abi = .msvc },
-        .has_llvm = true,
     };
     try testing.expect(!(validateWindowsCross(config))); // windows host should not be valid
 }
@@ -304,11 +296,8 @@ test "getWindowsCrossFlags produces target string" {
     const config = Windows_Cross_Config{
         .host = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .target = .{ .arch = .x86_64, .os = .windows, .abi = .msvc },
-        .has_llvm = true,
     };
     const flags = getWindowsCrossFlags(config);
-    try testing.expect(!(flags.use_llvm != true)); // should use llvm
-    try testing.expect(!(flags.use_lld != true)); // should use lld
     try testing.expect(!(flags.target_str_len != 14)); // target string should be 14 chars
 }
 

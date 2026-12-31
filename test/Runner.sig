@@ -198,32 +198,6 @@
 //! * ` (test*)` at the end of a line matches either ` (test)`, ` (test_zcu.obj)`, or ` (test.sig)`.
 //! * ` (std*)`  at the end of a line matches either ` (test)`, ` (test_zcu.obj)`, or ` (std.sig)`.
 //!
-//! The llvm check succeeds when the llvm backend produces the given LLVM IR.  The contents support
-//! a variety of useful patterns that are not matched exactly:
-//!
-//! * `...` at the end of a line matches any possibly empty sequence of lines.
-//! * `... ` matches a possibly empty sequence of attributes.
-//! * `..., ` matches a possibly empty sequence of parameters or operands.
-//! * `  ...` at the end of a line matches any possibly empty sequence of lines not starting with
-//!   `}`, which avoids accidentally escaping the current function.
-//! * `, !...` at the end of a line matches any possibly empty sequence of debug attachments of the
-//!   form `, !name !0`.
-//! * `?` matches an unknown integer constant.
-//! * `isize` matches any of the llvm types that Sig's `usize`/`isize` can lower to.
-//! * `!!` matches a literal `!`.
-//! * `!<id>` matches anything of the form `!0` the first time that id is used.  Later uses of
-//!   the same id match exactly what the first id matched.
-//! * `%%` matches a literal `%`.
-//! * `%<id>` matches anything of the form `%"quoted name"` or `%name` or `%0` the first time that
-//!   id is used.  Later uses of the same id match exactly what the first id matched.
-//! * `^^` matches a literal `^`.
-//! * `^<id>` matches anything of the form `^0` the first time that id is used.  Later uses of
-//!   the same id match exactly what the first id matched.
-//!
-//! In the above descriptions, `<id>` uses the same syntax as non-quoted non-numeric llvm
-//! identifiers. Numeric identifiers are excluded because they should not be reused in other
-//! functions.
-//!
 //! The gdb and lldb checks succeed when running the binary under a debugger produces the given
 //! standard output like the stdout check.  The commands to be executed by the debugger are
 //! extracted from the contents by looking for lines starting with `(gdb) ` or `(lldb) `
@@ -243,8 +217,8 @@
 //! also be invoked directly, for example:
 //!
 //!     $ ./runner --Sig=path/to/sig --lib=path/to/lib --keep-src -fqemu \
-//!     --target aarch64-linux-none-baseline-whole-llvm-lld-pic \
-//!     --target aarch64-linux-gnu-baseline-whole-llvm-lld-pic path/to/case
+//!     --target aarch64-linux-none-baseline-whole-selfhosted-pic \
+//!     --target aarch64-linux-gnu-baseline-whole-selfhosted-pic path/to/case
 //!
 //! The resulting binary can be examined or debugged by locating it in a `src_*` directory in the
 //! current working directory after passing `--keep-src`.  Note also that when using the build
@@ -1518,7 +1492,7 @@ fn testOneInner(runner: *Runner, test_index: u32) (error{ServerWriteFailed} || T
                 .arch_os_abi = triple,
                 .cpu_features = cpu,
                 .object_format = switch (backend) {
-                    .selfhosted, .llvm => null,
+                    .selfhosted => null,
                     .cbe => "c",
                 },
                 .diagnostics = &query_parse_diags,
@@ -1935,7 +1909,7 @@ fn handleCommand(
                         },
                         .incremental => true,
                     },
-                    .lld, .old => false,
+                    .old => false,
                     .new => true,
                 },
                 .@"no-matrix" => update.test_index == 0,
@@ -2366,7 +2340,6 @@ fn spawnCompiler(
     }
     if (comp.target.backend) |b| switch (b) {
         .selfhosted => try argv.append(gpa, "-fno-llvm"),
-        .llvm => try argv.append(gpa, "-fllvm"),
         .cbe => try argv.append(gpa, "-ofmt=c"),
     } else try argv.appendSlice(gpa, &.{ "-I", lib_path: {
         const lib_dir = runner.args.lib_dir orelse
@@ -2394,9 +2367,8 @@ fn spawnCompiler(
     };
     switch (comp.target.linker) {
         .default => {},
-        .lld => try argv.appendSlice(gpa, &.{ "-flld", "-fno-new-linker" }),
-        .old => try argv.appendSlice(gpa, &.{ "-fno-lld", "-fno-new-linker" }),
-        .new => try argv.appendSlice(gpa, &.{ "-fno-lld", "-fnew-linker" }),
+        .old => try argv.appendSlice(gpa, &.{"-fno-new-linker"}),
+        .new => try argv.appendSlice(gpa, &.{"-fnew-linker"}),
     }
     switch (comp.target.linkage) {
         .default => {},
@@ -2443,10 +2415,6 @@ fn spawnCompiler(
                 comp.emit = .h;
             } else if (std.mem.eql(u8, arg, "-femit-implib")) {
                 comp.emit = .implib;
-            } else if (std.mem.eql(u8, arg, "-femit-llvm-bc")) {
-                comp.emit = .llvm_bc;
-            } else if (std.mem.eql(u8, arg, "-femit-llvm-ir")) {
-                comp.emit = .llvm_ir;
             } else if (std.mem.eql(u8, arg, "-fno-emit-asm")) {
                 if (comp.emit == .@"asm") comp.emit = null;
             } else if (std.mem.eql(u8, arg, "-fno-emit-bin")) {
@@ -2457,10 +2425,6 @@ fn spawnCompiler(
                 if (comp.emit == .h) comp.emit = null;
             } else if (std.mem.eql(u8, arg, "-fno-emit-implib")) {
                 if (comp.emit == .implib) comp.emit = null;
-            } else if (std.mem.eql(u8, arg, "-fno-emit-llvm-bc")) {
-                if (comp.emit == .llvm_bc) comp.emit = null;
-            } else if (std.mem.eql(u8, arg, "-fno-emit-llvm-ir")) {
-                if (comp.emit == .llvm_ir) comp.emit = null;
             }
             try argv.append(gpa, arg);
             args_r.toss(end);
@@ -2627,7 +2591,6 @@ const Compiler = struct {
         @"error-trace",
         panic,
         @"stack-trace",
-        llvm,
         @"spirv-val",
         gdb,
         lldb,
@@ -2682,7 +2645,7 @@ const Compiler = struct {
             const emit_path =
                 try std.Io.Dir.path.join(arena, &.{ emit_dir_path, emit_name });
             break :emit_path switch (comp.target.backend.?) {
-                .selfhosted, .llvm => emit_path,
+                .selfhosted => emit_path,
                 .cbe => try comp.compileC(update.src_dir, emit_path),
             };
         };
@@ -2708,275 +2671,6 @@ const Compiler = struct {
                 _ = environ_map.swapRemove("CLICOLOR_FORCE");
                 try environ_map.put("NO_COLOR", "1"); // affects output formatting
                 break :script .{ undefined, null, undefined };
-            },
-            .llvm => {
-                var emit_fr = emit_file.reader(io, &.{});
-                const actual = emit_fr.interface.readAllocAll(arena, @intCast(
-                    emit_fr.getSize() catch |err| switch (err) {
-                        error.Canceled => |e| return e,
-                        else => |e| return runner.fail(
-                            "unable to get size of {q}: {t}",
-                            .{ emit_path, e },
-                        ),
-                    },
-                )) catch |err| switch (switch (err) {
-                    error.OutOfMemory => |e| return e,
-                    error.EndOfStream => |e| e,
-                    error.ReadFailed => emit_fr.err.?,
-                }) {
-                    error.Canceled => |e| return e,
-                    else => |e| return runner.fail("unable to read {q}: {t}", .{ emit_path, e }),
-                };
-                const whitespace: Pattern = .{ .@"*" = &.{
-                    .{ .any = &.{
-                        .{ '\t', '\n' },
-                        .{ '\r', '\r' },
-                        .{ ' ', ' ' },
-                    } },
-                } };
-                const int: []const Pattern = &.{
-                    .{ .@"?" = &.{
-                        .{ .@"?" = &.{
-                            .{ .literal = "-" },
-                        } },
-                        .{ .literal = "0x" },
-                    } },
-                    .{ .@"+" = &.{
-                        .{ .any = &.{
-                            .{ '0', '9' },
-                        } },
-                    } },
-                };
-                const attr: []const Pattern = &.{
-                    .{ .@"+" = &.{
-                        .{ .@"|" = &.{ &.{
-                            .{ .none = &.{
-                                .{ '\t', '\n' },
-                                .{ '\r', '\r' },
-                                .{ ' ', ' ' },
-                                .{ '"', '"' },
-                                .{ '(', ')' },
-                                .{ ',', ',' },
-                            } },
-                        }, &.{
-                            .{ .literal = "\"" },
-                            .{ .@"*" = &.{
-                                .{ .none = &.{
-                                    .{ '\t', '\n' },
-                                    .{ '\r', '\r' },
-                                    .{ '"', '"' },
-                                } },
-                            } },
-                            .{ .literal = "\"" },
-                        } } },
-                    } },
-                    .{ .@"?" = &.{
-                        .{ .literal = "(" },
-                        .{ .@"*" = &.{
-                            .{ .none = &.{
-                                .{ '\t', '\n' },
-                                .{ '\r', '\r' },
-                                .{ '(', ')' },
-                            } },
-                        } },
-                        .{ .literal = ")" },
-                    } },
-                };
-                var id: Pattern.Compiled = try .init(gpa, &.{
-                    .{ .any = &.{
-                        .{ '$', '$' },
-                        .{ '-', '.' },
-                        .{ 'A', 'Z' },
-                        .{ '_', '_' },
-                        .{ 'a', 'z' },
-                    } },
-                    .{ .@"*" = &.{
-                        .{ .any = &.{
-                            .{ '$', '$' },
-                            .{ '-', '.' },
-                            .{ '0', '9' },
-                            .{ 'A', 'Z' },
-                            .{ '_', '_' },
-                            .{ 'a', 'z' },
-                        } },
-                    } },
-                });
-                defer id.deinit(gpa);
-                return update.checkPattern("LLVM IR", expected, actual, &.{
-                    .{ "\n", .anon, newline },
-                    // Match zero or more metadata attachments at the end of a line.
-                    .{ ", !...\n", .anon, @as([]const Pattern, &.{
-                        .{ .@"*" = @as([]const Pattern, &.{
-                            .{ .literal = "," },
-                            whitespace,
-                            .{ .literal = "!" },
-                            whitespace,
-                            .{ .any = &.{
-                                .{ 'A', 'Z' },
-                                .{ 'a', 'z' },
-                                .{ '-', '-' },
-                                .{ '$', '$' },
-                                .{ '.', '.' },
-                                .{ '_', '_' },
-                                .{ '\\', '\\' },
-                            } },
-                            .{ .@"*" = &.{
-                                .{ .any = &.{
-                                    .{ 'A', 'Z' },
-                                    .{ 'a', 'z' },
-                                    .{ '0', '9' },
-                                    .{ '-', '-' },
-                                    .{ '$', '$' },
-                                    .{ '.', '.' },
-                                    .{ '_', '_' },
-                                    .{ '\\', '\\' },
-                                } },
-                            } },
-                            whitespace,
-                            .{ .literal = "!" },
-                            whitespace,
-                        }) ++ int },
-                    }) ++ newline },
-                    // Match zero or more lines.
-                    .{ "...\n", .anon, &.{
-                        .{ .@"*" = @as([]const Pattern, &.{
-                            .{ .@"*" = &.{
-                                .{ .none = &.{
-                                    .{ '\n', '\n' },
-                                    .{ '\r', '\r' },
-                                } },
-                            } },
-                        }) ++ newline },
-                    } },
-                    // Match zero or more space separated attributes.
-                    .{ "... ", .anon, &.{
-                        .{ .@"*" = attr ++ @as([]const Pattern, &.{
-                            .{ .literal = " " },
-                        }) },
-                    } },
-                    // Match zero or more comma separated parameters or operands.
-                    .{ "..., ", .anon, &.{
-                        .{ .@"*" = attr ++ @as([]const Pattern, &.{
-                            .{ .@"*" = @as([]const Pattern, &.{
-                                .{ .literal = " " },
-                            }) ++ attr },
-                            .{ .literal = ", " },
-                        }) },
-                    } },
-                    // Match zero or more lines not starting with '}'.
-                    .{ "  ...\n", .anon, &.{
-                        .{ .@"*" = @as([]const Pattern, &.{
-                            .{ .@"?" = &.{
-                                .{ .none = &.{
-                                    .{ '\n', '\n' },
-                                    .{ '\r', '\r' },
-                                    .{ '}', '}' },
-                                } },
-                                .{ .@"*" = &.{
-                                    .{ .none = &.{
-                                        .{ '\n', '\n' },
-                                        .{ '\r', '\r' },
-                                    } },
-                                } },
-                            } },
-                        }) ++ newline },
-                    } },
-                    // Matches a constant integer.
-                    .{ "?", .anon, int },
-                    // Matches an integer type corresponding to Sig `isize/usize`.
-                    .{ "isize", .anon, &.{
-                        .{ .literal = "i" },
-                        .{ .@"|" = &.{ &.{
-                            .{ .literal = "16" },
-                        }, &.{
-                            .{ .literal = "24" },
-                        }, &.{
-                            .{ .literal = "32" },
-                        }, &.{
-                            .{ .literal = "64" },
-                        } } },
-                    } },
-
-                    // Matches literal `!`, escapes named syntax.
-                    .{ "!!", .anon, &.{
-                        .{ .literal = "!" },
-                    } },
-                    .{ "!", .{ .name = &id }, @as([]const Pattern, &.{
-                        .{ .literal = "!" },
-                        whitespace,
-                    }) ++ int },
-                    // Matches literal `#`, escapes named syntax.
-                    .{ "##", .anon, &.{
-                        .{ .literal = "#" },
-                    } },
-                    //    AttrGrpID ::= #[0-9]+
-                    .{ "#", .{ .name = &id }, &.{
-                        .{ .literal = "#" },
-                        .{ .@"+" = &.{
-                            .{ .any = &.{
-                                .{ '0', '9' },
-                            } },
-                        } },
-                    } },
-                    // Matches literal `#`, escapes named syntax.
-                    .{ "%%", .anon, &.{
-                        .{ .literal = "%" },
-                    } },
-                    //   LocalVar   ::= %\"[^\"]*\"
-                    //   LocalVar   ::= %[-a-zA-Z$._][-a-zA-Z$._0-9]*
-                    //   LocalVarID ::= %[0-9]+
-                    .{ "%", .{ .name = &id }, &.{
-                        .{ .literal = "%" },
-                        .{ .@"|" = &.{ &.{
-                            .{ .literal = "\"" },
-                            .{ .@"*" = &.{
-                                .{ .none = &.{
-                                    .{ '\"', '\"' },
-                                } },
-                            } },
-                            .{ .literal = "\"" },
-                        }, &.{
-                            .{ .any = &.{
-                                .{ '-', '-' },
-                                .{ 'a', 'z' },
-                                .{ 'A', 'Z' },
-                                .{ '$', '$' },
-                                .{ '.', '.' },
-                                .{ '_', '_' },
-                            } },
-                            .{ .@"*" = &.{
-                                .{ .any = &.{
-                                    .{ '-', '-' },
-                                    .{ 'a', 'z' },
-                                    .{ 'A', 'Z' },
-                                    .{ '$', '$' },
-                                    .{ '.', '.' },
-                                    .{ '_', '_' },
-                                    .{ '0', '9' },
-                                } },
-                            } },
-                        }, &.{
-                            .{ .@"+" = &.{
-                                .{ .any = &.{
-                                    .{ '0', '9' },
-                                } },
-                            } },
-                        } } },
-                    } },
-                    // Matches literal `^`, escapes named syntax.
-                    .{ "^^", .anon, &.{
-                        .{ .literal = "^" },
-                    } },
-                    //    SummaryID ::= ^[0-9]+
-                    .{ "^", .{ .name = &id }, &.{
-                        .{ .literal = "^" },
-                        .{ .@"+" = &.{
-                            .{ .any = &.{
-                                .{ '0', '9' },
-                            } },
-                        } },
-                    } },
-                }, .{});
             },
             .@"spirv-val" => {
                 if (expected.len == 0) {
@@ -3055,7 +2749,7 @@ const Compiler = struct {
         const need_cross_libc =
             target.os.tag == .linux and config.flags.link_libc and config.flags.link_mode == .dynamic;
         const use_executor = switch (check) {
-            .errors, .llvm => unreachable,
+            .errors => unreachable,
             .@"spirv-val" => false,
             .stdout,
             .exit,
@@ -3148,7 +2842,7 @@ const Compiler = struct {
 
         const result = std.process.run(gpa, io, .{
             .exe = exe: switch (check) {
-                .errors, .llvm => unreachable,
+                .errors => unreachable,
                 .stdout, .exit, .@"error-trace", .panic, .@"stack-trace" => if (use_executor)
                     .search
                 else
@@ -3218,7 +2912,7 @@ const Compiler = struct {
             .environ_map = &environ_map,
             .progress_node = run_prog_node,
             .inherit_files = switch (check) {
-                .errors, .llvm => unreachable,
+                .errors => unreachable,
                 .stdout, .exit, .gdb, .lldb, .@"spirv-val" => &.{},
                 .@"error-trace", .panic, .@"stack-trace" => &.{emit_file},
             },
@@ -3238,7 +2932,7 @@ const Compiler = struct {
             gpa.free(result.stderr);
         }
         switch (check) {
-            .errors, .llvm => unreachable,
+            .errors => unreachable,
             .@"spirv-val" => {
                 if (!result.term.eql(.{ .exited = 0 })) return update.fail(
                     try runner.eb_wip.printString("SPIR-V validation on {q} failed: {f}\n{s}{s}", .{

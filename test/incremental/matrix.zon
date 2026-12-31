@@ -4,7 +4,7 @@
     // or LLVM). We just have a couple here to make sure that it works.
     .{
         .cache_mode = .whole,
-        .backend = .llvm,
+        .backend = .selfhosted,
     },
     .{
         .cpu = .{ .x86_64 = .{} },
@@ -13,13 +13,6 @@
         .cache_mode = .incremental,
         .backend = .cbe,
         .link_libc = .lc,
-    },
-    .{
-        .cpu = .{ .x86_64 = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .none = .{} },
-        .cache_mode = .incremental,
-        .backend = .llvm,
     },
 
     .{

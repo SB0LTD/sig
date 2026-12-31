@@ -6,8 +6,6 @@ pub fn addCases(ctx: *LinkContext) void {
         const obj1 = case.addObject(.{
             .name = "obj1",
             .name_prefix = false,
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\int foo1 = 1;
             \\int foo2 = 2;
@@ -43,7 +41,7 @@ pub fn addCases(ctx: *LinkContext) void {
             "-s",
             "--symbols",
             "--filter=name ~ \"foo\"",
-        }, .{ .use_llvm = true });
+        }, .{});
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -89,7 +87,7 @@ pub fn addCases(ctx: *LinkContext) void {
             "-s",
             "--symbols",
             "--filter=name ~ \"threadlocal\" or name ~ \"tls\"",
-        }, .{ .use_llvm = true });
+        }, .{});
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -217,8 +215,6 @@ pub fn addCases(ctx: *LinkContext) void {
     if (ctx.includeTest("abs-symbol")) |case| {
         const abs = case.addObject(.{
             .name = "abs",
-            .use_llvm = true, // TODO: .globl not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.globl foo
             \\foo = 0xcafecafe
@@ -228,8 +224,6 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const abs_reloc = case.addObject(.{
             .name = "abs_reloc",
-            .use_llvm = true, // TODO: .globl not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.data
             \\.globl foo_copy
@@ -258,7 +252,7 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
 
-        if (!ctx.use_llvm) {
+        {
             const exe_reloc_err = case.addExecutable(.{
                 .name = "test-reloc-err",
                 .sig_source_bytes =
@@ -279,8 +273,6 @@ pub fn addCases(ctx: *LinkContext) void {
     if (ctx.includeTest("unwind")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\unsigned long long through_c(unsigned long long (*f)(void)) {
             \\    volatile char room[200];
@@ -321,8 +313,6 @@ pub fn addCases(ctx: *LinkContext) void {
     if (ctx.target.result.cpu.arch == .x86_64) if (ctx.includeTest("vector-registers")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true, // TODO: .globl not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.text
             \\.globl vectors_after_call
@@ -426,8 +416,6 @@ pub fn addCases(ctx: *LinkContext) void {
     if (ctx.includeTest("c-objects")) |case| {
         const first = case.addObject(.{
             .name = "first",
-            .use_llvm = true, // TODO: .globl not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.section .drectve,"yn"
             \\.ascii " /ALTERNATENAME:missing=fallback"
@@ -443,8 +431,6 @@ pub fn addCases(ctx: *LinkContext) void {
         });
         const second = case.addObject(.{
             .name = "second",
-            .use_llvm = true, // TODO: .globl not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.section .list$a,"dr"
             \\.p2align 2
@@ -456,8 +442,6 @@ pub fn addCases(ctx: *LinkContext) void {
         });
         const third = case.addObject(.{
             .name = "third",
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\__declspec(selectany) int shared = 3;
             \\int *third_shared(void) { return &shared; }
@@ -465,8 +449,6 @@ pub fn addCases(ctx: *LinkContext) void {
         });
         const fourth = case.addObject(.{
             .name = "fourth",
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\__declspec(selectany) int shared = 3;
             \\int *fourth_shared(void) { return &shared; }
@@ -498,8 +480,6 @@ pub fn addCases(ctx: *LinkContext) void {
     if (ctx.target.result.abi == .msvc) if (ctx.includeTest("c-threadlocal")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\__declspec(thread) int c_value = 5;
             \\int next_value(void) { c_value = c_value + 1; return c_value; }
@@ -531,7 +511,7 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     };
 
-    if (!ctx.use_lld) if (ctx.includeTest("definition-file")) |case| {
+    if (ctx.includeTest("definition-file")) |case| {
         const files = ctx.b.addWriteFiles();
         const lib = case.addLibrary(.dynamic, .{
             .name = "lib",
@@ -584,10 +564,10 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
-    // LLD does not take the option from an object file.
-    if (!ctx.use_lld) if (ctx.includeTest("delay-load")) |case| {
+    // An object file has the option.
+    if (ctx.includeTest("delay-load")) |case| {
         const lib = case.addLibrary(.dynamic, .{
             .name = "lib",
             .sig_source_bytes =
@@ -601,8 +581,6 @@ pub fn addCases(ctx: *LinkContext) void {
         });
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true, // TODO: sections not supported on self-hosted
-            .use_lld = true,
             .asm_source_bytes =
             \\.section .drectve,"yn"
             \\.ascii " /DELAYLOAD:delay-load-lib.dll"
@@ -655,14 +633,12 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
     // Equal functions are one in a program without debug information.
-    if (!ctx.use_lld) if (ctx.includeTest("identical-functions")) |case| {
+    if (ctx.includeTest("identical-functions")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true,
-            .use_lld = true,
             .strip = true,
             .c_source_bytes =
             \\int first(int x) { return x * 3 + 1; }
@@ -693,7 +669,7 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
     if (ctx.includeTest("uefi")) |case| {
         const image = case.addExecutable(.{
@@ -812,9 +788,6 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("explicit-extern-lib-name")) |case| {
-        // TODO: Lld.sig does not look at explicit inputs to resolve explicit extern lib names
-        if (ctx.use_llvm) return;
-
         const lib1 = case.addLibrary(.dynamic, .{
             .name = "lib1",
             .sig_source_bytes =
@@ -874,8 +847,6 @@ fn addMingwCases(ctx: *LinkContext) void {
     if (ctx.includeTest("ctor-dtor")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
-            .use_llvm = true,
-            .use_lld = true,
             .c_source_bytes =
             \\#include <stdlib.h>
             \\int foo;

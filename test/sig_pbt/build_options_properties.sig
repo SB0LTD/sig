@@ -157,13 +157,7 @@ fn generateBuildOptionsToBuffer(
     buf: *[BUILD_OPTIONS_BUF_SIZE]u8,
 ) ![]const u8 {
     // 1. Read option flags with defaults
-    const have_llvm = build_ctx.options.getValue("enable-llvm") != null or
-        build_ctx.options.getValue("static-llvm") != null;
     const skip_non_native = optBool(&build_ctx.options, "skip-non-native", false);
-    const llvm_has_m68k = if (have_llvm) optBool(&build_ctx.options, "llvm-has-m68k", false) else false;
-    const llvm_has_csky = if (have_llvm) optBool(&build_ctx.options, "llvm-has-csky", false) else false;
-    const llvm_has_arc = if (have_llvm) optBool(&build_ctx.options, "llvm-has-arc", false) else false;
-    const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
     const log_level = logLevel(build_ctx.options.getValue("log"));
@@ -209,11 +203,6 @@ fn generateBuildOptionsToBuffer(
     const result = std.fmt.bufPrint(buf,
         \\pub const mem_leak_frames: u32 = {d};
         \\pub const skip_non_native: bool = {s};
-        \\pub const have_llvm: bool = {s};
-        \\pub const llvm_has_m68k: bool = {s};
-        \\pub const llvm_has_csky: bool = {s};
-        \\pub const llvm_has_arc: bool = {s};
-        \\pub const llvm_has_xtensa: bool = {s};
         \\pub const debug_gpa: bool = {s};
         \\pub const version: [:0]const u8 = "{s}";
         \\pub const sig_version: [:0]const u8 = "{s}";
@@ -262,11 +251,6 @@ fn generateBuildOptionsToBuffer(
     , .{
         mem_leak_frames,
         boolStr(skip_non_native),
-        boolStr(have_llvm),
-        boolStr(llvm_has_m68k),
-        boolStr(llvm_has_csky),
-        boolStr(llvm_has_arc),
-        boolStr(llvm_has_xtensa),
         boolStr(debug_gpa),
         version,
         sig_version_str,
@@ -438,9 +422,7 @@ fn randomBuildContext(random: std.Random, ctx: *Build_Context) void {
 
     // Randomly set boolean -D flags
     const bool_flags = [_][]const u8{
-        "skip-non-native",    "enable-llvm",       "static-llvm",
-        "llvm-has-m68k",      "llvm-has-csky",     "llvm-has-arc",
-        "llvm-has-xtensa",    "debug-allocator",   "debug-extensions",
+        "skip-non-native",    "debug-allocator",   "debug-extensions",
         "log",                "link-snapshot",     "tracy",
         "tracy-callstack",    "tracy-allocation",  "value-tracing",
         "strip",
@@ -504,15 +486,10 @@ test "property: generated file contains all required constants with correct type
             var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
             const output = try generateBuildOptionsToBuffer(&ctx, version, &buf);
 
-            // All 22 required constants with their expected type annotations
+            // All 17 required constants with their expected type annotations
             const expected = [_][]const u8{
                 "pub const mem_leak_frames: u32",
                 "pub const skip_non_native: bool",
-                "pub const have_llvm: bool",
-                "pub const llvm_has_m68k: bool",
-                "pub const llvm_has_csky: bool",
-                "pub const llvm_has_arc: bool",
-                "pub const llvm_has_xtensa: bool",
                 "pub const debug_gpa: bool",
                 "pub const version: [:0]const u8",
                 "pub const sig_version: [:0]const u8",
@@ -579,17 +556,6 @@ test "property: flag values are correctly forwarded with defaults" {
             var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
             const output = try generateBuildOptionsToBuffer(&ctx, version, &buf);
 
-            // Determine expected have_llvm: true iff enable-llvm or static-llvm is present
-            const have_llvm_expected = ctx.options.getValue("enable-llvm") != null or
-                ctx.options.getValue("static-llvm") != null;
-
-            // Verify have_llvm
-            const have_llvm_actual = parseBoolConst(output, "have_llvm") orelse return error.CapacityExceeded;
-            if (have_llvm_actual != have_llvm_expected) {
-                std.debug.print("have_llvm mismatch: expected={}, actual={}\n", .{ have_llvm_expected, have_llvm_actual });
-                return error.CapacityExceeded;
-            }
-
             // Simple boolean flags: (option_key, output_const_name, default)
             const Flag = struct { key: []const u8, name: []const u8, default: bool };
             const simple_flags = [_]Flag{
@@ -611,26 +577,6 @@ test "property: flag values are correctly forwarded with defaults" {
                 };
                 if (actual != expected) {
                     std.debug.print("Flag mismatch: {s} expected={}, actual={}\n", .{ flag.name, expected, actual });
-                    return error.CapacityExceeded;
-                }
-            }
-
-            // LLVM sub-flags: when have_llvm is false, all must be false regardless of -D flags
-            const llvm_flags = [_]Flag{
-                .{ .key = "llvm-has-m68k", .name = "llvm_has_m68k", .default = false },
-                .{ .key = "llvm-has-csky", .name = "llvm_has_csky", .default = false },
-                .{ .key = "llvm-has-arc", .name = "llvm_has_arc", .default = false },
-                .{ .key = "llvm-has-xtensa", .name = "llvm_has_xtensa", .default = false },
-            };
-
-            for (llvm_flags) |flag| {
-                const expected = if (have_llvm_expected) optBool(&ctx.options, flag.key, flag.default) else false;
-                const actual = parseBoolConst(output, flag.name) orelse {
-                    std.debug.print("Missing llvm bool const: {s}\n", .{flag.name});
-                    return error.CapacityExceeded;
-                };
-                if (actual != expected) {
-                    std.debug.print("LLVM flag mismatch: {s} expected={}, actual={} (have_llvm={})\n", .{ flag.name, expected, actual, have_llvm_expected });
                     return error.CapacityExceeded;
                 }
             }
