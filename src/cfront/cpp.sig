@@ -672,6 +672,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .omit_frame_pointer = o.omit_frame_pointer,
             .unwind_tables = c.o.unwind_tables,
             .ubsan = o.ubsan,
+            .builtins = o.builtins,
             .tsan = o.tsan,
             .tls_model = if (o.tls_model) |k| switch (k) {
                 .@"local-exec" => .local_exec,
@@ -1149,6 +1150,45 @@ test "C++ to text: reports of what is undefined, ThreadSanitizer, coverage" {
     };
 }
 
+test "C++ to text: too small, null and askew for new, casts and the C library" {
+    const Want = struct { source: []const u8, reports: []const u8, level: []const u8 = "-O2", there: bool = true };
+    const head =
+        \\using n = decltype(sizeof 0);
+        \\inline void *operator new(n, void *p) noexcept { return p; }
+        \\extern "C" void *memcpy(void *, const void *, n);
+        \\struct a { int x; a(); }; struct b { int y; }; struct both : a, b { int z; both(); };
+        \\extern "C" char room[];
+        \\
+    ;
+    // Only the check in question is on, so its call is the only one there can be.
+    for ([_]struct { Want, []const u8 }{
+        .{ .{ .source = "a *f(void *p) { return new (p) a; }", .reports = "type_mismatch_v1", .level = "-O0" }, "null" },
+        .{ .{ .source = "a *f(void *p) { return new (p) a; }", .reports = "type_mismatch_v1", .level = "-O0" }, "alignment" },
+        .{ .{ .source = "a *f() { return new a; }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "null" },
+        .{ .{ .source = "void g(void *); void f() { char s[4]; g(new (s) both); }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "void g(void *); void f() { char s[12]; g(new (s) both); }", .reports = "type_mismatch_v1", .there = false }, "object-size" },
+        .{ .{ .source = "void g(void *); void f() { char s[4]; g(new (s) both); }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "object-size" },
+        .{ .{ .source = "int f() { static int s[2]; return *(int *)((char *)s + 6); }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "int f() { static int s[2]; return *(int *)((char *)s + 4); }", .reports = "type_mismatch_v1", .there = false }, "object-size" },
+        .{ .{ .source = "both *f(b *p) { return static_cast<both *>(p); }", .reports = "type_mismatch_v1", .level = "-O0" }, "alignment" },
+        // Null becomes null.
+        .{ .{ .source = "both *f(b *p) { return static_cast<both *>(p); }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "null" },
+        .{ .{ .source = "b *f(both *p) { return p; }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "alignment" },
+        .{ .{ .source = "int f() { static b s; return static_cast<both &>(s).z; }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "void f(char *p) { memcpy(room, p, 8); }", .reports = "nonnull_arg", .level = "-O0" }, "nonnull-attribute" },
+        .{ .{ .source = "void f(char *p, n k) { __builtin_memcpy(p, room, k); }", .reports = "nonnull_arg", .level = "-O0" }, "nonnull-attribute" },
+        .{ .{ .source = "void f(char *p) { memcpy(room, p, 0); }", .reports = "nonnull_arg", .level = "-O0", .there = false }, "nonnull-attribute" },
+    }) |x| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const al = arena.allocator();
+        const text = try testText(al, try std.fmt.allocPrint(al, "{s}{s}\n", .{ head, x[0].source }), "x86_64-linux-musl", &.{ x[0].level, "-S", try std.fmt.allocPrint(al, "-fsanitize={s}", .{x[1]}) });
+        std.testing.expect((std.mem.find(u8, text, x[0].reports) != null) == x[0].there) catch |err| {
+            std.debug.print("{s} {s}\n", .{ x[1], x[0].source });
+            return err;
+        };
+    }
+}
 test "C++ to text: functions that return twice, variables of a thread" {
     const source =
         \\extern "C" int setjmp(long *);

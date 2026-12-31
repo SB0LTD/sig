@@ -275,22 +275,47 @@ pub fn conversion(l: *Lower, node: Node.Index, x: Value, rf: Rep, rt: Rep, from:
     }
 }
 
-/// The arguments of a call whose function wants no null pointers there.
-pub fn arguments(l: *Lower, callee: Node.Index, fn_ty: aro.Type.Func, nodes: []const Node.Index, args: []const Lower.Arg) Error!void {
+/// Who is called with arguments that may have to be no null pointers.
+pub const Called = struct {
+    /// The function as the program names it, and its type.
+    callee: ?Node.Index = null,
+    params: []const aro.Type.Func.Param = &.{},
+    /// Its name if it is one of the C library.
+    name: ?[]const u8 = null,
+};
+/// The arguments of a call whose function wants no null pointers there. `args`: `Lower.Arg`s or
+/// `Value`s, maybe not of all `nodes`.
+pub fn arguments(l: *Lower, to: Called, nodes: []const Node.Index, args: anytype) Error!void {
     if (!checks.on(l, .nonnull_attribute)) return;
-    const all = if (l.tree.calledFunctionAttr(callee, .nonnull)) |x| x.attr else null;
-    for (nodes, args, 0..) |node, a, k| {
-        if (a.x != .v or !node.qt(l.tree).isPointer(l.comp)) continue;
+    const all = if (to.callee) |c| if (l.tree.calledFunctionAttr(c, .nonnull)) |x| x.attr else null else null;
+    const wants: ?checks.Wanted = if (to.name) |x| checks.wanted(x) else null;
+    for (nodes[0..args.len], args, 0..) |node, a, k| {
+        const x: Value = if (@TypeOf(a) == Lower.Arg) a.x else a;
+        if (x != .v or !node.qt(l.tree).isPointer(l.comp)) continue;
         var says: ?aro.Tree.TokenIndex = null;
-        if (all) |x| {
-            const list = x.args.nonnull;
-            if (list.len == 0 or std.mem.findScalar(u32, list, @intCast(k + 1)) != null) says = x.tok;
+        if (all) |y| {
+            const list = y.args.nonnull;
+            if (list.len == 0 or std.mem.findScalar(u32, list, @intCast(k + 1)) != null) says = y.tok;
         }
-        if (says == null and k < fn_ty.params.len) if (l.tree.attr_map.getAttribute(fn_ty.params[k].node, .nonnull)) |x| {
-            says = x.tok;
+        if (says == null and k < to.params.len) if (l.tree.attr_map.getAttribute(to.params[k].node, .nonnull)) |y| {
+            says = y.tok;
         };
         l.at_node = node;
-        try checks.argument(l, a.x.v, @intCast(k + 1), tokenPlace(l, says orelse continue));
+        const n: u32 = @intCast(k + 1);
+        if (says) |tok| {
+            try checks.argument(l, x.v, n, tokenPlace(l, tok), none);
+            continue;
+        }
+        const w = wants orelse continue;
+        if (!w.has(k)) continue;
+        const size: V = if (w.size) |s| blk: {
+            if (s >= nodes.len) continue;
+            if (l.intConst(nodes[s])) |c| if (c == 0) continue else break :blk none;
+            if (s >= args.len) continue;
+            const y: Value = if (@TypeOf(a) == Lower.Arg) args[s].x else args[s];
+            break :blk if (y == .v) y.v else continue;
+        } else none;
+        try checks.argument(l, x.v, n, .{}, size);
     }
 }
 /// `v` is about to be returned.

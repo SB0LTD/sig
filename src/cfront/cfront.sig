@@ -1087,6 +1087,28 @@ test "C to text: reports of what is undefined" {
         try testing.expect(std.mem.find(u8, traps, "__ubsan") == null);
     };
 }
+test "C to text: null for functions of the C library" {
+    const has = struct {
+        fn reports(source: []const u8, flag: []const u8) !bool {
+            var c: Case = try .init("x86_64-linux-musl");
+            defer c.deinit();
+            const all = try std.fmt.allocPrint(c.arena.allocator(), "typedef __SIZE_TYPE__ n; extern void *memcpy(void *, const void *, n); extern void *memset(void *, int, n); extern n strlen(const char *);\nchar b[80];\n{s}\n", .{source});
+            return std.mem.find(u8, try testCompile(&c, all, .c, &.{ "-O0", "-S", "-fsanitize=undefined", flag }), "nonnull_arg") != null;
+        }
+    }.reports;
+    const none = "-fno-omit-frame-pointer";
+    try testing.expect(try has("void f(char *p) { memcpy(p, b, 8); }", none));
+    try testing.expect(try has("void f(char *p) { memcpy(b, p, 80); }", none));
+    try testing.expect(try has("void f(char *p, n k) { memcpy(b, p, k); }", none));
+    try testing.expect(try has("void f(char *p) { memset(p, 0, 8); }", none));
+    try testing.expect(try has("n f(char *p) { return strlen(p); }", none));
+    try testing.expect(try has("void f(char *p) { __builtin_memcpy(p, b, 80); }", none));
+    // What has no bytes, what is there, another function, and other meanings of the names.
+    try testing.expect(!try has("void f(char *p) { memcpy(p, b, 0); }", none));
+    try testing.expect(!try has("char d[80]; void f(void) { memcpy(d, b, 8); memcpy(d, b, 80); }", none));
+    try testing.expect(!try has("n f(char *p) { return strlen(p); }", "-fno-builtin"));
+    try testing.expect(!try has("n strlen(const char *p) { return 0; } n f(char *p) { return strlen(p); }", none));
+}
 test "C to an object: sanitizers and coverage" {
     const source = "extern void *memcpy(void *, const void *, unsigned long); extern int out(int); int g; struct s { char c[40]; };\nint f(int *p, struct s *a, struct s *b) { *a = *b; memcpy(p, a, 8); if (*p == 7) g++; __atomic_fetch_add(&g, 1, 5); switch (*p) { case 1: return out(3); case 9: return 2; } return *p; }\n__attribute__((no_sanitize(\"thread\", \"coverage\"))) int h(int *p) { return *p; }\n";
     inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-macos-none", "aarch64-macos-none", "riscv64-linux-gnu", "loongarch64-linux-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {

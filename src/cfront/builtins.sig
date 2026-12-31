@@ -14,6 +14,7 @@ const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const ubsan = @import("ubsan.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -36,7 +37,7 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     if (eql(u8, name, "alloca") or eql(u8, name, "_alloca")) return (try own(l, node, x, "alloca")).?;
     if (starts(u8, name, "__") or starts(u8, name, "_Interlocked")) return l.no(node, name);
     // A function of the library that the program did not declare.
-    if (try simple(l, name, x.args)) |v| return v;
+    if (try simple(l, .{ .name = name }, x.args)) |v| return v;
     return external(l, name, name, x, x.args.len);
 }
 
@@ -47,11 +48,13 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
         return .{ .v = try l.allocate(n, 16) };
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
-    return simple(l, name, c.args);
+    const params: []const aro.Type.Func.Param = if (c.callee.qt(l.tree).get(l.comp, .pointer)) |p| if (p.child.get(l.comp, .func)) |f| f.params else &.{} else &.{};
+    return simple(l, .{ .name = name, .callee = c.callee, .params = params }, c.args);
 }
 
 /// Copies whose size is known and small.
-fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
+fn simple(l: *Lower, to: ubsan.Called, args: []const Node.Index) Error!?Value {
+    const name = to.name.?;
     if (args.len != 3) return null;
     const copy = eql(u8, name, "memcpy") or eql(u8, name, "memmove");
     if (!copy and !eql(u8, name, "memset")) return null;
@@ -62,6 +65,7 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
         if (!args[1].qt(l.tree).isPointer(l.comp)) return null;
         const d = (try l.expr(args[0])).v;
         const s = (try l.expr(args[1])).v;
+        try ubsan.arguments(l, to, args, &[_]Value{ .{ .v = d }, .{ .v = s } });
         // Everything is read before anything is written, so the two may overlap.
         // Of the places it is known only what `char` needs.
         try l.copy(.{ .p = d, .loose = 1 }, .{ .p = s, .loose = 1 }, @intCast(n));
@@ -69,6 +73,7 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
     }
     if ((l.intConst(args[1]) orelse return null) != 0 or !l.isPure(args[1])) return null;
     const d = (try l.expr(args[0])).v;
+    try ubsan.arguments(l, to, args, &[_]Value{.{ .v = d }});
     try l.clear(.{ .p = d, .loose = 1 }, @intCast(n));
     return .{ .v = d };
 }
@@ -81,6 +86,8 @@ fn external(l: *Lower, name: []const u8, to: []const u8, x: Node.BuiltinCall, co
         const qt = n.qt(l.tree);
         a.* = .{ .x = try l.expr(n), .qt = qt, .t = try l.abiType(qt), .named = i < fn_ty.params.len };
     }
+    const plain = std.mem.cutPrefix(u8, to, "__") orelse to;
+    try ubsan.arguments(l, .{ .name = std.mem.cutSuffix(u8, plain, "_chk") orelse plain }, x.args[0..count], args);
     return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind == .variadic, l.repOf(x.qt), try l.abiResult(x.qt), args, false, null);
 }
 
@@ -95,7 +102,7 @@ fn checked(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8, b
             const n: ?i64 = if (starts(u8, plain, "mem") and args.len == 3) l.intConst(args[2]) else null;
             if (n == null or n.? < 0 or n.? > size) return external(l, name, base, x, x.args.len);
         }
-        if (try simple(l, plain, args)) |v| return v;
+        if (try simple(l, .{ .name = plain }, args)) |v| return v;
         return external(l, name, plain, x, args.len);
     }
     if (ends(u8, plain, "printf")) return external(l, name, base, x, x.args.len);
@@ -491,7 +498,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
 
     if (is(name, &.{ "memcpy", "memmove", "memset", "memcpy_inline", "memset_inline" })) {
         const plain = if (starts(u8, name, "memset")) "memset" else if (starts(u8, name, "memcpy")) "memcpy" else "memmove";
-        if (try simple(l, plain, args)) |v| return if (l.repOf(qt) == .none) .none else v;
+        if (try simple(l, .{ .name = plain }, args)) |v| return if (l.repOf(qt) == .none) .none else v;
         if (plain.len != name.len) return try external(l, try std.fmt.allocPrint(l.arena, "__builtin_{s}", .{plain}), plain, x, args.len);
         return null;
     }

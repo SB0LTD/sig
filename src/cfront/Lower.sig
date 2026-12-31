@@ -1946,7 +1946,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
         }
     }
     l.at_node = node;
-    try ubsan.arguments(l, c.callee, fn_ty, c.args, args);
+    try ubsan.arguments(l, .{ .callee = c.callee, .params = fn_ty.params, .name = if (g) |x| if (l.m.o.builtins and !x.isDefined()) x.name else null else null }, c.args, args);
     const noreturn_ = if (g) |x| x.noreturn_ else false;
     // Without parameters in its declaration a function may be variadic: there the caller says how
     // many vector registers are in use, or on PowerPC whether any, or has room for its words. Elsewhere it is called as what it most likely is.
