@@ -1216,11 +1216,16 @@ pub const Build = struct {
                 if (ty.containerLayout(zcu) == .@"bitpack") {
                     return b.wholeInt(ty, off, out);
                 }
+                var used: u64 = 0;
                 for (0..ty.structFieldCount(zcu)) |i| {
                     if (ty.structFieldIsComptime(i, zcu)) continue;
-                    if (!b.flatten(ty.fieldType(i, zcu), off + ty.structFieldOffset(i, zcu), out)) return false;
+                    const field = ty.fieldType(i, zcu);
+                    if (!b.flatten(field, off + ty.structFieldOffset(i, zcu), out)) return false;
+                    if (field.hasRuntimeBits(zcu)) used += field.abiSize(zcu);
                 }
-                return true;
+                // What is between the fields of an extern struct goes along: somebody may hash or
+                // compare its bytes, and `std.mem.zeroes` promises zeros there.
+                return ty.containerLayout(zcu) != .@"extern" or used == ty.abiSize(zcu);
             },
             .@"union" => {
                 if (ty.containerLayout(zcu) == .@"bitpack") {

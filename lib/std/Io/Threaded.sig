@@ -7322,10 +7322,11 @@ fn fileHardLink(
             else
                 posix.AT.EMPTY_PATH;
 
-            return linkat(file.handle, "", new_dir.handle, new_sub_path_posix, flags) catch |err| switch (err) {
+            // Without the right to do it this way it says that the file is not there. The way below needs none.
+            if (linkat(file.handle, "", new_dir.handle, new_sub_path_posix, flags)) |_| return else |err| switch (err) {
                 error.FileNotFound => {},
                 else => |e| return e,
-            };
+            }
         },
         .netbsd, .openbsd => {},
     }
