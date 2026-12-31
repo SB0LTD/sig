@@ -5609,7 +5609,7 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                         } else {
                             const neg_zero_ra = try isel.allocVecReg();
                             defer isel.freeReg(neg_zero_ra);
-                            try isel.emit(.eor(res_ra.@"8b"(), res_ra.@"8b"(), .{ .register = neg_zero_ra.@"8b"() }));
+                            try isel.emit(.eor(res_ra.@"8b"(), src_mat.ra.@"8b"(), .{ .register = neg_zero_ra.@"8b"() }));
                             try isel.emit(.movi(neg_zero_ra.@"4h"(), 0b10000000, .{ .lsl = 8 }));
                         }
                         try src_mat.finish(isel);

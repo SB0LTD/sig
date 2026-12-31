@@ -15,7 +15,7 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_f2iz, "__aeabi_f2iz");
         symbol(&__aeabi_f2lz, "__aeabi_f2lz");
-        symbol(&__aeabi_fixsfti, "__fixsfti");
+        symbol(&__fixsfti, "__fixsfti");
     } else {
         symbol(&__fixsfsi, "__fixsfsi");
         symbol(&__fixsfdi, "__fixsfdi");
@@ -27,7 +27,7 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_d2iz, "__aeabi_d2iz");
         symbol(&__aeabi_d2lz, "__aeabi_d2lz");
-        symbol(&__aeabi_fixdfti, "__fixdfti");
+        symbol(&__fixdfti, "__fixdfti");
     } else {
         symbol(&__fixdfsi, "__fixdfsi");
         symbol(&__fixdfdi, "__fixdfdi");
@@ -121,27 +121,6 @@ pub fn i64_intFromFloat_f32(a: f32) i64 {
 fn __fixsfti(a: compiler_rt.f32.Abi) callconv(.c) i128 {
     return i128_intFromFloat_f32(compiler_rt.f32.fromAbi(a));
 }
-fn __aeabi_fixsfti(_: compiler_rt.f32.Abi) callconv(.naked) i128 {
-    switch (builtin.abi.float()) {
-        .soft => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ movs r1, r0
-            \\ mov r0, sp
-            \\ bl %[__fixsfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixsfti] "X" (&__fixsfti),
-        ),
-        else => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ mov r0, sp
-            \\ bl %[__fixsfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixsfti] "X" (&__fixsfti),
-        ),
-    }
-}
 pub fn i128_intFromFloat_f32(a: f32) i128 {
     return intFromFloat(i128, a);
 }
@@ -176,28 +155,6 @@ pub fn i64_intFromFloat_f64(a: f64) i64 {
 
 fn __fixdfti(a: compiler_rt.f64.Abi) callconv(.c) i128 {
     return i128_intFromFloat_f64(compiler_rt.f64.fromAbi(a));
-}
-fn __aeabi_fixdfti(_: compiler_rt.f64.Abi) callconv(.naked) i128 {
-    switch (builtin.abi.float()) {
-        .soft => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ movs r3, r1
-            \\ movs r2, r0
-            \\ mov r0, sp
-            \\ bl %[__fixdfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixdfti] "X" (&__fixdfti),
-        ),
-        else => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ mov r0, sp
-            \\ bl %[__fixdfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixdfti] "X" (&__fixdfti),
-        ),
-    }
 }
 pub fn i128_intFromFloat_f64(a: f64) i128 {
     return intFromFloat(i128, a);
@@ -284,7 +241,7 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_f2uiz, "__aeabi_f2uiz");
         symbol(&__aeabi_f2ulz, "__aeabi_f2ulz");
-        symbol(&__aeabi_fixunssfti, "__fixunssfti");
+        symbol(&__fixunssfti, "__fixunssfti");
     } else {
         symbol(&__fixunssfsi, "__fixunssfsi");
         symbol(&__fixunssfdi, "__fixunssfdi");
@@ -296,7 +253,7 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_d2uiz, "__aeabi_d2uiz");
         symbol(&__aeabi_d2ulz, "__aeabi_d2ulz");
-        symbol(&__aeabi_fixunsdfti, "__fixunsdfti");
+        symbol(&__fixunsdfti, "__fixunsdfti");
     } else {
         symbol(&__fixunsdfsi, "__fixunsdfsi");
         symbol(&__fixunsdfdi, "__fixunsdfdi");
@@ -390,27 +347,6 @@ pub fn u64_intFromFloat_f32(a: f32) u64 {
 fn __fixunssfti(a: compiler_rt.f32.Abi) callconv(.c) u128 {
     return u128_intFromFloat_f32(compiler_rt.f32.fromAbi(a));
 }
-fn __aeabi_fixunssfti(_: compiler_rt.f32.Abi) callconv(.naked) u128 {
-    switch (builtin.abi.float()) {
-        .soft => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ movs r1, r0
-            \\ mov r0, sp
-            \\ bl %[__fixunssfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixunssfti] "X" (&__fixunssfti),
-        ),
-        else => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ mov r0, sp
-            \\ bl %[__fixunssfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixunssfti] "X" (&__fixunssfti),
-        ),
-    }
-}
 pub fn u128_intFromFloat_f32(a: f32) u128 {
     return intFromFloat(u128, a);
 }
@@ -445,28 +381,6 @@ pub fn u64_intFromFloat_f64(a: f64) u64 {
 
 fn __fixunsdfti(a: compiler_rt.f64.Abi) callconv(.c) u128 {
     return u128_intFromFloat_f64(compiler_rt.f64.fromAbi(a));
-}
-fn __aeabi_fixunsdfti(_: compiler_rt.f64.Abi) callconv(.naked) u128 {
-    switch (builtin.abi.float()) {
-        .soft => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ movs r3, r1
-            \\ movs r2, r0
-            \\ mov r0, sp
-            \\ bl %[__fixunsdfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixunsdfti] "X" (&__fixunsdfti),
-        ),
-        else => asm volatile (
-            \\ push {r0-r4, lr}
-            \\ mov r0, sp
-            \\ bl %[__fixunsdfti]
-            \\ pop {r0-r4, pc}
-            :
-            : [__fixunsdfti] "X" (&__fixunsdfti),
-        ),
-    }
 }
 pub fn u128_intFromFloat_f64(a: f64) u128 {
     return intFromFloat(u128, a);
