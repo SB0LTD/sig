@@ -616,9 +616,17 @@ fn preprocessed(pp: *const cxx.pp.Preprocessor, w: *Io.Writer) Io.Writer.Error!v
     var glued = false;
     for (pp.out.slice()) |t| {
         if (t.kind == .eof) break;
+        if (t.kind == .pragma) {
+            // A line of its own; what follows says again where it is.
+            try w.print("\n#pragma {s}\n", .{pp.symbols.text(t.sym)});
+            path = "";
+            word = false;
+            glued = true;
+            continue;
+        }
         const spelled = if (t.sym == cxx.base.none) t.kind.punct() else pp.symbols.text(t.sym);
         const is_word = spelled.len != 0 and (std.ascii.isAlphanumeric(spelled[0]) or spelled[0] == '_' or spelled[0] == '"' or spelled[0] == '\'' or spelled[0] >= 0x80);
-        if (t.flags.bol) {
+        if (t.flags.bol or path.len == 0) {
             const at = pp.where(t.loc);
             if (!eql(u8, at.path, path) or at.line < line or at.line > line + 8) {
                 try w.print("\n# {d} \"", .{at.line});

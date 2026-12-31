@@ -237,7 +237,7 @@ pub fn defineSymbol(
                     old_decl = prev.node;
                 }
             },
-            .def, .constexpr => if (prev.kind == .def and isReplaceable(p, prev.node, node) and qt.eqlQualified(prev.qt, p.comp)) {
+            .def, .constexpr => if (prev.kind == .def and isReplaceable(p, prev.node) and qt.eqlQualified(prev.qt, p.comp)) {
                 old_decl = prev.node;
             } else if (!prev.qt.isInvalid()) {
                 if (qt.isInvalid()) return null;
@@ -265,8 +265,7 @@ pub fn defineSymbol(
 }
 
 /// `extern inline` with `gnu_inline` is only for inlining: the function itself may follow it.
-fn isReplaceable(p: *Parser, previous: Node.Index, new: Node.Index) bool {
-    if (new.get(&p.tree) != .function) return false;
+fn isReplaceable(p: *Parser, previous: Node.Index) bool {
     const f = switch (previous.get(&p.tree)) {
         .function => |f| f,
         else => return false,
