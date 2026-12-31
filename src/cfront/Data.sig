@@ -7,6 +7,7 @@ const Node = Tree.Node;
 const QualType = aro.QualType;
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const recipes = @import("recipes.sig");
 const Error = Module.Error;
 
 const Data = @This();
@@ -322,6 +323,7 @@ fn place(m: *Module, node: Node.Index) Error!?Address {
     }
 }
 fn named(m: *Module, g: *Module.Global) Error!?Address {
+    if (recipes.of(g) != null) return m.fail(g.tok, "'{s}' has no address: it is no function but instructions", .{g.name});
     try m.need(g);
     return .{ .name = if (g.weakref) |x| try m.linkName(x) else g.link, .off = 0 };
 }

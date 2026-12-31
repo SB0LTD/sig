@@ -12860,10 +12860,6 @@ vec_search_string_until_zero_cc(__vector unsigned int __a,
 #undef __ATTRS_ai
 
 #else
-
-#error "Use -fzvector to enable vector extensions"
-
-#else
 #error "vecintrin.h: the vector functions of z/Architecture are not supported yet"
 #endif
 

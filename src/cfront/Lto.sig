@@ -106,7 +106,7 @@ fn make(m: *Module, e: *const Entry) Error!?*const Inline.Fn {
     if (e.body.wish != .always and e.body.cost > whole.max_cost) return null;
     var s: ir.Scratch = .{ .mem = try Inline.memory(m, e.body.body.len * 160 + (1 << 16)) };
     const b = lto.decode(e.body.body, &s, .int(machine.word(m.arch)), e.pack.kinds) catch |err| switch (err) {
-        error.NoSpace => return null,
+        error.NoSpace, error.Unsupported => return null,
         error.Invalid => return wrong(m),
     };
     const n: u32 = @intCast(e.pack.symbols.len);

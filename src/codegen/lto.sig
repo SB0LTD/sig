@@ -120,7 +120,7 @@ fn decode(pt: Zcu.PerThread, arena: Allocator, p: *const lto.Packed, symbols: []
     var syms: std.ArrayList(Sym) = .empty;
     // The body's own number for each symbol of the package.
     const number = try s.fill(u32, symbols.len, none);
-    for (b.insts) |*i| {
+    for (@constCast(b.insts)) |*i| {
         if ((i.op != .call and i.op != .sym) or i.aux == none) continue;
         if (number[i.aux] == none) {
             number[i.aux] = @intCast(syms.items.len);
