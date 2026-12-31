@@ -1,4 +1,4 @@
-//! RISC-V, 64 and 32 bits, without LLVM, in every mode of optimization: the machine code of zpm's
+//! RISC-V, 64 and 32 bits, in every mode of optimization: the machine code of zpm's
 //! optimizer (`sig_opt`) and where its addresses go. The translation to the optimizer's form is
 //! ../opt.sig; inline assembly is asm.sig.
 
@@ -248,9 +248,9 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf) == null) return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
+    if (lf.cast(.elf) == null) return zcu.codegenFail(func.owner_nav, "RISC-V: {t} files are not supported", .{lf.tag});
     if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
-    if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {s} not supported", .{x});
+    if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     cx.func = &func;
     var out: Code = undefined;
@@ -260,7 +260,7 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
         try shell.wrap(zcu, mod, func.ty, &out);
         return out;
     }
-    return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: not supported: {s}", .{front.why});
+    return zcu.codegenFail(func.owner_nav, "RISC-V: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -1054,11 +1054,11 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf) == null) return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf) == null) return zcu.codegenFailType(lazy_sym.ty, "RISC-V: {t} files are not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "RISC-V: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "RISC-V: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.emit(lf, pt, atom_index, w);

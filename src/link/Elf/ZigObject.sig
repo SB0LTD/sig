@@ -2436,7 +2436,7 @@ const TlsTable = std.array_hash_map.Auto(Atom.Index, void);
 
 const x86_64 = struct {
     fn writeTrampolineCode(source_addr: i64, target_addr: i64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+        dev.check(.x86_64_backend);
         const disp = @as(i64, @intCast(target_addr)) - source_addr - 5;
         var bytes = [_]u8{
             0xe9, 0x00, 0x00, 0x00, 0x00, // jmp rel32
@@ -2450,7 +2450,7 @@ const x86_64 = struct {
 
 const riscv64 = struct {
     fn writeTrampolineCode(source_addr: i64, target_addr: i64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+        dev.check(.riscv64_backend);
         const util = @import("../riscv.sig");
         const disp: u32 = @bitCast(std.math.cast(i32, target_addr - source_addr) orelse return error.Overflow);
         const code = buf[0..8];

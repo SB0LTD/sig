@@ -132,12 +132,6 @@ pub fn finishPrelinkQueue(q: *Queue, comp: *Compilation) Io.Cancelable!void {
     prelink: {
         const lf = comp.bin_file orelse break :prelink;
         if (lf.post_prelink) break :prelink;
-        if (comp.zcu != null and comp.zcu.?.llvm_object != null) {
-            // Don't call `prelink` just yet. It will be the frontend's responsibility instead,
-            // after it sends the ZCU object emitted by LLVM as the final link input.
-            break :prelink;
-        }
-
         lf.prelink() catch |err| switch (err) {
             error.OutOfMemory => comp.link_diags.setAllocFailure(),
             error.AlreadyReported => {},
@@ -186,11 +180,6 @@ fn runLinkTasks(q: *Queue, comp: *Compilation) Io.Cancelable!void {
     prelink: {
         const lf = comp.bin_file orelse break :prelink;
         if (lf.post_prelink) break :prelink;
-        if (comp.zcu != null and comp.zcu.?.llvm_object != null) {
-            // Don't call `prelink` just yet. It will be the frontend's responsibility instead,
-            // after it sends the ZCU object emitted by LLVM as the final link input.
-            break :prelink;
-        }
         lf.prelink() catch |err| switch (err) {
             error.Canceled => |e| return e,
             error.OutOfMemory => comp.link_diags.setAllocFailure(),

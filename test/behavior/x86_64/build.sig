@@ -10,8 +10,6 @@ pub fn build(b: *std.Build) void {
     const compiler_rt_lib = b.addLibrary(.{
         .linkage = .static,
         .name = "compiler_rt",
-        .use_llvm = false,
-        .use_lld = false,
         .root_module = b.createModule(.{
             .root_source_file = b.addWriteFiles().add("compiler_rt.sig", ""),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64 }),
@@ -178,8 +176,6 @@ pub fn build(b: *std.Build) void {
             const test_exe = b.addTest(.{
                 .name = std.fs.path.stem(path),
                 .filters = test_filters,
-                .use_llvm = false,
-                .use_lld = false,
                 .root_module = test_mod,
                 .zig_lib_dir = b.path("lib"),
             });

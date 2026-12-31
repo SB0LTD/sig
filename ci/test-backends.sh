@@ -17,7 +17,7 @@ mkdir -p "$4"
 WORK="$(realpath "$4")"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-arguments=(-fno-llvm -fno-lld --Sig-lib-dir lib --stack 33554432)
+arguments=(--Sig-lib-dir lib --stack 33554432)
 if [[ "$TARGET" == native ]]; then
   c_target=x86_64-linux-musl
   [[ "$(uname -m)" == x86_64 ]] || c_target="$(uname -m)-linux-musl"

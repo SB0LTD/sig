@@ -27,9 +27,8 @@ pub fn syscall1(number: usize, arg1: usize) usize {
         // but the syntax is mandatory.
           [ret]
           // Next is the output constraint string. This feature is still
-          // considered unstable in Sig, and so LLVM/GCC documentation
+          // considered unstable in Sig, and so GCC documentation
           // must be used to understand the semantics.
-          // http://releases.llvm.org/10.0.0/docs/LangRef.html#inline-asm-constraint-string
           // https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html
           // In this example, the constraint string means "the result value of
           // this inline assembly instruction is whatever is in $rax".

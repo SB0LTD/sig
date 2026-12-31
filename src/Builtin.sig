@@ -12,7 +12,7 @@ error_tracing: bool,
 valgrind: bool,
 sanitize_thread: bool,
 fuzz: bool,
-/// Without LLVM: arrays of codegen/coverage.sig.
+/// Arrays of codegen/coverage.sig.
 coverage_counters: bool,
 coverage_guards: bool,
 pic: bool,
@@ -299,7 +299,7 @@ pub fn append(opts: @This(), gpa: Allocator, buffer: *std.ArrayList(u8)) Allocat
     if (opts.is_test) {
         try buffer.appendSlice(gpa,
             \\pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later
-            \\pub var fuzz_points: []const *const anyopaque = &.{}; // overwritten later, without LLVM
+            \\pub var fuzz_points: []const *const anyopaque = &.{}; // overwritten later
             \\
         );
     }

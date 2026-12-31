@@ -2007,7 +2007,8 @@ pub fn emit(
             .target = &mod.resolved_target.result,
             .allocator = gpa,
             .mir = mir,
-            .cc = fn_info.cc,
+            // As the code was written, also in a shell for another convention.
+            .cc = @import("../shell.sig").inside(&mod.resolved_target.result, fn_info.cc),
             .src_loc = zcu.navSrcLoc(nav),
         },
         .bin_file = lf,

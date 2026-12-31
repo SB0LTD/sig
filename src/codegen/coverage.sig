@@ -1,4 +1,4 @@
-//! Coverage for `-ffuzz` without LLVM: which parts of the program an input has reached.
+//! Coverage for `-ffuzz`: which parts of the program an input has reached.
 //!
 //! Every point of interest in the AIR (`Air.CoveragePoint`) has a number. The code there adds one to
 //! `fuzzer_pc_counters[number]`, an array of the fuzzer library. The number is decided when the

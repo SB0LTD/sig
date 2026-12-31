@@ -33,7 +33,6 @@ const std_test_switches = [_][]const u8{
     "skip-windows",
     "skip-darwin",
     "skip-linux",
-    "skip-llvm",
     "skip-libc",
     "link-snapshot-update",
 };

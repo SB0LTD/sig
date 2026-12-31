@@ -1,4 +1,4 @@
-//! `-flto` without LLVM: what the parts of one compilation tell each other.
+//! `-flto`: what the parts of one compilation tell each other.
 //!
 //! 1. Every C and C++ file is compiled once, only to see what others may copy (`.sig_lto`).
 //! 2. Sig's functions wait for that (`c`), and when all of them are known, C waits for those that are

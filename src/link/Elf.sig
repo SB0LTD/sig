@@ -235,7 +235,6 @@ pub fn createEmpty(
     const target = &comp.root_mod.resolved_target.result;
     assert(target.ofmt == .elf);
 
-    const use_llvm = comp.config.use_llvm;
     const opt_zcu = comp.zcu;
     const output_mode = comp.config.output_mode;
     const link_mode = comp.config.link_mode;
@@ -421,23 +420,21 @@ pub fn createEmpty(
     }
 
     if (opt_zcu) |zcu| {
-        if (!use_llvm) {
-            const index: File.Index = @intCast(try self.files.addOne(gpa));
-            self.files.set(index, .zig_object);
-            self.zig_object_index = index;
-            const zig_object = try arena.create(ZigObject);
-            self.zig_object = zig_object;
-            zig_object.* = .{
-                .index = index,
-                .basename = try arena.print("{s}.o", .{
-                    fs.path.stem(zcu.main_mod.root_src_path),
-                }),
-            };
-            try zig_object.init(self, .{
-                .symbol_count_hint = options.symbol_count_hint,
-                .program_code_size_hint = options.program_code_size_hint,
-            });
-        }
+        const index: File.Index = @intCast(try self.files.addOne(gpa));
+        self.files.set(index, .zig_object);
+        self.zig_object_index = index;
+        const zig_object = try arena.create(ZigObject);
+        self.zig_object = zig_object;
+        zig_object.* = .{
+            .index = index,
+            .basename = try arena.print("{s}.o", .{
+                fs.path.stem(zcu.main_mod.root_src_path),
+            }),
+        };
+        try zig_object.init(self, .{
+            .symbol_count_hint = options.symbol_count_hint,
+            .program_code_size_hint = options.program_code_size_hint,
+        });
     }
 
     return self;
@@ -4998,7 +4995,6 @@ test {
     _ = @import("Elf2/Options.sig");
 }
 
-const Lld = @import("Lld.sig");
 const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
 pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
@@ -5038,7 +5034,7 @@ const HashSection = synthetic_sections.HashSection;
 const LinkerDefined = @import("Elf/LinkerDefined.sig");
 const Zcu = @import("../Zcu.sig");
 const Object = @import("Elf/Object.sig");
-const Options = @import("Elf/Options.sig");
+pub const Options = @import("Elf/Options.sig");
 const InternPool = @import("../InternPool.sig");
 const PltSection = synthetic_sections.PltSection;
 const PltGotSection = synthetic_sections.PltGotSection;

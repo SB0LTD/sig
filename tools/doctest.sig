@@ -187,15 +187,6 @@ fn printOutput(
                 try build_args.appendSlice(arena, &[_][]const u8{ "-target", triple });
                 try shell_out.print("-target {s} ", .{triple});
             }
-            if (code.use_llvm) |use_llvm| {
-                if (use_llvm) {
-                    try build_args.append(arena, "-fllvm");
-                    try shell_out.print("-fllvm ", .{});
-                } else {
-                    try build_args.append(arena, "-fno-llvm");
-                    try shell_out.print("-fno-llvm ", .{});
-                }
-            }
             for (code.additional_options) |option| {
                 try build_args.append(arena, option);
                 try shell_out.print("{s} ", .{option});
@@ -340,15 +331,6 @@ fn printOutput(
                     },
                 }
             }
-            if (code.use_llvm) |use_llvm| {
-                if (use_llvm) {
-                    try test_args.append(arena, "-fllvm");
-                    try shell_out.print("-fllvm ", .{});
-                } else {
-                    try test_args.append(arena, "-fno-llvm");
-                    try shell_out.print("-fno-llvm ", .{});
-                }
-            }
 
             const result = run(arena, io, environ_map, tmp_dir_path, test_args.items) catch
                 fatal("test failed", .{});
@@ -406,15 +388,6 @@ fn printOutput(
                         try build_args.appendSlice(&[_][]const u8{"--test-no-exec"});
                         try shell_out.writeAll("--test-no-exec");
                     },
-                }
-            }
-            if (code.use_llvm) |use_llvm| {
-                if (use_llvm) {
-                    try build_args.append("-fllvm");
-                    try shell_out.print("-fllvm ", .{});
-                } else {
-                    try build_args.append("-fno-llvm");
-                    try shell_out.print("-fno-llvm ", .{});
                 }
             }
 
@@ -611,15 +584,6 @@ fn printOutput(
                 try build_args.appendSlice(arena, &[_][]const u8{ "-target", triple });
                 try shell_out.print("-target {s} ", .{triple});
             }
-            if (code.use_llvm) |use_llvm| {
-                if (use_llvm) {
-                    try build_args.append(arena, "-fllvm");
-                    try shell_out.print("-fllvm ", .{});
-                } else {
-                    try build_args.append(arena, "-fno-llvm");
-                    try shell_out.print("-fno-llvm ", .{});
-                }
-            }
             for (code.additional_options) |option| {
                 try build_args.append(arena, option);
                 try shell_out.print("{s} ", .{option});
@@ -689,15 +653,6 @@ fn printOutput(
             if (code.target_str) |triple| {
                 try test_args.appendSlice(arena, &[_][]const u8{ "-target", triple });
                 try shell_out.print("-target {s} ", .{triple});
-            }
-            if (code.use_llvm) |use_llvm| {
-                if (use_llvm) {
-                    try test_args.append(arena, "-fllvm");
-                    try shell_out.print("-fllvm ", .{});
-                } else {
-                    try test_args.append(arena, "-fno-llvm");
-                    try shell_out.print("-fno-llvm ", .{});
-                }
             }
             if (code.link_mode) |link_mode| {
                 switch (link_mode) {
@@ -1052,7 +1007,6 @@ const Code = struct {
     no_fmt: bool,
     just_check_syntax: bool,
     additional_options: []const []const u8,
-    use_llvm: ?bool,
 
     const Id = union(enum) {
         @"test",
@@ -1123,7 +1077,6 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
     var link_libc = false;
     var hide_source = false;
     var disable_cache = false;
-    var use_llvm: ?bool = null;
     var no_fmt = false;
 
     while (it.next()) |prefixed_line| {
@@ -1140,10 +1093,6 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
             try additional_options.append(arena, line["additional_option=".len..]);
         } else if (mem.startsWith(u8, line, "target=")) {
             target_str = line["target=".len..];
-        } else if (mem.eql(u8, line, "llvm=true")) {
-            use_llvm = true;
-        } else if (mem.eql(u8, line, "llvm=false")) {
-            use_llvm = false;
         } else if (mem.eql(u8, line, "link_libc")) {
             link_libc = true;
         } else if (mem.eql(u8, line, "hide_source")) {
@@ -1169,7 +1118,6 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
         .disable_cache = disable_cache,
         .no_fmt = no_fmt,
         .just_check_syntax = just_check_syntax,
-        .use_llvm = use_llvm,
     };
 }
 

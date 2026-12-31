@@ -3,6 +3,7 @@
 
   python3 tools/sig_sync/test_integrate.py
 """
+import fnmatch
 import json
 import os
 import shutil
@@ -132,6 +133,72 @@ class Case(unittest.TestCase):
         self.commit({"src/a.zig": None}, "delete")
         self.assertIn("deleted upstream, changed in Sig", self.run_tool(code=4))
         self.assertEqual(self.read("src/a.sig"), SIG)
+
+    def delete_on_purpose(self, *patterns):
+        self.git("checkout", "-q", "sig")
+        self.commit({"tools/sig_sync/deleted_paths.txt": "# not part of Sig\n\n" + "".join(p + "\n" for p in patterns)}, "deleted")
+        self.git("checkout", "-q", "upstream")
+
+    def test_deleted_paths_stay_deleted(self):
+        self.commit({"src/llvm/a.zig": "one\n", "src/llvm.zig": "one\n", "src/zig_llvm.cpp": "one\n"}, "before Sig")
+        self.git("checkout", "-q", "sig")
+        self.commit({MANIFEST: json.dumps({"last_integrated_commit": self.git("rev-parse", "upstream"), "last_integration_timestamp": 1})}, "at")
+        self.delete_on_purpose("src/llvm/", "src/llvm.sig", "src/zig_llvm*")
+        self.commit({"src/llvm/a.zig": "two\n", "src/llvm.zig": "two\n", "src/zig_llvm.cpp": "two\n", "src/other.zig": "// zig 2\n"}, "change")
+        self.commit({"src/llvm/b/new.zig": "new\n", "src/zig_llvm-ar.cpp": "new\n", "src/llvmish.zig": "new\n"}, "add")
+        self.git("mv", "src/llvm/a.zig", "src/llvm/c.zig")
+        self.git("commit", "-q", "-m", "rename below")
+        self.commit({"src/llvm.zig": None}, "delete")
+        out = self.run_tool()
+        for path in ("src/llvm/a.sig", "src/llvm.sig", "src/zig_llvm.cpp", "src/llvm/b/new.sig", "src/zig_llvm-ar.cpp", "src/llvm/c.sig"):
+            self.assertIn("stays deleted: " + path, out)
+        files = self.git("ls-files", "src").split("\n")
+        self.assertEqual(sorted(files), ["src/a.sig", "src/llvmish.sig", "src/other.sig"])
+        self.assertEqual(self.read("src/other.sig"), "// sig 2\n")
+        self.assertEqual(self.at(), self.git("rev-parse", "upstream"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_file_moved_to_a_deleted_path_is_gone(self):
+        self.delete_on_purpose("src/llvm/")
+        os.mkdir(os.path.join(self.dir, "src", "llvm"))
+        self.git("mv", "src/other.zig", "src/llvm/other.zig")
+        self.git("commit", "-q", "-m", "move")
+        self.assertIn("stays deleted: src/llvm/other.sig, moved from src/other.sig", self.run_tool())
+        self.assertEqual(self.git("ls-files", "src"), "src/a.sig")
+
+    def test_changed_file_moved_to_a_deleted_path_is_a_conflict(self):
+        self.delete_on_purpose("src/llvm/")
+        os.mkdir(os.path.join(self.dir, "src", "llvm"))
+        self.git("mv", "src/a.zig", "src/llvm/a.zig")
+        self.git("commit", "-q", "-m", "move")
+        self.assertIn("src/a.sig: deleted upstream, changed in Sig", self.run_tool(code=4))
+        self.assertEqual(self.read("src/a.sig"), SIG)
+
+    def test_file_moved_out_of_a_deleted_path_stops(self):
+        self.commit({"src/llvm/a.zig": "one\ntwo\nthree\n"}, "before Sig")
+        self.git("checkout", "-q", "sig")
+        self.commit({MANIFEST: json.dumps({"last_integrated_commit": self.git("rev-parse", "upstream"), "last_integration_timestamp": 1})}, "at")
+        self.delete_on_purpose("src/llvm/")
+        self.git("mv", "src/llvm/a.zig", "src/shared.zig")
+        self.git("commit", "-q", "-m", "move")
+        self.assertIn("src/shared.sig: moved from src/llvm/a.sig, which Sig deleted", self.run_tool(code=4))
+        self.assertEqual(self.git("ls-files", "src").split("\n"), ["src/a.sig", "src/other.sig"])
+
+    def test_deleted_path_that_is_back_is_merged(self):
+        self.delete_on_purpose("src/other.sig")
+        self.commit({"src/other.zig": "// zig 2\n"}, "change")
+        self.run_tool()
+        self.assertEqual(self.read("src/other.sig"), "// sig 2\n")
+
+    def test_the_list_names_nothing_that_is_in_the_tree(self):
+        root = os.path.dirname(os.path.dirname(HERE))
+        tracked = subprocess.run(["git", "ls-files"], cwd=root, check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split("\n")
+        with open(os.path.join(HERE, "deleted_paths.txt"), encoding="utf-8") as f:
+            patterns = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        self.assertTrue(patterns)
+        for pattern in patterns:
+            pattern += "*" if pattern.endswith("/") else ""
+            self.assertEqual([path for path in tracked if fnmatch.fnmatchcase(path, pattern)], [], pattern)
 
     def test_readme_shows_the_position(self):
         self.git("checkout", "-q", "sig")

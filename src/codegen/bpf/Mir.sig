@@ -57,7 +57,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
 pub fn refused(gpa: std.mem.Allocator, fqn: []const u8, why: []const u8) std.mem.Allocator.Error!Mir {
     const code = try gpa.dupe(u64, &.{ call_word, exit_word });
     errdefer gpa.free(code);
-    const name = try std.fmt.allocPrintSentinel(gpa, "{s} (not supported for BPF without LLVM: {s})", .{ fqn, why }, 0);
+    const name = try std.fmt.allocPrintSentinel(gpa, "{s} (not supported for BPF: {s})", .{ fqn, why }, 0);
     errdefer gpa.free(name);
     // Behind an '@' the linker looks for a version.
     std.mem.replaceScalar(u8, name, '@', '_');
@@ -75,7 +75,7 @@ pub fn emit(
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const elf = lf.cast(.elf2) orelse
-        return zcu.codegenFail(zcu.funcInfo(func_index).owner_nav, "BPF without LLVM needs the new ELF linker", .{});
+        return zcu.codegenFail(zcu.funcInfo(func_index).owner_nav, "BPF needs the new ELF linker", .{});
     const start = w.end;
     const big = zcu.comp.getTarget().cpu.arch.endian() == .big;
     for (mir.code) |x| if (big) try w.writeAll(&bigEndian(x)) else try w.writeInt(u64, x, .little);

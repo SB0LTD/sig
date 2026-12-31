@@ -24,8 +24,6 @@ const js = struct {
         // The HTML which will populate the <tbody> of the decl table.
         decl_table_html_ptr: [*]const u8,
         decl_table_html_len: usize,
-        /// Whether the LLVM backend was used. If not, LLVM-specific statistics are hidden.
-        use_llvm: bool,
     ) void;
     extern "time_report" fn updateRunTest(
         /// The index of the step.
@@ -58,9 +56,6 @@ pub fn compileResultMessage(msg_bytes: []u8) error{ OutOfMemory, WriteFailed }!v
     const hdr: *const abi.CompileResult = @ptrCast(msg_bytes[0..@sizeOf(abi.CompileResult)]);
     if (hdr.step_idx >= step_list.*.len) @panic("malformed CompileResult message");
     var trailing = msg_bytes[@sizeOf(abi.CompileResult)..];
-
-    const llvm_pass_timings = trailing[0..hdr.llvm_pass_timings_len];
-    trailing = trailing[hdr.llvm_pass_timings_len..];
 
     const FileTimeReport = struct {
         name: []const u8,
@@ -147,9 +142,7 @@ pub fn compileResultMessage(msg_bytes: []u8) error{ OutOfMemory, WriteFailed }!v
         \\<span slot="cpu-time-link">{[cpu_time_link]f}</span>
         \\<span slot="real-time-files">{[real_time_files]f}</span>
         \\<span slot="real-time-decls">{[real_time_decls]f}</span>
-        \\<span slot="real-time-llvm-emit">{[real_time_llvm_emit]f}</span>
         \\<span slot="real-time-link-flush">{[real_time_link_flush]f}</span>
-        \\<pre slot="llvm-pass-timings"><code>{[llvm_pass_timings]f}</code></pre>
         \\
     , .{
         .step_name = fmtEscapeHtml(step_list.*[hdr.step_idx].name),
@@ -166,10 +159,7 @@ pub fn compileResultMessage(msg_bytes: []u8) error{ OutOfMemory, WriteFailed }!v
         .cpu_time_link = std.Io.Duration{ .nanoseconds = stats.cpu_ns_link },
         .real_time_files = std.Io.Duration{ .nanoseconds = stats.real_ns_files },
         .real_time_decls = std.Io.Duration{ .nanoseconds = stats.real_ns_decls },
-        .real_time_llvm_emit = std.Io.Duration{ .nanoseconds = stats.real_ns_llvm_emit },
         .real_time_link_flush = std.Io.Duration{ .nanoseconds = stats.real_ns_link_flush },
-
-        .llvm_pass_timings = fmtEscapeHtml(llvm_pass_timings),
     });
     defer gpa.free(inner_html);
 
@@ -241,7 +231,6 @@ pub fn compileResultMessage(msg_bytes: []u8) error{ OutOfMemory, WriteFailed }!v
         file_table_html.written().len,
         decl_table_html.written().ptr,
         decl_table_html.written().len,
-        hdr.flags.use_llvm,
     );
 }
 

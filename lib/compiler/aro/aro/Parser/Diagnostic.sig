@@ -1179,7 +1179,7 @@ pub const unsupported_convention: Diagnostic = .{
 };
 
 pub const bpf_attribute: Diagnostic = .{
-    .fmt = "attribute '{s}' is not supported without Clang, and the program would not do what it says",
+    .fmt = "attribute '{s}' is not supported, and the program would not do what it says",
     .kind = .@"error",
 };
 

@@ -5,17 +5,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Cache = std.Build.Cache;
-const build_options = @import("build_options");
 
 const Compilation = @import("../Compilation.sig");
 const archive = @import("../link/archive.sig");
 
-/// Whether to write the files directly. `SIG_LIBC_STUBS=sig` asks for it in a compiler that also
-/// has LLVM.
+/// Whether to write the files directly.
 pub fn direct(comp: *const Compilation) bool {
-    if (!archive.have) return false;
-    if (!build_options.have_llvm or !comp.config.use_lib_llvm) return true;
-    return std.mem.eql(u8, comp.environ_map.get("SIG_LIBC_STUBS") orelse "", "sig");
+    _ = comp;
+    return archive.have;
 }
 
 /// Whether the shared objects can be made in one way or the other.
@@ -72,7 +69,7 @@ pub fn build(
     const target = comp.getTarget();
 
     const flags = elfFlags(target) orelse {
-        comp.lockAndSetMiscFailure(misc_task, "stub libraries for {t} need a compiler built with LLVM", .{target.cpu.arch});
+        comp.lockAndSetMiscFailure(misc_task, "stub libraries for {t} are not supported", .{target.cpu.arch});
         return error.AlreadyReported;
     };
 

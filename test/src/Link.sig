@@ -3,8 +3,6 @@ step: *Step,
 optimize: std.builtin.Optimize,
 target: std.Build.ResolvedTarget,
 target_desc: []const u8,
-use_llvm: bool,
-use_lld: bool,
 use_new_linker: bool,
 link_libc: bool,
 test_filters: []const []const u8,
@@ -45,8 +43,6 @@ pub const Case = struct {
             .linkage = linkage,
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         lib.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -60,8 +56,6 @@ pub const Case = struct {
         const exe = self.ctx.b.addExecutable(.{
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         exe.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -85,8 +79,6 @@ pub const Case = struct {
         const obj = self.ctx.b.addObject(.{
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         obj.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -104,8 +96,6 @@ pub const Case = struct {
         const run_step = Step.Run.create(ctx.b, ctx.b.fmt("link {s}-{s} {s}", .{ self.prefix, name, ctx.target_desc }));
         run_step.addArgs(&.{ ctx.b.graph.zig_exe, "build-exe", "-target" });
         run_step.addArg(ctx.target.query.zigTriple(ctx.b.allocator) catch @panic("OOM"));
-        run_step.addArg(if (ctx.use_llvm) "-fllvm" else "-fno-llvm");
-        run_step.addArg(if (ctx.use_lld) "-flld" else "-fno-lld");
         run_step.addArg(if (ctx.use_new_linker) "-fnew-linker" else "-fno-new-linker");
         if (ctx.link_libc) run_step.addArg("-lc");
         run_step.addArg("--zig-lib-dir");
@@ -167,8 +157,6 @@ pub const Case = struct {
         os: bool = false,
         abi: bool = false,
         optimize: bool = false,
-        use_llvm: bool = false,
-        use_lld: bool = false,
         use_new_linker: bool = false,
         link_libc: bool = false,
     };
@@ -238,10 +226,6 @@ pub const Case = struct {
             try w.print("{t}", .{ctx.target.result.abi});
         if (try snapshotNameInner(w, scope.optimize, &sep))
             try w.print("{t}", .{ctx.optimize});
-        if (try snapshotNameInner(w, scope.use_llvm, &sep))
-            try w.writeAll(if (ctx.use_llvm) "llvm" else "no-llvm");
-        if (try snapshotNameInner(w, scope.use_lld, &sep))
-            try w.writeAll(if (ctx.use_lld) "lld" else "no-lld");
         if (try snapshotNameInner(w, scope.use_new_linker, &sep))
             try w.writeAll(if (ctx.use_new_linker) "new-linker" else "no-new-linker");
         if (try snapshotNameInner(w, scope.link_libc, &sep))
@@ -329,8 +313,6 @@ const OverlayOptions = struct {
     sig_source_file: ?std.Build.LazyPath = null,
     pic: ?bool = null,
     strip: ?bool = null,
-    use_llvm: ?bool = null,
-    use_lld: ?bool = null,
     use_new_linker: ?bool = null,
 };
 

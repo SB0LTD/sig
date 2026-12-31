@@ -661,11 +661,9 @@ fn buildClientWasm(ws: *WebServer, arena: Allocator, optimize: std.builtin.Optim
 pub fn updateTimeReportCompile(ws: *WebServer, opts: struct {
     compile_step: Configuration.Step.Index,
 
-    use_llvm: bool,
     stats: abi.time_report.CompileResult.Stats,
     ns_total: u64,
 
-    llvm_pass_timings_len: u32,
     files_len: u32,
     decls_len: u32,
 
@@ -695,12 +693,8 @@ pub fn updateTimeReportCompile(ws: *WebServer, opts: struct {
     const out_header: *align(1) abi.time_report.CompileResult = @ptrCast(buf[0..@sizeOf(abi.time_report.CompileResult)]);
     out_header.* = .{
         .step_idx = step_idx,
-        .flags = .{
-            .use_llvm = opts.use_llvm,
-        },
         .stats = opts.stats,
         .ns_total = opts.ns_total,
-        .llvm_pass_timings_len = opts.llvm_pass_timings_len,
         .files_len = opts.files_len,
         .decls_len = opts.decls_len,
     };

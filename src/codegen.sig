@@ -34,7 +34,7 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
         .stage2_arm => .arm_backend,
         .stage2_bpf => .bpf_backend,
         .stage2_c => .c_backend,
-        .stage2_llvm => .llvm_backend,
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_loongarch => .loongarch_backend,
         .stage2_powerpc => .powerpc_backend,
         .stage2_riscv64 => .riscv64_backend,
@@ -59,7 +59,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .stage2_arm => @import("codegen/arm/CodeGen.sig"),
         .stage2_bpf => @import("codegen/bpf.sig"),
         .stage2_c => @import("codegen/c.sig"),
-        .stage2_llvm => @import("codegen/llvm.sig"),
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_loongarch => loongarch,
         .stage2_powerpc => @import("codegen/powerpc.sig"),
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.sig"),
@@ -81,16 +81,14 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
     const zcu = pt.zcu;
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
     if (zcu.comp.config.legalize_all) {
-        if (zcu.comp.config.use_llvm) return &Air.Legalize.all_features;
         // 32-bit LoongArch computes floats in the library, whatever else is asked for.
         if (target.cpu.arch != .loongarch32) return &Air.Legalize.all_features_own;
     }
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         // No code is generated, see `Config.resolve`.
         .other => return null,
-        inline .stage2_llvm,
-        .stage2_c,
+        inline .stage2_c,
         .stage2_wasm,
         .stage2_x86_64,
         .stage2_aarch64,
@@ -119,7 +117,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
 pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const zcu = pt.zcu;
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
-    return switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    return switch (std.sig.compilerBackend(target)) {
         else => true,
         .stage2_aarch64 => false,
         .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
@@ -173,7 +171,7 @@ pub const AnyMir = union {
 
     pub fn deinit(mir: *AnyMir, zcu: *const Zcu) void {
         const gpa = zcu.gpa;
-        const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);
+        const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result);
         switch (backend) {
             else => unreachable,
             inline .stage2_aarch64,
@@ -213,7 +211,7 @@ pub fn generateFunction(
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const target = &zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result;
-    switch (std.sig.compilerBackend(target, false)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_aarch64,
         .stage2_arm,
@@ -266,7 +264,7 @@ pub fn emitFunction(
     tracy_trace.addText(zcu.intern_pool.getNav(func.owner_nav).fqn.toSlice(&zcu.intern_pool));
     tracy_trace.addTextFmt("func_ip_index={d}", .{func_index});
 
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_aarch64,
         .stage2_arm,
@@ -302,7 +300,7 @@ pub fn generateLazyFunction(
         &zcu.fileByIndex(inst_index.resolveFile(&zcu.intern_pool)).mod.?.resolved_target.result
     else
         zcu.getTarget();
-    switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
+    switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         inline .stage2_arm, .stage2_avr, .stage2_loongarch, .stage2_m68k, .stage2_mips, .stage2_powerpc, .stage2_sparc64, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));

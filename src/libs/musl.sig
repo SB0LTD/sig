@@ -189,8 +189,6 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
                 .link_mode = .dynamic,
                 .resolved_target = comp.root_mod.resolved_target,
                 .is_test = false,
-                .use_clang = comp.config.c_frontend == .clang,
-                .use_lld = comp.config.use_lld,
                 .have_zcu = false,
                 .emit_bin = true,
                 .root_optimize_mode = optimize_mode,

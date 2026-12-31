@@ -20,7 +20,7 @@ bytes() { od -An -v -tx1 -j"$2" -N"$3" "$1" | tr -d ' \n'; }
 for arch in bpfel bpfeb; do
   for cpu in v1 v2 v3 v4; do
     out="$TMP/$arch-$cpu.o"
-    "$SIG" build-obj -target "$arch-freestanding" -mcpu "$cpu" -OReleaseSmall ${BPF_SIG_FLAGS:--fno-llvm} \
+    "$SIG" build-obj -target "$arch-freestanding" -mcpu "$cpu" -OReleaseSmall ${BPF_SIG_FLAGS:-} \
       --Sig-lib-dir "$ROOT/lib" --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" \
       -femit-bin="$out" "$ROOT/test/bpf_kernel_probe.sig"
     test "$(bytes "$out" 0 4)" = 7f454c46
@@ -48,7 +48,7 @@ for arch in bpfel bpfeb; do
     fi
     # The same in C, by the compiler's own front end.
     out="$TMP/$arch-$cpu-c.o"
-    "$SIG" build-obj -target "$arch-freestanding" -mcpu "$cpu" -OReleaseSmall ${BPF_SIG_FLAGS:--fno-llvm} \
+    "$SIG" build-obj -target "$arch-freestanding" -mcpu "$cpu" -OReleaseSmall ${BPF_SIG_FLAGS:-} \
       --Sig-lib-dir "$ROOT/lib" --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" \
       -femit-bin="$out" "$ROOT/test/bpf_kernel_probe.c"
     test "$(bytes "$out" 0 4)" = 7f454c46

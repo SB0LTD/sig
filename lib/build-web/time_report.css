@@ -25,9 +25,6 @@ details.section > summary {
 details.section > :not(summary) {
   margin-left: 2em;
 }
-:host > details.no-llvm .llvm-only {
-  display: none;
-}
 @media (prefers-color-scheme: dark) {
   :host > details {
     background: #222;

@@ -116,10 +116,17 @@ pub const vector_features: *const Air.Legalize.Features = features: {
         .scalarize_reduce,
         .scalarize_reduce_optimized,
         .scalarize_mul_add,
+        .scalarize_add_safe,
+        .scalarize_sub_safe,
     }) |x| set.remove(x);
+    // The optimizer knows the check and the call by themselves.
+    set.insert(.expand_add_safe);
+    set.insert(.expand_sub_safe);
     const final = set;
     break :features &final;
 };
+
+const checks: Air.Legalize.Features = .initMany(&.{ .expand_add_safe, .expand_sub_safe });
 
 const all_features: Air.Legalize.Features = .initMany(&.{
     .expand_loop_switch_br,
@@ -285,7 +292,9 @@ pub fn generate(
         const jumps = front.mustJump(whole);
         if (!keepsVectors(zcu, func.owner_nav)) {
             if (!jumps) break :air whole;
-            if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &checks);
+            if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
             return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         }
         if (try opt.generate(pt, func_index, whole)) |mir| return mir;
@@ -295,7 +304,7 @@ pub fn generate(
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
         if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
-            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
+            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;
     };
 

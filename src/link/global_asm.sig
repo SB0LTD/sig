@@ -1,5 +1,5 @@
 //! Assembly outside of functions, for the linkers that take object files: all of it becomes one
-//! more object file of the program. (LLVM assembles it itself, `C.sig` prints it, `Sb0.sig` has
+//! more object file of the program. (`C.sig` prints it, `Sb0.sig` has
 //! its own way.)
 
 const std = @import("std");
@@ -16,7 +16,6 @@ pub fn add(base: *link.File, arena: Allocator) link.Error!void {
     const io = comp.io;
     const diags = &comp.link_diags;
     const zcu = comp.zcu orelse return;
-    if (zcu.llvm_object != null) return;
     switch (base.tag) {
         .elf, .elf2, .coff, .macho, .macho2, .wasm => {},
         else => return,
@@ -41,13 +40,13 @@ pub fn add(base: *link.File, arena: Allocator) link.Error!void {
         .coff => comp.config.output_mode != .Obj,
         else => false,
     };
-    if (!can) return diags.fail("this output cannot have assembly outside of functions without LLVM", .{});
+    if (!can) return diags.fail("this output cannot have assembly outside of functions", .{});
     if (comptime !assembler.have) {
-        return diags.fail("assembly outside of functions needs a compiler built with zpm's assembler, or LLVM", .{});
+        return diags.fail("assembly outside of functions needs a compiler built with zpm's assembler", .{});
     } else {
         const std_target = &comp.root_mod.resolved_target.result;
         const target = assembler.targetOf(std_target) orelse
-            return diags.fail("there is no assembler for {t} without LLVM", .{std_target.cpu.arch});
+            return diags.fail("there is no assembler for {t}", .{std_target.cpu.arch});
         // Without this a linker may think that the stack has to be executable.
         if (std_target.ofmt == .elf) try text.appendSlice(gpa, ".section .note.GNU-stack,\"\",%progbits\n");
 

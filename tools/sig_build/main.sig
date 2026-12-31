@@ -1596,7 +1596,7 @@ test "cpu models are checked against the target architecture" {
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("x86_64", "apple_m1"));
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("riscv64", "x86_64_v2"));
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86_64_v9"));
-    // The LLVM spelling parses as model "x86" minus features "64" and "v3".
+    // The spelling of C compilers parses as model "x86" minus features "64" and "v3".
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86-64-v3"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("x86_64", "x86_64_v3+sve2"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("aarch64", "apple_m1+avx2"));
@@ -2122,11 +2122,6 @@ pub fn generateBuildOptions(
     const content = sig_fmt.bufPrint(&buf,
         \\pub const mem_leak_frames: u32 = {d};
         \\pub const skip_non_native: bool = {s};
-        \\pub const have_llvm: bool = false;
-        \\pub const llvm_has_m68k: bool = false;
-        \\pub const llvm_has_csky: bool = false;
-        \\pub const llvm_has_arc: bool = false;
-        \\pub const llvm_has_xtensa: bool = false;
         \\pub const debug_gpa: bool = {s};
         \\pub const version: [:0]const u8 = "{s}";
         \\pub const sig_version: [:0]const u8 = "{s}";
@@ -3682,7 +3677,7 @@ fn inProcessFailResult(result: *compile.Compilation_Result, msg: []const u8) voi
 ///
 /// This step resolves the version string from build.sig constants and
 /// delegates to `generateBuildOptions`, which already handles:
-/// - Including all fields from stage1/config.sig.in
+/// - Including all fields the compiler reads (src/**, `@import("build_options")`)
 /// - Including the sig_version field
 /// - Writing to cache_dir/build_options.sig using a stack buffer
 ///
@@ -3710,7 +3705,7 @@ pub fn generateConfig(ctx: *Step_Context) SigError!void {
     };
 
     // ── 7.1, 7.2, 7.4, 7.5: Delegate to generateBuildOptions ──────────
-    // generateBuildOptions includes all config.sig.in fields + sig_version,
+    // generateBuildOptions includes all fields the compiler reads + sig_version,
     // and writes to <cache_dir>/build_options.sig using a stack buffer.
     generateBuildOptions(build_ctx, version_str, cache_dir, io) catch |err| {
         printMsg(io, "config: build_options.sig generation failed", .{});

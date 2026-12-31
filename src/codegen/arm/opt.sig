@@ -1,4 +1,4 @@
-//! 32-bit ARM without LLVM, in every mode of optimization, as A32 (ARMv6 and later), Thumb-2
+//! 32-bit ARM, in every mode of optimization, as A32 (ARMv6 and later), Thumb-2
 //! (ARMv7 and later, microcontrollers too) or the Thumb of ARMv6-M and ARMv8-M baseline: zpm's optimizer (`sig_opt`) makes the machine code.
 //! The translation to its form is ../opt.sig; here is what depends on the processor: ARM's
 //! calling conventions, how symbols are reached, inline assembly. There is no other way of

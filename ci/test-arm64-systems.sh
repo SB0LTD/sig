@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The language tests and test/arm64_systems.sig for ARM64 Linux, Windows and macOS, built without LLVM
-# and LLD, with the optimizer and without it.
+# The language tests and test/arm64_systems.sig for ARM64 Linux, Windows and macOS,
+# with the optimizer and without it.
 #   test-arm64-systems.sh build SIG DEST   on any machine; tests of SYSTEM go to DEST/SYSTEM
 #   test-arm64-systems.sh run DIR          on an ARM64 machine of that system
 set -euo pipefail
@@ -42,7 +42,7 @@ one() {
   [[ $test != behavior ]] || strip=(-fstrip)
   mkdir -p "$DEST/$system"
   SIG_OPTIMIZER="$optimizer" "$SIG" test "test/$test.sig" --test-no-exec -target "aarch64-$system" "-O$mode" \
-    -fno-llvm -fno-lld ${strip[@]+"${strip[@]}"} --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
+    ${strip[@]+"${strip[@]}"} --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
     echo "$system $name does not compile:" >&2
     rm -f "$file"
     grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2

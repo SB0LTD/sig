@@ -40,7 +40,6 @@ pub const WindowsSdk = @import("sig/WindowsSdk.sig");
 pub const LibCDirs = @import("sig/LibCDirs.sig");
 pub const PkgConfig = @import("sig/PkgConfig.sig");
 pub const target = @import("sig/target.sig");
-pub const llvm = @import("sig/llvm.sig");
 pub const Cabir = @import("sig/Cabir.sig");
 
 pub const parser_generated_oracle = @import("sig/parser_generated_oracle.sig");
@@ -2154,8 +2153,7 @@ pub fn buildExeSubprocess(
     };
 }
 
-pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBackend {
-    if (use_llvm) return .stage2_llvm;
+pub fn compilerBackend(t: *const std.Target) std.lang.CompilerBackend {
     if (t.ofmt == .c) return .stage2_c;
     return switch (t.cpu.arch) {
         .aarch64, .aarch64be => .stage2_aarch64,
@@ -2222,6 +2220,5 @@ test {
     _ = target;
     _ = c_translation;
     _ = Cabir;
-    _ = llvm;
     _ = @import("sig/parser_fuzz.sig");
 }

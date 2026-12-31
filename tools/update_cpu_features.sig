@@ -1,3 +1,7 @@
+//! A maintainer's tool: it rewrites lib/std/Target/*.sig from the processor descriptions in a
+//! checkout of LLVM and needs the program llvm-tblgen from there. Building or using Sig needs
+//! neither. The names and features that it takes over are kept in the repository.
+
 const builtin = @import("builtin");
 const spirv_spec = @import("spirv_spec");
 

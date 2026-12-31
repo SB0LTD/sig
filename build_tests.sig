@@ -30,7 +30,6 @@ pub fn build(b: *std.Build) void {
         .skip_windows = skip(b, "windows"),
         .skip_darwin = skip(b, "darwin"),
         .skip_linux = skip(b, "linux"),
-        .skip_llvm = skip(b, "llvm"),
         .skip_libc = skip(b, "libc"),
         .max_rss = 0,
     });

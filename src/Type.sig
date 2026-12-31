@@ -1170,7 +1170,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                     .soft => vec.len * elem_ty.abiSize(zcu),
                 },
                 .stage2_c, .stage2_wasm => vec.len * elem_ty.abiSize(zcu),
-                // Without LLVM: elements as in an array.
+                // Elements as in an array.
                 .stage2_x86_64,
                 .stage2_aarch64,
                 .stage2_riscv64,

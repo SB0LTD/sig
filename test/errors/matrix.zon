@@ -1,7 +1,7 @@
 .{
     .{
         .cache_mode = .whole,
-        .backend = .llvm,
+        .backend = .selfhosted,
     },
     .{
         .cpu = .{ .x86_64 = .{} },

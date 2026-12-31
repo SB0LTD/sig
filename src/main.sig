@@ -41,6 +41,7 @@ test {
     _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
+    _ = @import("triple.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
     _ = @import("cfront/Btf.sig");
@@ -359,13 +360,8 @@ fn mainArgs(
         .dlltool, .ranlib, .lib, .ar => {
             dev.check(.ar_command);
             const own_ar = @import("ar.sig");
-            // SIG_AR=llvm chooses LLVM's tools in a compiler that still has them.
-            if (own_ar.have) {
-                const choice = environ_map.get("SIG_AR") orelse "";
-                if (!build_options.have_llvm or !mem.eql(u8, choice, "llvm"))
-                    return process.exit(try own_ar.main(arena, io, environ_map, args[1..]));
-            }
-            return process.exit(try llvmArMain(arena, args));
+            if (!own_ar.have) fatal("`sig {s}` unavailable: compiler built without zpm's archive library", .{cmd});
+            return process.exit(try own_ar.main(arena, io, environ_map, args[1..]));
         },
         .build => {
             return cmdBuild(gpa, arena, io, cmd_args, environ_map);
@@ -383,7 +379,7 @@ fn mainArgs(
             });
         },
         .clang, .@"-cc1", .@"-cc1as" => {
-            dev.check(.clang_command);
+            dev.check(.cc_command);
             return process.exit(try clangOrQueries(arena, io, environ_map, args));
         },
         .@"lld-link" => {
@@ -392,8 +388,7 @@ fn mainArgs(
             return process.exit(try @import("link/Coff/Driver.sig").main(gpa, io, environ_map, args[2..]));
         },
         .@"ld.lld", .@"wasm-ld" => {
-            dev.check(.lld_linker);
-            return process.exit(try lldMain(arena, args, true));
+            fatal("`sig {s}` unavailable: LLD is no longer part of Sig; link with `sig cc`, `sig build-exe` or `sig build-lib`", .{cmd});
         },
         .cc => {
             dev.check(.cc_command);
@@ -578,12 +573,11 @@ const compile_usage =
     \\                       .dylib    Mach-O (macOS) dynamic library
     \\                         .tbd    (macOS) text-based dylib definition
     \\                           .s    Target-specific assembly source code
-    \\                           .S    Assembly with C preprocessor (requires LLVM extensions)
-    \\                           .c    C source code (requires LLVM extensions)
-    \\        .cxx .cc .C .cpp .c++    C++ source code (requires LLVM extensions)
-    \\                           .m    Objective-C source code (requires LLVM extensions)
-    \\                          .mm    Objective-C++ source code (requires LLVM extensions)
-    \\                          .bc    LLVM IR Module (requires LLVM extensions)
+    \\                           .S    Assembly with C preprocessor
+    \\                           .c    C source code
+    \\        .cxx .cc .C .cpp .c++    C++ source code
+    \\                           .m    Objective-C source code
+    \\                          .mm    Objective-C++ source code
     \\
     \\General Options:
     \\  -h, --help                Print this help and exit
@@ -595,10 +589,6 @@ const compile_usage =
     \\  -fno-emit-bin             Do not output machine code
     \\  -femit-asm[=path]         Output .s (assembly code)
     \\  -fno-emit-asm             (default) Do not output .s (assembly code)
-    \\  -femit-llvm-ir[=path]     Produce a .ll file with optimized LLVM IR (requires LLVM extensions)
-    \\  -fno-emit-llvm-ir         (default) Do not produce a .ll file with optimized LLVM IR
-    \\  -femit-llvm-bc[=path]     Produce an optimized LLVM module as a .bc file (requires LLVM extensions)
-    \\  -fno-emit-llvm-bc         (default) Do not produce an optimized LLVM module as a .bc file
     \\  -femit-cabir[=path]       Produce a .cabir file. (experimental)
     \\  -fno-emit-cabir           (default) Do not produce a .cabir file.
     \\  -femit-h[=path]           Generate a C header file (.h)
@@ -625,12 +615,10 @@ const compile_usage =
     \\  --libc [file]                    Provide a file which specifies libc paths
     \\  -x [language]                    Treat subsequent input files as having type <language>
     \\  --error-limit [num]              Set the maximum amount of distinct error values
-    \\  -fllvm, -flibllvm, -fclang       Use LLVM or Clang (only in a compiler that was built with them)
-    \\  -fno-llvm, -fno-libllvm,
-    \\  -fno-clang                       (default) Sig's own code generators and C/C++ compiler
+    \\  -fno-llvm, -fno-lld, -fno-clang  Accepted without effect: LLVM, LLD and Clang are not part of Sig
     \\  -fPIE                            Force-enable Position Independent Executable
     \\  -fno-PIE                         Force-disable Position Independent Executable
-    \\  -flto                            Force-enable Link Time Optimization (requires LLVM extensions)
+    \\  -flto                            Force-enable Link Time Optimization
     \\  -fno-lto                         Force-disable Link Time Optimization
     \\  -fdll-export-fns                 Mark exported functions as DLL exports (Windows)
     \\  -fno-dll-export-fns              Force-disable marking exported functions as DLL exports
@@ -656,8 +644,6 @@ const compile_usage =
     \\    c                       C source code
     \\    coff                    Common Object File Format (Windows)
     \\    elf                     Executable and Linking Format
-    \\    llvmir                  LLVM text intermediate representation
-    \\    llvmbc                  LLVM binary intermediate representation
     \\    macho                   macOS relocatables
     \\    plan9                   Plan 9 from Bell Labs object format
     \\    spirv                   Standard, Portable Intermediate Representation V (SPIR-V)
@@ -750,8 +736,6 @@ const compile_usage =
     \\  --force_undefined [name]       Specify the symbol must be defined for the link to succeed
     \\  -fsoname[=name]                Override the default SONAME value
     \\  -fno-soname                    Disable emitting a SONAME
-    \\  -flld                          Use LLD as the linker (only in a compiler that was built with it)
-    \\  -fno-lld                       Prevent using LLD as the linker
     \\  -fcompiler-rt                  Always include compiler-rt symbols in output
     \\  -fno-compiler-rt               Prevent including compiler-rt symbols in output
     \\  -fubsan-rt                     Always include ubsan-rt symbols in the output
@@ -876,7 +860,6 @@ const compile_usage =
     \\  --test-execve                  Runs the test binary with execve if available instead of as a child process
     \\
     \\Debug Options (Zig Compiler Development):
-    \\  -fopt-bisect-limit=[limit]   Only run [limit] first LLVM optimization passes
     \\  -fstack-report               Print stack size diagnostics
     \\  -flegalize-all               Force-enable all codegen legalizations for testing
     \\  --debug-log [scope]          Enable printing debug/info log messages for scope
@@ -1067,8 +1050,6 @@ fn buildOutputType(
     var show_builtin = false;
     var emit_bin: EmitBin = .yes_default_path;
     var emit_asm: Emit = .no;
-    var emit_llvm_ir: Emit = .no;
-    var emit_llvm_bc: Emit = .no;
     var emit_cabir: Emit = .no;
     var emit_docs: Emit = .no;
     var emit_implib: Emit = .yes_default_path;
@@ -1087,7 +1068,7 @@ fn buildOutputType(
     var linker_allow_undefined_version: bool = false;
     var linker_enable_new_dtags: ?bool = null;
     var disable_c_depfile = false;
-    var linker_sort_section: ?link.File.Lld.Elf.SortSection = null;
+    var linker_sort_section: ?link.File.Elf.Options.SortSection = null;
     var icf: ?Compilation.Config.Icf = null;
     var linker_gc_sections: ?bool = null;
     var linker_compress_debug_sections: ?std.sig.CompressDebugSections = null;
@@ -1106,7 +1087,6 @@ fn buildOutputType(
     var linker_print_map: bool = false;
     var linker_nmagic: bool = false;
     var linker_fatal_warnings: bool = false;
-    var llvm_opt_bisect_limit: c_int = -1;
     var linker_z_nocopyreloc = false;
     var linker_z_nodelete = false;
     var linker_z_notext = false;
@@ -1144,7 +1124,7 @@ fn buildOutputType(
     var enable_link_snapshots: bool = false;
     var debug_compiler_runtime_libs: ?std.lang.Optimize = null;
     var install_name: ?[]const u8 = null;
-    var hash_style: link.File.Lld.Elf.HashStyle = .both;
+    var hash_style: link.File.Elf.Options.HashStyle = .both;
     var entitlements: ?[]const u8 = null;
     var pagezero_size: ?u64 = null;
     var lib_search_strategy: link.UnresolvedInput.SearchStrategy = .paths_first;
@@ -1212,9 +1192,7 @@ fn buildOutputType(
             .resolved_target = undefined,
             .have_zcu = false,
             // Populated just before the call to `createModule`.
-            .emit_llvm_ir = undefined,
             // Populated just before the call to `createModule`.
-            .emit_llvm_bc = undefined,
             // Populated just before the call to `createModule`.
             .emit_bin = undefined,
             // Populated just before the call to `createModule`.
@@ -1711,26 +1689,23 @@ fn buildOutputType(
                         mod_opts.allow_deprecated = true;
                     } else if (mem.eql(u8, arg, "-fno-allow-deprecated")) {
                         mod_opts.allow_deprecated = false;
-                    } else if (mem.eql(u8, arg, "-fllvm")) {
-                        create_module.opts.use_llvm = true;
-                    } else if (mem.eql(u8, arg, "-fno-llvm")) {
-                        create_module.opts.use_llvm = false;
-                    } else if (mem.eql(u8, arg, "-flibllvm")) {
-                        create_module.opts.use_lib_llvm = true;
-                    } else if (mem.eql(u8, arg, "-fno-libllvm")) {
-                        create_module.opts.use_lib_llvm = false;
+                    } else if (mem.eql(u8, arg, "-fllvm") or mem.eql(u8, arg, "-flibllvm") or
+                        mem.startsWith(u8, arg, "-femit-llvm-") or mem.startsWith(u8, arg, "-fopt-bisect-limit="))
+                    {
+                        fatal("{s}: LLVM is no longer part of Sig, which has code generators of its own", .{arg});
                     } else if (mem.eql(u8, arg, "-flld")) {
-                        create_module.opts.use_lld = true;
-                    } else if (mem.eql(u8, arg, "-fno-lld")) {
-                        create_module.opts.use_lld = false;
+                        fatal("-flld: LLD is no longer part of Sig, which has linkers of its own", .{});
+                    } else if (mem.eql(u8, arg, "-fclang")) {
+                        fatal("-fclang: Clang is no longer part of Sig, which has a C and C++ compiler of its own", .{});
+                    } else if (mem.eql(u8, arg, "-fno-llvm") or mem.eql(u8, arg, "-fno-libllvm") or
+                        mem.eql(u8, arg, "-fno-lld") or mem.eql(u8, arg, "-fno-clang") or
+                        mem.eql(u8, arg, "-fno-emit-llvm-ir") or mem.eql(u8, arg, "-fno-emit-llvm-bc"))
+                    {
+                        // There is nothing else.
                     } else if (mem.eql(u8, arg, "-fnew-linker")) {
                         create_module.opts.use_new_linker = true;
                     } else if (mem.eql(u8, arg, "-fno-new-linker")) {
                         create_module.opts.use_new_linker = false;
-                    } else if (mem.eql(u8, arg, "-fclang")) {
-                        create_module.opts.use_clang = true;
-                    } else if (mem.eql(u8, arg, "-fno-clang")) {
-                        create_module.opts.use_clang = false;
                     } else if (mem.eql(u8, arg, "-fsanitize-coverage-trace-pc-guard")) {
                         create_module.opts.san_cov_trace_pc_guard = true;
                     } else if (mem.eql(u8, arg, "-fno-sanitize-coverage-trace-pc-guard")) {
@@ -1774,18 +1749,6 @@ fn buildOutputType(
                         emit_asm = .{ .yes = rest };
                     } else if (mem.eql(u8, arg, "-fno-emit-asm")) {
                         emit_asm = .no;
-                    } else if (mem.eql(u8, arg, "-femit-llvm-ir")) {
-                        emit_llvm_ir = .yes_default_path;
-                    } else if (mem.cutPrefix(u8, arg, "-femit-llvm-ir=")) |rest| {
-                        emit_llvm_ir = .{ .yes = rest };
-                    } else if (mem.eql(u8, arg, "-fno-emit-llvm-ir")) {
-                        emit_llvm_ir = .no;
-                    } else if (mem.eql(u8, arg, "-femit-llvm-bc")) {
-                        emit_llvm_bc = .yes_default_path;
-                    } else if (mem.cutPrefix(u8, arg, "-femit-llvm-bc=")) |rest| {
-                        emit_llvm_bc = .{ .yes = rest };
-                    } else if (mem.eql(u8, arg, "-fno-emit-llvm-bc")) {
-                        emit_llvm_bc = .no;
                     } else if (mem.eql(u8, arg, "-femit-cabir")) {
                         emit_cabir = .yes_default_path;
                     } else if (mem.cutPrefix(u8, arg, "-femit-cabir=")) |rest| {
@@ -1846,9 +1809,6 @@ fn buildOutputType(
                         mod_opts.no_builtin = false;
                     } else if (mem.eql(u8, arg, "-fno-builtin")) {
                         mod_opts.no_builtin = true;
-                    } else if (mem.cutPrefix(u8, arg, "-fopt-bisect-limit=")) |next_arg| {
-                        llvm_opt_bisect_limit = std.fmt.parseInt(c_int, next_arg, 0) catch |err|
-                            fatal("unable to parse {q}: {t}", .{ arg, err });
                     } else if (mem.cutPrefix(u8, arg, "-fpatchable-function-entry=")) |num| {
                         mod_opts.patchable_function_entry = std.fmt.parseUnsigned(u16, num, 10) catch |err| {
                             fatal("unable to parse patchable-function-entry count {q}: {t}", .{ num, err });
@@ -2129,7 +2089,6 @@ fn buildOutputType(
             var preprocessor_args: std.ArrayList([]const u8) = .empty;
             var linker_args: std.ArrayList([]const u8) = .empty;
             var it = ClangArgIterator.init(arena, all_args);
-            var emit_llvm = false;
             var needed = false;
             var must_link = false;
             var file_ext: ?Compilation.FileExt = null;
@@ -2159,7 +2118,7 @@ fn buildOutputType(
                         c_out_mode = .version; // --version
                         disable_c_depfile = true;
                     },
-                    .emit_llvm => emit_llvm = true,
+                    .emit_llvm => fatal("{s}: LLVM is no longer part of Sig", .{it.only_arg}),
                     .x => {
                         const lang = mem.sliceTo(it.only_arg, 0);
                         if (mem.eql(u8, lang, "none")) {
@@ -2926,7 +2885,7 @@ fn buildOutputType(
                     warn("-m option is ignored; emulation is derived from target", .{});
                 } else if (mem.eql(u8, arg, "--sort-section")) {
                     const arg1 = linker_args_it.nextOrFatal();
-                    linker_sort_section = stringToEnum(link.File.Lld.Elf.SortSection, arg1) orelse {
+                    linker_sort_section = stringToEnum(link.File.Elf.Options.SortSection, arg1) orelse {
                         fatal("expected [name|alignment] after --sort-section, found {q}", .{arg1});
                     };
                 } else if (mem.eql(u8, arg, "--allow-shlib-undefined") or
@@ -2992,7 +2951,7 @@ fn buildOutputType(
                     } else if (mem.eql(u8, z_arg, "nocopyreloc")) {
                         linker_z_nocopyreloc = true;
                     } else if (mem.eql(u8, z_arg, "noexecstack")) {
-                        // noexecstack is the default when linking with LLD
+                        // noexecstack is the default
                     } else if (mem.eql(u8, z_arg, "now")) {
                         linker_z_now = true;
                     } else if (mem.eql(u8, z_arg, "lazy")) {
@@ -3184,7 +3143,7 @@ fn buildOutputType(
                     mem.eql(u8, arg, "--hash-style"))
                 {
                     const next_arg = linker_args_it.nextOrFatal();
-                    hash_style = stringToEnum(link.File.Lld.Elf.HashStyle, next_arg) orelse {
+                    hash_style = stringToEnum(link.File.Elf.Options.HashStyle, next_arg) orelse {
                         fatal("expected [sysv|gnu|both] after --hash-style, found {q}", .{next_arg});
                     };
                 } else if (mem.eql(u8, arg, "-wrap") or mem.eql(u8, arg, "--wrap")) {
@@ -3288,42 +3247,22 @@ fn buildOutputType(
                     if (emit_bin != .no) {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_a_out;
                     }
-                    if (emit_llvm) {
-                        fatal("-emit-llvm cannot be used when linking", .{});
-                    }
                 },
                 .object => {
                     create_module.opts.output_mode = .Obj;
-                    if (emit_llvm) {
-                        emit_bin = .no;
-                        if (out_path) |p| {
-                            emit_llvm_bc = .{ .yes = p };
-                        } else {
-                            emit_llvm_bc = .yes_default_path;
-                        }
+                    if (out_path) |p| {
+                        emit_bin = .{ .yes = p };
                     } else {
-                        if (out_path) |p| {
-                            emit_bin = .{ .yes = p };
-                        } else {
-                            emit_bin = .yes_default_path;
-                        }
+                        emit_bin = .yes_default_path;
                     }
                 },
                 .assembly => {
                     create_module.opts.output_mode = .Obj;
                     emit_bin = .no;
-                    if (emit_llvm) {
-                        if (out_path) |p| {
-                            emit_llvm_ir = .{ .yes = p };
-                        } else {
-                            emit_llvm_ir = .yes_default_path;
-                        }
+                    if (out_path) |p| {
+                        emit_asm = .{ .yes = p };
                     } else {
-                        if (out_path) |p| {
-                            emit_asm = .{ .yes = p };
-                        } else {
-                            emit_asm = .yes_default_path;
-                        }
+                        emit_asm = .yes_default_path;
                     }
                 },
                 .preprocessor => {
@@ -3542,8 +3481,6 @@ fn buildOutputType(
     if (linker_optimization) |o| warn("ignoring deprecated linker optimization setting {q}", .{o});
 
     create_module.dirs = dirs;
-    create_module.opts.emit_llvm_ir = emit_llvm_ir != .no;
-    create_module.opts.emit_llvm_bc = emit_llvm_bc != .no;
     create_module.opts.emit_bin = emit_bin != .no;
     create_module.opts.any_linker_scripts = linker_script != null or version_script != null or linker_defsyms.items.len != 0;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
@@ -3608,8 +3545,6 @@ fn buildOutputType(
             fatal("options for the linker of Windows were given, but the output is {t}", .{target.ofmt});
         if (create_module.resolved_options.output_mode != .Exe and create_module.resolved_options.link_mode != .dynamic)
             fatal("options for the linker of Windows were given, but the output is not a program or a dynamic library", .{});
-        if (create_module.resolved_options.use_lld)
-            fatal("LLD does not take these options for the linker of Windows; use -fno-lld", .{});
     }
     if (darwin_options.exported) |*set| for (set.names.keys()) |name| {
         try linker_export_symbol_names.append(arena, name);
@@ -3619,14 +3554,6 @@ fn buildOutputType(
     if (target.ofmt == .macho) for (darwin_options.aliases.items) |alias| {
         try force_undefined_symbols.put(arena, alias.target, {});
     };
-
-    if (target.cpu.arch == .arc or target.cpu.arch.isNvptx()) {
-        if (emit_bin != .no and target.ofmt != .llvmbc and target.ofmt != .llvmir and create_module.resolved_options.use_llvm) {
-            fatal("cannot emit {s} binary with the LLVM backend; only '-femit-asm' is supported", .{
-                @tagName(target.cpu.arch),
-            });
-        }
-    }
 
     if (target.os.tag == .windows and major_subsystem_version == null and minor_subsystem_version == null) {
         major_subsystem_version, minor_subsystem_version = switch (target.os.version_range.windows.min) {
@@ -3640,7 +3567,7 @@ fn buildOutputType(
 
     // On macOS and WebAssembly linkers take out every function by itself anyway, and so do ours from
     // the code of the same compilation.
-    if (target.ofmt == .coff and !create_module.resolved_options.use_llvm and create_module.resolved_options.have_zcu and
+    if (target.ofmt == .coff and create_module.resolved_options.have_zcu and
         (create_module.opts.function_sections == true or create_module.opts.data_sections == true) and
         switch (create_module.resolved_options.output_mode) {
             .Exe => false,
@@ -3649,8 +3576,7 @@ fn buildOutputType(
         })
         fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
 
-    if (linker_defsyms.items.len != 0 and target.ofmt != .elf and
-        !(target.ofmt == .coff and !create_module.resolved_options.use_lld))
+    if (linker_defsyms.items.len != 0 and target.ofmt != .elf and target.ofmt != .coff)
         fatal("this linker does not support --defsym", .{});
 
     if (target.ofmt != .coff) {
@@ -3743,12 +3669,6 @@ fn buildOutputType(
     const default_asm_basename = try arena.print("{s}.s", .{root_name});
     const emit_asm_resolved = emit_asm.resolve(io, default_asm_basename, output_to_cache);
 
-    const default_llvm_ir_basename = try arena.print("{s}.ll", .{root_name});
-    const emit_llvm_ir_resolved = emit_llvm_ir.resolve(io, default_llvm_ir_basename, output_to_cache);
-
-    const default_llvm_bc_basename = try arena.print("{s}.bc", .{root_name});
-    const emit_llvm_bc_resolved = emit_llvm_bc.resolve(io, default_llvm_bc_basename, output_to_cache);
-
     const default_cabir_basename = try arena.print("{s}.cabir", .{root_name});
     const emit_cabir_resolved = emit_cabir.resolve(io, default_cabir_basename, output_to_cache);
 
@@ -3837,41 +3757,6 @@ fn buildOutputType(
         src.src_path = try dirs.local_cache.join(arena, &.{sub_path});
     }
 
-    if (build_options.have_llvm and emit_asm_resolved != .no) {
-        // LLVM has no way to set this non-globally.
-        const argv = [_][*:0]const u8{ "zig (LLVM option parsing)", "--x86-asm-syntax=intel" };
-        @import("codegen/llvm/lib.sig").bindings.ParseCommandLineOptions(argv.len, &argv);
-    }
-
-    if (build_options.have_llvm and create_module.resolved_options.use_llvm and target.cpu.arch.isSpirv()) {
-        // LLVM has no way to set this non-globally other
-        // than SPIRVTranslate() but it cannot emits assembly.
-        var extensions: std.ArrayList(u8) = .empty;
-        defer extensions.deinit(gpa);
-        try extensions.appendSlice(gpa, "--spirv-ext=");
-
-        var has_extension = false;
-        if (!root_mod.strip) {
-            try extensions.appendSlice(gpa, "+SPV_KHR_non_semantic_info");
-            has_extension = true;
-        }
-
-        for (std.enums.values(std.Target.spirv.Feature)) |feature| {
-            const name = @tagName(feature);
-            if (!mem.startsWith(u8, name, "SPV_")) continue;
-            if (!target.cpu.has(.spirv, feature)) continue;
-            if (mem.eql(u8, name, "SPV_KHR_variable_pointers") and target.cpu.has(.spirv, .v1_3)) continue;
-
-            if (has_extension) try extensions.append(gpa, ',');
-            try extensions.append(gpa, '+');
-            try extensions.appendSlice(gpa, name);
-            has_extension = true;
-        }
-
-        const argv = [_][*:0]const u8{ "Sig (LLVM option parsing)", try extensions.toOwnedSliceSentinel(gpa, 0) };
-        @import("codegen/llvm/lib.sig").bindings.ParseCommandLineOptions(argv.len, &argv);
-    }
-
     const clang_passthrough_mode = switch (arg_mode) {
         .cc, .cpp, .translate_c => true,
         else => false,
@@ -3918,8 +3803,6 @@ fn buildOutputType(
         .emit_bin = emit_bin_resolved,
         .emit_h = emit_h_resolved,
         .emit_asm = emit_asm_resolved,
-        .emit_llvm_ir = emit_llvm_ir_resolved,
-        .emit_llvm_bc = emit_llvm_bc_resolved,
         .emit_cabir = emit_cabir_resolved,
         .emit_docs = emit_docs_resolved,
         .emit_implib = emit_implib_resolved,
@@ -3960,7 +3843,6 @@ fn buildOutputType(
         .linker_print_map = linker_print_map,
         .linker_nmagic = linker_nmagic,
         .linker_fatal_warnings = linker_fatal_warnings,
-        .llvm_opt_bisect_limit = llvm_opt_bisect_limit,
         .linker_global_base = linker_global_base,
         .linker_export_symbol_names = linker_export_symbol_names.items,
         .linker_z_nocopyreloc = linker_z_nocopyreloc,
@@ -4338,7 +4220,7 @@ fn createModule(
                 for (create_module.llvm_m_args.items) |llvm_m_arg| {
                     if (mem.cutPrefix(u8, llvm_m_arg, "mno-")) |llvm_name| {
                         const zig_name = llvm_to_zig_name.get(llvm_name) orelse {
-                            fatal("target architecture {t} has no LLVM CPU feature named {q}", .{
+                            fatal("target architecture {t} has no CPU feature named {q}", .{
                                 cpu_arch, llvm_name,
                             });
                         };
@@ -4346,7 +4228,7 @@ fn createModule(
                         try mcpu_buffer.appendSlice(gpa, zig_name);
                     } else if (mem.cutPrefix(u8, llvm_m_arg, "m")) |llvm_name| {
                         const zig_name = llvm_to_zig_name.get(llvm_name) orelse {
-                            fatal("target architecture {t} has no LLVM CPU feature named {q}", .{
+                            fatal("target architecture {t} has no CPU feature named {q}", .{
                                 cpu_arch, llvm_name,
                             });
                         };
@@ -4572,13 +4454,7 @@ fn createModule(
             error.ObjectFilesCannotShareMemory => fatal("object files cannot share memory", .{}),
             error.SharedMemoryRequiresAtomicsAndBulkMemory => fatal("shared memory requires atomics and bulk_memory CPU features", .{}),
             error.ThreadsRequireSharedMemory => fatal("threads require shared memory", .{}),
-            error.EmittingLlvmModuleRequiresLlvmBackend => fatal("emitting an LLVM module requires using the LLVM backend", .{}),
-            error.LlvmLacksTargetSupport => fatal("LLVM lacks support for the specified target", .{}),
-            error.ZigLacksTargetSupport => fatal("Sig does not generate code for {t}: only LLVM did, which is no longer part of Sig", .{target.cpu.arch}),
-            error.EmittingBinaryRequiresLlvmLibrary => fatal("producing machine code via LLVM requires using the LLVM library", .{}),
-            error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
-            error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
-            error.LtoRequiresLld => fatal("link-time optimization of this compiler requires LLVM and LLD", .{}),
+            error.ZigLacksTargetSupport => fatal("Sig does not generate code for {t}", .{target.cpu.arch}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),
@@ -4588,7 +4464,6 @@ fn createModule(
             error.TargetCannotStaticLinkExecutables => fatal("static linking of executables unavailable on the specified target", .{}),
             error.LibCRequiresDynamicLinking => fatal("libc of the specified target requires dynamic linking", .{}),
             error.SharedLibrariesRequireDynamicLinking => fatal("using shared libraries requires dynamic linking", .{}),
-            error.DynamicLinkingWithLldRequiresSharedLibraries => fatal("dynamic linking with lld requires at least one shared library", .{}),
             error.ExportMemoryAndDynamicIncompatible => fatal("exporting memory is incompatible with dynamic linking", .{}),
             error.TargetRequiresPic => fatal("unable to create module {q}: the selected target requires position independent code", .{name}),
             error.PieRequiresPic => fatal("unable to create module {q}: making a Position Independent Executable requires enabling Position Independent Code", .{name}),
@@ -4599,18 +4474,14 @@ fn createModule(
             error.SanitizeThreadUnsupportedByBackend => fatal("thread sanitization is not implemented for {t}-{t}", .{ target.cpu.arch, target.os.tag }),
             error.FuzzUnsupportedByBackend => fatal("-ffuzz needs an x86_64, aarch64, riscv64 or loongarch64 target, and -fsanitize-coverage-trace-pc-guard one with ELF or Mach-O files", .{}),
             error.BackendLacksErrorTracing => fatal("the selected backend has not yet implemented error return tracing", .{}),
-            error.LlvmLibraryUnavailable => fatal("LLVM is no longer part of Sig: -fllvm, -flibllvm and LLVM IR or bitcode as output are not available", .{}),
-            error.LldUnavailable => fatal("LLD is no longer part of Sig: -flld is not available", .{}),
-            error.ClangUnavailable => fatal("Clang is no longer part of Sig: -fclang is not available", .{}),
+            error.LlvmObjectFormat => fatal("-ofmt={t}: LLVM is no longer part of Sig", .{target.ofmt}),
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
-            error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
             error.Sb0RequiresAarch64 => fatal("Sb0 backend requires aarch64 target", .{}),
             error.Sb0RequiresSb0Abi => fatal("Sb0 backend requires sb0 ABI", .{}),
             error.Sb0RequiresNativeObjectFormat => fatal("Sb0 backend requires native object format", .{}),
-            error.Sb0RequiresSelfHostedBackend => fatal("Sb0 targets are served by the self-hosted backend; -fllvm is not supported", .{}),
             error.OldLinkerLacksTargetSupport => fatal("-fno-new-linker is not available for {t}", .{target.cpu.arch}),
-            error.LinkerLacksTargetSupport => fatal("Sig does not link programs for {t}: only LLVM's linker did, which is no longer part of Sig", .{target.cpu.arch}),
+            error.LinkerLacksTargetSupport => fatal("Sig does not link programs for {t}", .{target.cpu.arch}),
             error.ImageOfObject => fatal("-ofmt={t} is for programs: object files and static libraries still have relocations", .{create_module.opts.image}),
             error.ImageIncremental => fatal("-ofmt={t} is not available with -fincremental", .{create_module.opts.image}),
         };
@@ -4689,8 +4560,6 @@ fn serve(
         .link_libc = comp.config.link_libc,
         .link_libcpp = comp.config.link_libcpp,
         .link_libunwind = comp.config.link_libunwind,
-        .use_llvm = comp.config.use_llvm,
-        .use_lld = comp.config.use_lld,
         .use_new_linker = comp.config.use_new_linker,
         .pic = comp.config.pic,
         .pie = comp.config.pie,
@@ -4866,17 +4735,12 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
 
         const header: std.sig.Server.Message.TimeReport = .{
             .stats = tr.stats,
-            .llvm_pass_timings_len = @intCast(tr.llvm_pass_timings.len),
             .files_len = @intCast(files.count()),
             .decls_len = decls_len,
-            .flags = .{
-                .use_llvm = comp.zcu != null and comp.zcu.?.llvm_object != null,
-            },
         };
 
-        var slices: [4][]const u8 = .{
+        var slices: [3][]const u8 = .{
             @ptrCast(&header),
-            tr.llvm_pass_timings,
             file_name_bytes.items,
             decl_data.items,
         };
@@ -5903,99 +5767,9 @@ const info_zen =
     \\
 ;
 
-extern fn ZigClangIsLLVMUsingSeparateLibcxx() bool;
-
-extern "c" fn ZigClang_main(argc: c_int, argv: [*:null]?[*:0]u8) c_int;
-extern "c" fn ZigLlvmAr_main(argc: c_int, argv: [*:null]?[*:0]u8) c_int;
-
-fn argsCopyZ(alloc: Allocator, args: []const []const u8) ![:null]?[*:0]u8 {
-    var argv = try alloc.allocSentinel(?[*:0]u8, args.len, null);
-    for (args, 0..) |arg, i| {
-        argv[i] = try alloc.dupeSentinel(u8, arg, 0); // TODO If there was an argsAllocZ we could avoid this allocation.
-    }
-    return argv;
-}
-
-/// The whole command line for Clang, or in a compiler without it the answer to what it asks.
+/// The answer to what a command line of `cc` asks without compiling anything.
 fn clangOrQueries(arena: Allocator, io: Io, environ_map: *const process.Environ.Map, args: []const []const u8) error{OutOfMemory}!u8 {
-    if (!build_options.have_llvm) return @import("cc_queries.sig").main(arena, io, environ_map, args);
-    return clangMain(arena, args);
-}
-
-pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
-    if (!build_options.have_llvm)
-        fatal("this use of `sig cc` and `sig c++` needs Clang, which is no longer part of Sig", .{});
-
-    var arena_instance = std.heap.ArenaAllocator.init(alloc);
-    defer arena_instance.deinit();
-    const arena = arena_instance.allocator();
-
-    // Convert the args to the null-terminated format Clang expects.
-    const argv = try argsCopyZ(arena, args);
-    const exit_code = ZigClang_main(@as(c_int, @intCast(argv.len)), argv.ptr);
-    return @as(u8, @bitCast(@as(i8, @truncate(exit_code))));
-}
-
-pub fn llvmArMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
-    if (!build_options.have_llvm)
-        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: this compiler was built without zpm's archive library", .{});
-
-    var arena_instance = std.heap.ArenaAllocator.init(alloc);
-    defer arena_instance.deinit();
-    const arena = arena_instance.allocator();
-
-    // Convert the args to the format llvm-ar expects.
-    // We intentionally shave off the zig binary at args[0].
-    const argv = try argsCopyZ(arena, args[1..]);
-    const exit_code = ZigLlvmAr_main(@as(c_int, @intCast(argv.len)), argv.ptr);
-    return @as(u8, @bitCast(@as(i8, @truncate(exit_code))));
-}
-
-/// The first argument determines which backend is invoked. The options are:
-/// * `ld.lld` - ELF
-/// * `lld-link` - COFF
-/// * `wasm-ld` - WebAssembly
-pub fn lldMain(
-    alloc: Allocator,
-    args: []const []const u8,
-    can_exit_early: bool,
-) error{OutOfMemory}!u8 {
-    if (!build_options.have_llvm)
-        fatal("`sig {s}` is LLD, which is no longer part of Sig: use `sig cc`, or `sig build-exe` and `sig build-lib` with object files", .{args[0]});
-
-    // Print a warning if lld is called multiple times in the same process,
-    // since it may misbehave
-    // https://github.com/ziglang/zig/issues/3825
-    const CallCounter = struct {
-        var count: usize = 0;
-    };
-    if (CallCounter.count == 1) { // Issue the warning on the first repeat call
-        warn("invoking LLD for the second time within the same process because the host OS ({s}) does not support spawning child processes. This sometimes activates LLD bugs", .{@tagName(native_os)});
-    }
-    CallCounter.count += 1;
-
-    var arena_instance = std.heap.ArenaAllocator.init(alloc);
-    defer arena_instance.deinit();
-    const arena = arena_instance.allocator();
-
-    // Convert the args to the format LLD expects.
-    // We intentionally shave off the zig binary at args[0].
-    const argv = try argsCopyZ(arena, args[1..]);
-    // "If an error occurs, false will be returned."
-    const ok = rc: {
-        const libllvm = @import("codegen/llvm/lib.sig");
-        const argc = @as(c_int, @intCast(argv.len));
-        if (mem.eql(u8, args[1], "ld.lld")) {
-            break :rc libllvm.bindings.LinkELF(argc, argv.ptr, can_exit_early, false);
-        } else if (mem.eql(u8, args[1], "lld-link")) {
-            break :rc libllvm.bindings.LinkCOFF(argc, argv.ptr, can_exit_early, false);
-        } else if (mem.eql(u8, args[1], "wasm-ld")) {
-            break :rc libllvm.bindings.LinkWasm(argc, argv.ptr, can_exit_early, false);
-        } else {
-            unreachable;
-        }
-    };
-    return @intFromBool(!ok);
+    return @import("cc_queries.sig").main(arena, io, environ_map, args);
 }
 
 const ArgIteratorResponseFile = process.Args.IteratorGeneral(.{ .comments = true, .single_quotes = true });
