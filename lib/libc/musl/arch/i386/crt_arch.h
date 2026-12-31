@@ -5,6 +5,7 @@ __asm__(
 ".global " START "\n"
 ".type " START ",%function \n"
 START ":\n"
+"	endbr32 \n"
 "	xor %ebp,%ebp \n"
 "	mov %esp,%eax \n"
 "	and $-16,%esp \n"

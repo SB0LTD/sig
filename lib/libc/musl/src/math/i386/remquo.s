@@ -1,6 +1,7 @@
 .global remquof
 .type remquof,@function
 remquof:
+	endbr32
 	mov 12(%esp),%ecx
 	flds 8(%esp)
 	flds 4(%esp)
@@ -11,6 +12,7 @@ remquof:
 .global remquol
 .type remquol,@function
 remquol:
+	endbr32
 	mov 28(%esp),%ecx
 	fldt 16(%esp)
 	fldt 4(%esp)
@@ -21,6 +23,7 @@ remquol:
 .global remquo
 .type remquo,@function
 remquo:
+	endbr32
 	mov 20(%esp),%ecx
 	fldl 12(%esp)
 	fldl 4(%esp)
@@ -48,3 +51,14 @@ remquo:
 1:	movsbl %dl,%edx
 	mov %edx,(%ecx)
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 2
+	.long 4
+	.long 12
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1

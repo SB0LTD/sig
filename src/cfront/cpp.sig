@@ -93,14 +93,6 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
 
 // The command line.
 
-const Dep = struct {
-    on: bool = false,
-    /// Only the list, no object.
-    alone: bool = false,
-    system: bool = true,
-    path: ?[]const u8 = null,
-};
-
 const Setup = struct {
     quote: std.ArrayList(cxx.pp.Dir) = .empty,
     dirs: std.ArrayList(cxx.pp.Dir) = .empty,
@@ -115,7 +107,6 @@ const Setup = struct {
     debug_types: bool = true,
     /// The assembler did not take the text.
     failed: bool = false,
-    dep: Dep = .{},
 };
 
 fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
@@ -124,16 +115,21 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     var own_headers = true;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
+    if (x.short_wchar and job.target.os.tag != .windows) return job.fail("'-fshort-wchar' is not supported for C++ without Clang", .{});
+    try s.text.appendSlice(arena, x.text.items);
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
     if (x.o.small) try s.text.appendSlice(arena, "#define __OPTIMIZE_SIZE__ 1\n");
+    if (x.o.protector.macro()) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
+    var room: [2][2][]const u8 = undefined;
+    for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
     const args = job.args;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         // Their words are not options of ours.
-        if (eql(u8, arg, "-Xclang") or eql(u8, arg, "-Xclangas") or eql(u8, arg, "-target") or eql(u8, arg, "-x") or eql(u8, arg, "-MT") or eql(u8, arg, "-MQ") or eql(u8, arg, "-o") or cfront.any(arg, &cfront.two_words)) {
+        if (eql(u8, arg, "-Xclang") or eql(u8, arg, "-Xclangas") or eql(u8, arg, "-target") or eql(u8, arg, "-x") or eql(u8, arg, "-o") or cfront.any(arg, &cfront.two_words)) {
             i += 1;
             continue;
         }
@@ -157,17 +153,11 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             try s.text.print(arena, "#define {s} {s}\n", .{ macro[0..end], if (end == macro.len) "1" else macro[end + 1 ..] });
         } else if (value(args, &i, "-U")) |macro| {
             try s.text.print(arena, "#undef {s}\n", .{macro});
-        } else if (eql(u8, arg, "-MF")) {
-            i += 1;
-            if (i < args.len) s.dep.path = args[i];
-        } else if (cut(u8, arg, "-MF")) |path| {
-            s.dep.path = path;
-        } else if (eql(u8, arg, "-MD") or eql(u8, arg, "-MMD") or eql(u8, arg, "-M") or eql(u8, arg, "-MM")) {
-            s.dep.on = true;
-            s.dep.alone = arg[arg.len - 1] != 'D';
-            s.dep.system = arg[2..].len == 0 or arg[2] != 'M';
         } else if (cut(u8, arg, "-std=")) |name| {
             s.o.standard = standard(name) orelse return job.fail("'{s}' is not supported: C++17 is the oldest", .{arg});
+        } else if (eql(u8, arg, "-w") or starts(u8, arg, "-W")) {
+            // A name that is not known is one of Clang's other warnings.
+            _ = s.o.warnings.flag(arg);
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
@@ -481,9 +471,9 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (in.files.no_memory) return error.OutOfMemory;
     if (log.errors != 0) return report(job, &pp, &log);
-    if (s.dep.on) {
-        try dependencies(job, x, s, in.source, &pp);
-        if (s.dep.alone) return;
+    if (x.dep.on) {
+        try dependencies(job, x, in.source, &pp);
+        if (x.dep.alone) return;
     }
     if (x.emit == .preprocessed) {
         var text: Io.Writer.Allocating = .init(job.gpa);
@@ -493,10 +483,13 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     }
 
     var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), scaled(cxx.unit.Caps{}, in.part)) catch |e| return broken(job, e);
+    u.warnings = &pp.warnings;
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
     cxx.decl.translationUnit(&p) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (log.errors != 0) return report(job, &pp, &log);
-    return generate(job, x, s, in, &a, &p, &pp);
+    if (!x.check and !x.header) try generate(job, x, s, in, &a, &p, &pp);
+    // Only now: with too little room everything is read once more.
+    return tell(job, &pp, &log);
 }
 fn broken(job: *Job, e: anyerror) (Error || error{NoSpace}) {
     return if (e == error.NoSpace) error.NoSpace else job.fail("the C++ compiler cannot start: {t}", .{e});
@@ -504,6 +497,13 @@ fn broken(job: *Job, e: anyerror) (Error || error{NoSpace}) {
 
 /// What the front end has to say; there is an error in it.
 fn report(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) Error {
+    try tell(job, pp, log);
+    for (job.messages.items) |m| if (m.kind == .@"error") return error.Failed;
+    return job.fail("compilation failed", .{});
+}
+
+/// Errors, warnings and notes for the user.
+fn tell(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) error{OutOfMemory}!void {
     for (log.list.slice()) |m| {
         var text: Io.Writer.Allocating = .init(job.arena);
         cxx.base.Log.write(m, pp.symbols, &text.writer) catch return error.OutOfMemory;
@@ -520,8 +520,6 @@ fn report(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) E
             .text = text.written(),
         });
     }
-    for (job.messages.items) |m| if (m.kind == .@"error") return error.Failed;
-    return job.fail("compilation failed", .{});
 }
 
 /// The tokens as text, with lines like those of the source.
@@ -555,36 +553,15 @@ fn preprocessed(pp: *const cxx.pp.Preprocessor, w: *Io.Writer) Io.Writer.Error!v
 }
 
 /// The files that were read, as a rule of make.
-fn dependencies(job: *Job, x: *const cfront.Flags, s: *const Setup, source: []const u8, pp: *const cxx.pp.Preprocessor) Error!void {
-    var text: Io.Writer.Allocating = .init(job.gpa);
-    defer text.deinit();
-    const w = &text.writer;
-    const object = x.output orelse try std.fmt.allocPrint(job.arena, "{s}.o", .{std.fs.path.stem(source)});
-    if (x.dep_target) |t| w.writeAll(t) catch return error.OutOfMemory else escaped(w, object) catch return error.OutOfMemory;
-    w.writeAll(":") catch return error.OutOfMemory;
-    var seen: std.array_hash_map.String(void) = .empty;
-    defer seen.deinit(job.gpa);
+fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *const cxx.pp.Preprocessor) Error!void {
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(job.gpa);
+    try files.append(job.gpa, source);
     for (pp.files.slice()) |*f| {
         const path = pp.symbols.text(f.path);
-        if (eql(u8, path, "<built-in>") or (f.system and !s.dep.system)) continue;
-        if ((try seen.getOrPut(job.gpa, path)).found_existing) continue;
-        w.writeAll(" \\\n  ") catch return error.OutOfMemory;
-        escaped(w, path) catch return error.OutOfMemory;
+        if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system)) try files.append(job.gpa, path);
     }
-    w.writeAll("\n") catch return error.OutOfMemory;
-    if (s.dep.alone and s.dep.path == null) return cfront.writeOut(job, x.output, text.written());
-    const path = s.dep.path orelse blk: {
-        const dot = object.len - std.fs.path.extension(object).len;
-        break :blk try std.fmt.allocPrint(job.arena, "{s}.d", .{object[0..dot]});
-    };
-    return cfront.writeOut(job, path, text.written());
-}
-fn escaped(w: *Io.Writer, path: []const u8) Io.Writer.Error!void {
-    for (path) |c| switch (c) {
-        ' ', '#' => try w.print("\\{c}", .{c}),
-        '$' => try w.writeAll("$$"),
-        else => try w.writeByte(c),
-    };
+    return @import("driver.sig").writeRule(job, x, source, files.items);
 }
 
 // The object.
@@ -608,7 +585,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             else => .elf,
         },
         .abi = cfront.abiOf(t),
-        .features = cfront.features(&x.cpu),
+        .features = cfront.without(cfront.features(&x.cpu), x.o.general_only),
         .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
         .arm = cfront.arm(&x.cpu),
         .riscv = cfront.riscv(&x.cpu),
@@ -635,6 +612,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (s.o.exceptions) c.o.unwind_tables = true;
     // Nothing unwinds there but the engine.
     if (machine.isWasm(c.arch)) c.o.unwind_tables = false;
+    @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
         const k = machine.clobbers(c.arch, c.abi);
@@ -649,7 +627,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .has_base = machine.base(c.arch) != null,
             .get_stack = machine.getStack(c.arch),
             .end_stack = machine.endStack(c.arch),
-            .allocate = machine.allocate(c.arch, false),
+            .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
             .ctx = &b,
             .halves = Backend.halves,
             .threadLocal = Backend.threadLocal,
@@ -662,6 +640,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .o = .{
             .pic = c.o.pic,
             .pie = c.o.pie,
+            .probe = c.o.probe,
+            .signed_returns = c.o.branches.sign != .none,
             .optimize = o.optimize,
             .small = o.small,
             .function_sections = o.function_sections,
@@ -669,6 +649,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .omit_frame_pointer = o.omit_frame_pointer,
             .unwind_tables = c.o.unwind_tables,
             .trap_undefined = o.trap_undefined,
+            .trap_overflow = o.trap_overflow,
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
             .hidden = s.hidden,
@@ -680,6 +661,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .features = c.features,
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
+        .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
         .path = in.source,
@@ -701,11 +683,13 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
         error.Invalid => report(job, pp, p.u.log),
     };
+    @import("property.sig").note(&c) catch return error.OutOfMemory;
     if (machine.isWasm(c.arch)) wasm_text.end(&c) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
     };
     const text = c.out.written();
+    if (o.general_only) try @import("driver.sig").checkGeneral(job, text);
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
     return cfront.assembleTo(job, x, text, null) catch |e| {
         if (e == error.Failed) s.failed = true;
@@ -1036,6 +1020,11 @@ test "more room for everything" {
 
 /// What `source` becomes with these options, as text; the messages when it cannot.
 fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []const []const u8) ![]const u8 {
+    return testSaid(arena, source, triple, extra, null);
+}
+
+/// `said`: a part of every message.
+fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []const []const u8, said: ?[]const []const u8) ![]const u8 {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1061,9 +1050,21 @@ fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
         for (j.messages.items) |m| std.debug.print("{s}:{d}:{d}: {t}: {s}\n", .{ m.path, m.line, m.column, m.kind, m.text });
         return e;
     };
+    if (said) |parts| {
+        try std.testing.expectEqual(parts.len, j.messages.items.len);
+        for (parts, j.messages.items) |part, m| try std.testing.expect(m.kind == .warning and m.line != 0 and std.mem.find(u8, m.text, part) != null);
+    }
     const list = try tmp.dir.readFileAlloc(io, "a.d", arena, .unlimited);
     try std.testing.expect(std.mem.find(u8, list, "a.cpp") != null);
     return tmp.dir.readFileAlloc(io, "out", arena, .unlimited);
+}
+
+test "C++ warnings of a file that is good" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "int f(int x) { int unused = 1; if (x) return 1; }\n#warning here\n";
+    _ = try testSaid(arena.allocator(), source, "x86_64-linux-musl", &.{"-O2"}, &.{ "here", "not on every way" });
+    _ = try testSaid(arena.allocator(), source, "x86_64-linux-musl", &.{ "-O2", "-Wall", "-Wno-return-type", "-Wno-such-thing" }, &.{ "here", "'unused'" });
 }
 
 const test_source =
@@ -1179,12 +1180,14 @@ test "C++ without exceptions on M68k" {
     for ([_][]const u8{ "-O0", "-O2" }) |level| {
         const small = try testText(arena.allocator(), test_source, "m68k-linux-musl", &.{ level, "-DNUMBER=3", "-fno-exceptions" });
         try std.testing.expect(starts(u8, small, "\x7fELF\x01\x02"));
+        const long = try testText(arena.allocator(), "long double f(long double a, int b) { return a * b + 1; } bool g(long double a, long double b) { return a < b; } int h(long double a) { return (int)a; }\n", "m68k-linux-musl", &.{ level, "-S", "-fno-exceptions" });
+        for ([_][]const u8{ "\tfmul.x (%a1), %fp0\n", "\tfsolt %d0\n", "\tfintrz.x (%a1), %fp0\n" }) |x| try std.testing.expect(std.mem.find(u8, long, x) != null);
         const wide = try testText(arena.allocator(), test_no_long, "m68k-linux-musl", &.{ level, "-isystem", "lib/include", "-fno-exceptions" });
         try std.testing.expect(starts(u8, wide, "\x7fELF\x01\x02"));
     }
 }
 
-/// As `test_wide`, without arithmetic of `long double`.
+/// As `test_wide`, for a processor without exceptions here.
 const test_no_long =
     \\#include <stdarg.h>
     \\struct V { long long n; V(long long x) : n(x) {} V(const V &o) : n(o.n) {} ~V(); virtual long long at(int k) const { return n / k; } int plain(int k) { return (int)n + k; } };

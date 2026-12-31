@@ -164,24 +164,31 @@ pub fn initOutputSection(sect: macho.section_64, macho_file: *MachO) !u8 {
     }
 
     const segname, const sectname, const flags = blk: {
-        if (sect.isCode()) break :blk .{
-            "__TEXT",
-            "__text",
-            macho.S_REGULAR | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
-        };
+        if (sect.isCode()) {
+            // The names that compilers have for code of functions of a kind. Others are of the program.
+            const is_text = mem.eql(u8, sect.segName(), "__TEXT") and
+                for ([_][]const u8{ "__text", "__textcoal_nt", "__StaticInit" }) |name| {
+                    if (mem.eql(u8, sect.sectName(), name)) break true;
+                } else false;
+            break :blk .{
+                sect.segName(),
+                if (is_text) "__text" else sect.sectName(),
+                macho.S_REGULAR | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+            };
+        }
 
         switch (sect.type()) {
             macho.S_4BYTE_LITERALS,
             macho.S_8BYTE_LITERALS,
             macho.S_16BYTE_LITERALS,
-            => break :blk .{ "__TEXT", "__const", macho.S_REGULAR },
-
-            macho.S_CSTRING_LITERALS => {
-                if (mem.startsWith(u8, sect.sectName(), "__objc")) break :blk .{
-                    sect.segName(), sect.sectName(), macho.S_REGULAR,
-                };
-                break :blk .{ "__TEXT", "__cstring", macho.S_CSTRING_LITERALS };
+            => {
+                const is_text = mem.eql(u8, sect.segName(), "__TEXT") and
+                    mem.startsWith(u8, sect.sectName(), "__literal");
+                break :blk .{ sect.segName(), if (is_text) "__const" else sect.sectName(), macho.S_REGULAR };
             },
+
+            // Programs and the system look for some of them by name, such as `__oslogstring`.
+            macho.S_CSTRING_LITERALS => break :blk .{ sect.segName(), sect.sectName(), macho.S_CSTRING_LITERALS },
 
             macho.S_MOD_INIT_FUNC_POINTERS,
             macho.S_MOD_TERM_FUNC_POINTERS,

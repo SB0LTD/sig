@@ -160,7 +160,7 @@ fn emitAll(
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
     var wrapper: shell.Shell = .{};
-    if (shell.needed(target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) wrapper = shell.make(zcu, target, func.ty, null);
+    if (shell.needed(target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) wrapper = shell.make(zcu, mod, func.ty, null);
     const code_len = wrapper.n / Instruction.size + mir.prologue.len + mir.body.len + mir.epilogue.len;
     const literals_align_gap = -%code_len & (@divExact(
         @as(u5, @intCast(func_align.minStrict(.@"16").toByteUnits().?)),

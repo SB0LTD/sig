@@ -180,16 +180,14 @@ pub fn pltGotAddress(symbol: Symbol, elf_file: *Elf) i64 {
     if (!symbol.flags.has_pltgot) return 0;
     const extras = symbol.extra(elf_file);
     const shdr = elf_file.sections.items(.shdr)[elf_file.section_indexes.plt_got.?];
-    const cpu_arch = elf_file.getTarget().cpu.arch;
-    return @intCast(shdr.addr + extras.plt_got * PltGotSection.entrySize(cpu_arch));
+    return @intCast(shdr.addr + extras.plt_got * PltGotSection.entrySize(elf_file));
 }
 
 pub fn pltAddress(symbol: Symbol, elf_file: *Elf) i64 {
     if (!symbol.flags.has_plt) return 0;
     const extras = symbol.extra(elf_file);
     const shdr = elf_file.sections.items(.shdr)[elf_file.section_indexes.plt.?];
-    const cpu_arch = elf_file.getTarget().cpu.arch;
-    return @intCast(shdr.addr + extras.plt * PltSection.entrySize(cpu_arch) + PltSection.preambleSize(cpu_arch));
+    return @intCast(shdr.addr + extras.plt * PltSection.entrySize(elf_file) + PltSection.preambleSize(elf_file.getTarget().cpu.arch));
 }
 
 pub fn gotPltAddress(symbol: Symbol, elf_file: *Elf) i64 {

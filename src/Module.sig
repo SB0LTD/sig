@@ -10,6 +10,7 @@ const target_util = @import("target.sig");
 const Builtin = @import("Builtin.sig");
 const Compilation = @import("Compilation.sig");
 const File = @import("Zcu.sig").File;
+const Branches = @import("cfront/branches.sig").Branches;
 
 /// The root directory of the module. Only files inside this directory can be imported.
 root: Compilation.Path,
@@ -45,6 +46,8 @@ unwind_tables: std.lang.UnwindTables,
 cc_argv: []const []const u8,
 no_builtin: bool,
 patchable_function_entry: u16,
+/// The option that says how branches are protected (see cfront/branches.sig), or nothing.
+protect_branches: []const u8,
 
 pub const Deps = std.array_hash_map.String(*Module);
 
@@ -87,6 +90,7 @@ pub const CreateOptions = struct {
         allow_deprecated: ?bool = null,
         no_builtin: ?bool = null,
         patchable_function_entry: u16 = 0,
+        protect_branches: ?[]const u8 = null,
     };
 };
 
@@ -246,18 +250,15 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     };
 
     const stack_protector: u32 = sp: {
-        const use_zig_backend = options.global.have_zcu or
-            (options.global.any_c_source_files and options.global.c_frontend == .aro);
-        if (use_zig_backend and !target_util.supportsStackProtector(target, zig_backend)) {
+        // The front end of C and C++ has it for every processor.
+        if (options.global.have_zcu and !target_util.supportsStackProtector(target, zig_backend)) {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }
             break :sp 0;
         }
 
-        if (options.global.any_c_source_files and options.global.c_frontend == .clang and
-            !target_util.clangSupportsStackProtector(target))
-        {
+        if (options.global.any_c_source_files and !target_util.clangSupportsStackProtector(target)) {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }
@@ -445,8 +446,49 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         .cc_argv = options.cc_argv,
         .no_builtin = no_builtin,
         .patchable_function_entry = patchable_function_entry,
+        .protect_branches = options.inherited.protect_branches orelse if (options.parent) |p| p.protect_branches else "",
     };
     return mod;
+}
+
+/// Whether `arg` is an option for `protect_branches`.
+pub fn protectsBranches(arg: []const u8) bool {
+    for ([_][]const u8{ "-fcf-protection=", "-mbranch-protection=" }) |x| if (std.mem.startsWith(u8, arg, x)) return true;
+    return std.mem.eql(u8, arg, "-fcf-protection") or std.mem.eql(u8, arg, "-fno-cf-protection");
+}
+
+/// What the code generators have to do for `protect_branches`. An option that is not for this target
+/// asks for nothing: `whyNoBranches` has refused it.
+pub fn branches(mod: *const Module) Branches {
+    var b: Branches = .{};
+    if (mod.protect_branches.len == 0) return b;
+    _ = b.read(&mod.resolved_target.result, mod.protect_branches) catch return .{};
+    return b;
+}
+
+/// The same option for a library that is built for this program: a program is protected only if all
+/// of it is. The libraries are Sig code too, which has it only in ELF files.
+pub fn branchesOfLibraries(mod: *const Module) []const u8 {
+    return if (mod.resolved_target.result.ofmt == .elf) mod.protect_branches else "";
+}
+
+/// Why the branches of this module cannot be protected as wanted; null: they can.
+pub fn whyNoBranches(mod: *const Module, global: Compilation.Config) ?[]const u8 {
+    if (mod.protect_branches.len == 0) return null;
+    const target = &mod.resolved_target.result;
+    var b: Branches = .{};
+    _ = b.read(target, mod.protect_branches) catch |err| return switch (err) {
+        error.Value => "the option has no such value",
+        error.Processor => "the selected processor has nothing like it",
+        error.Format => "return addresses are signed only in ELF files",
+    };
+    if (!global.have_zcu or (!b.landing and b.sign == .none)) return null;
+    // The unwind tables of Windows describe prologues that begin without these instructions.
+    if (target.ofmt != .elf) return "Sig code has it only in ELF files";
+    return switch (std.sig.compilerBackend(target, global.use_llvm)) {
+        .stage2_x86_64, .stage2_x86, .stage2_aarch64 => null,
+        else => "the selected backend does not do it",
+    };
 }
 
 /// All fields correspond to `CreateOptions`.
@@ -484,6 +526,7 @@ pub fn createLimited(gpa: Allocator, options: LimitedOptions) Allocator.Error!*M
         .cc_argv = undefined,
         .no_builtin = undefined,
         .patchable_function_entry = undefined,
+        .protect_branches = undefined,
     };
     return mod;
 }
@@ -524,6 +567,7 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: *const std.sig.Direc
         .sanitize_c = .off,
         .no_builtin = false,
         .patchable_function_entry = 0,
+        .protect_branches = "",
     };
     return new;
 }

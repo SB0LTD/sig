@@ -97,7 +97,7 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
         errdefer out.deinit(zcu.gpa);
-        try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out);
+        try shell.wrap(zcu, mod, func.ty, &out);
         return out;
     }
     return zcu.codegenFail(func.owner_nav, "M68k without LLVM: not supported: {s}", .{front.why});
@@ -152,7 +152,9 @@ pub const Abi = struct {
             return;
         }
         if (back) {
-            if (try x.result(b, ret, call_)) |r| {
+            if (x.float and ret.isRuntimeFloat() and ret.floatBits(b.cg.target) == 80) {
+                out.fp0 = true;
+            } else if (try x.result(b, ret, call_)) |r| {
                 out.ret = .{ .value = r };
             } else out.ret = .{ .memory = .{ .in = target_loc, .out = ir.Loc.gp(a0) } };
         }
@@ -278,9 +280,9 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         switch (ty.zigTypeTag(zcu)) {
             .vector => return no("a vector in a function of the C convention"),
-            // C has two more bytes between the exponent and the rest. The compiler's library is
-            // only called by code that has them as Sig does.
-            .float => if (ty.floatBits(b.cg.target) == 80 and !b.of_library and !zcu.comp.skip_linker_dependencies)
+            // Without the 68881 C has no type for it. The compiler's library is only called by code
+            // that has them as Sig does.
+            .float => if (ty.floatBits(b.cg.target) == 80 and !hasFloat(b.cg.target) and !b.of_library and !zcu.comp.skip_linker_dependencies)
                 return no("f80 in a function of the C convention"),
             else => {},
         }
@@ -498,6 +500,7 @@ const Job = struct {
             .naked = cc == .naked,
             .how = how,
             .refused = &refused,
+            .probe = cx.mod.stack_check,
         };
         if (cc != .auto) {
             // d2-d7, a2-a5 and fp2-fp7.

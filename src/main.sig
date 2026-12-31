@@ -36,11 +36,15 @@ const Module = @import("Module.sig");
 test {
     _ = @import("codegen.sig");
     _ = @import("link/MachO.sig");
+    _ = @import("link/Wasm/Flush.sig");
+    _ = @import("link/Wasm/Object.sig");
     _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
+    _ = @import("cfront/Btf.sig");
+    _ = @import("link/bpf.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them
@@ -69,6 +73,7 @@ pub fn wasi_cwd() Io.Dir {
 
 const fatal = std.process.fatal;
 const DarwinOptions = link.File.OpenOptions.DarwinOptions;
+const WindowsOptions = link.File.OpenOptions.WindowsOptions;
 
 /// This can be global since stdin is a singleton.
 var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
@@ -379,9 +384,14 @@ fn mainArgs(
         },
         .clang, .@"-cc1", .@"-cc1as" => {
             dev.check(.clang_command);
-            return process.exit(try clangMain(arena, args));
+            return process.exit(try clangOrQueries(arena, io, environ_map, args));
         },
-        .@"ld.lld", .@"lld-link", .@"wasm-ld" => {
+        .@"lld-link" => {
+            dev.check(.coff_linker);
+            // Our own linker with the command line of link.exe.
+            return process.exit(try @import("link/Coff/Driver.sig").main(gpa, io, environ_map, args[2..]));
+        },
+        .@"ld.lld", .@"wasm-ld" => {
             dev.check(.lld_linker);
             return process.exit(try lldMain(arena, args, true));
         },
@@ -677,6 +687,16 @@ const compile_usage =
     \\  -fno-stack-check          Disable stack probing in safe builds
     \\  -fstack-protector         Enable stack protection in unsafe builds
     \\  -fno-stack-protector      Disable stack protection in safe builds
+    \\  -fcf-protection[=mode]    Mark the targets of indirect branches on x86
+    \\    full                    (Default) Work with a shadow stack too
+    \\    branch                  Only mark the targets
+    \\    return                  Only work with a shadow stack
+    \\    none                    Neither
+    \\  -mbranch-protection=[mode] Protect branches on ARM64
+    \\    standard                Mark the targets of indirect branches, sign return addresses
+    \\    bti                     Only mark the targets
+    \\    pac-ret[+leaf][+b-key]  Only sign return addresses
+    \\    none                    Neither
     \\  -fvalgrind                Include valgrind client requests in release builds
     \\  -fno-valgrind             Omit valgrind client requests in debug builds
     \\  -fsanitize-c[=mode]       Enable C undefined behavior detection in unsafe builds
@@ -752,8 +772,8 @@ const compile_usage =
     \\      none                     (default) No build ID
     \\  --eh-frame-hdr                 Enable C++ exception handling by passing --eh-frame-hdr to linker
     \\  --no-eh-frame-hdr              Disable C++ exception handling by passing --no-eh-frame-hdr to linker
-    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF)
-    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF)
+    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF, COFF)
+    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF), or as a number or another symbol (COFF)
     \\  --icf=[none|safe|all]          Let functions with identical code share one copy
     \\  --emit-relocs                  Enable output of relocation sections for post build tools
     \\  -z [arg]                       Set linker extension flags
@@ -805,6 +825,11 @@ const compile_usage =
     \\  -map [path]                    (Darwin) write a list of all sections and symbols
     \\  -platform_version [platform] [min] [sdk] (Darwin) versions for the load commands
     \\  -adhoc_codesign                (Darwin) sign the output without identity (-no_adhoc_codesign: never)
+    \\  --delayload [dll]              (Windows) load a dynamic library when one of its functions is called for the first time
+    \\  -[option]:[value]              (Windows) option of link.exe: align, allowisolation, appcontainer, cetcompat, delay,
+    \\                                 dependentloadflag, driver, export, failifmismatch, filealign, fixed, force, functionpadmin,
+    \\                                 guard, heap, integritycheck, manifest, manifestinput, manifestuac, merge, opt, order,
+    \\                                 osversion, safeseh, section, stub, swaprun and others; `sig cc` takes them as -Wl,/[option]:[value]
     \\  -fixup_chains                  (Darwin) use chained fixups (-no_fixup_chains: never); the default depends on the deployment target
     \\  --import-memory                (WebAssembly) import memory from the environment
     \\  --export-memory                (WebAssembly) export memory to the host (Default unless --import-memory used)
@@ -1129,6 +1154,7 @@ fn buildOutputType(
     var dead_strip_dylibs: bool = false;
     var force_load_objc: bool = false;
     var darwin_options: DarwinOptions = .{};
+    var windows_options: WindowsOptions = .{};
     var discard_local_symbols: bool = false;
     var contains_res_file: bool = false;
     var reference_trace: ?u32 = null;
@@ -1647,6 +1673,8 @@ fn buildOutputType(
                         mod_opts.stack_protector = Compilation.default_stack_protector_buffer_size;
                     } else if (mem.eql(u8, arg, "-fno-stack-protector")) {
                         mod_opts.stack_protector = 0;
+                    } else if (Module.protectsBranches(arg)) {
+                        mod_opts.protect_branches = arg;
                     } else if (mem.eql(u8, arg, "-mred-zone")) {
                         mod_opts.red_zone = true;
                     } else if (mem.eql(u8, arg, "-mno-red-zone")) {
@@ -1999,6 +2027,8 @@ fn buildOutputType(
                         .allow_so_scripts = allow_so_scripts,
                     })) {
                         // Only the linker for Mach-O knows it.
+                    } else if (try windows_options.parse(arena, io, arg, &args_iter)) {
+                        // Only the linker for Windows knows it.
                     } else {
                         fatal("unrecognized parameter: {s}", .{arg});
                     }
@@ -2090,6 +2120,8 @@ fn buildOutputType(
                 assembly,
                 preprocessor,
                 version,
+                /// -fsyntax-only
+                check,
             };
             var c_out_mode: ?COutMode = null;
             var out_path: ?[]const u8 = null;
@@ -2115,8 +2147,13 @@ fn buildOutputType(
                             out_path = it.only_arg;
                         }
                     },
-                    .c, .r => c_out_mode = .object, // -c or -r
-                    .asm_only => c_out_mode = .assembly, // -S
+                    // -c or -r, -S; -fsyntax-only is stronger.
+                    .c, .r => if (c_out_mode != .check) {
+                        c_out_mode = .object;
+                    },
+                    .asm_only => if (c_out_mode != .check) {
+                        c_out_mode = .assembly;
+                    },
                     .preprocess_only => c_out_mode = .preprocessor, // -E
                     .version => {
                         c_out_mode = .version; // --version
@@ -2140,9 +2177,26 @@ fn buildOutputType(
                             .search_strategy = lib_search_strategy,
                             .allow_so_scripts = allow_so_scripts,
                         })) continue;
+                        // The libraries and the linker have to know it too.
+                        if (Module.protectsBranches(it.other_args[0])) {
+                            mod_opts.protect_branches = it.other_args[0];
+                            continue;
+                        }
+                        if (mem.eql(u8, it.other_args[0], "-fsyntax-only")) {
+                            c_out_mode = .check;
+                            disable_c_depfile = true;
+                        }
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
-                    .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
+                    .positional => if (file_ext == null and mem.eql(u8, it.only_arg, "-")) {
+                        // Standard input without `-x`: the language is that of the command, as in
+                        // `cc -dM -E - </dev/null`.
+                        try create_module.c_source_files.append(arena, .{
+                            .owner = undefined,
+                            .src_path = it.only_arg,
+                            .ext = if (arg_mode == .cpp) .cpp else .c,
+                        });
+                    } else switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
                         .assembly, .assembly_with_cpp, .c, .cpp, .ll, .bc, .h, .hpp, .hm, .hmm, .m, .mm => {
                             try create_module.c_source_files.append(arena, .{
                                 // Populated after module creation.
@@ -2256,7 +2310,7 @@ fn buildOutputType(
                     .ignore => {},
                     .driver_punt => {
                         // Never mind what we're doing, just pass the args directly. For example --help.
-                        return process.exit(try clangMain(arena, all_args));
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     },
                     .pic => create_module.opts.pic = true,
                     .no_pic => create_module.opts.pic = false,
@@ -2340,6 +2394,14 @@ fn buildOutputType(
                     .wp => {
                         var split_it = mem.splitScalar(u8, it.only_arg, ',');
                         while (split_it.next()) |preprocessor_arg| {
+                            // Macros and directories are options of the compiler too.
+                            if (mem.startsWith(u8, preprocessor_arg, "-D") or mem.startsWith(u8, preprocessor_arg, "-U") or
+                                mem.startsWith(u8, preprocessor_arg, "-I") or mem.eql(u8, preprocessor_arg, "-P") or
+                                mem.eql(u8, preprocessor_arg, "-C") or mem.eql(u8, preprocessor_arg, "-undef"))
+                            {
+                                try cc_argv.append(arena, preprocessor_arg);
+                                continue;
+                            }
                             if (preprocessor_arg.len >= 3 and
                                 preprocessor_arg[0] == '-' and
                                 preprocessor_arg[2] != '-')
@@ -3001,8 +3063,6 @@ fn buildOutputType(
                     linker_dynamicbase = true;
                 } else if (mem.eql(u8, arg, "--no-dynamicbase")) {
                     linker_dynamicbase = false;
-                } else if (mem.eql(u8, arg, "--high-entropy-va")) {
-                    // This option does not do anything.
                 } else if (mem.eql(u8, arg, "--export-all-symbols")) {
                     create_module.opts.rdynamic = true;
                 } else if (mem.eql(u8, arg, "--color-diagnostics") or
@@ -3025,11 +3085,6 @@ fn buildOutputType(
                     // We don't need to care about these because these args are
                     // for resolving circular dependencies but our linker takes
                     // care of this without explicit args.
-                } else if (mem.eql(u8, arg, "--major-os-version") or
-                    mem.eql(u8, arg, "--minor-os-version"))
-                {
-                    // This option does not do anything.
-                    _ = linker_args_it.nextOrFatal();
                 } else if (mem.eql(u8, arg, "--major-subsystem-version")) {
                     const major = linker_args_it.nextOrFatal();
                     major_subsystem_version = std.fmt.parseUnsigned(u16, major, 10) catch |err| {
@@ -3175,6 +3230,8 @@ fn buildOutputType(
                     .allow_so_scripts = allow_so_scripts,
                 })) {
                     // Only the linker for Mach-O knows it.
+                } else if (try windows_options.parse(arena, io, arg, &linker_args_it)) {
+                    // Only the linker for Windows knows it.
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});
                 }
@@ -3201,10 +3258,14 @@ fn buildOutputType(
             }
 
             // precompiled header syntax: "zig cc -x c-header test.h -o test.pch"
-            const emit_pch = if (file_ext) |fe| switch (fe) {
-                .h, .hpp, .hm, .hmm => c_out_mode == null,
+            // and "sig cc -c test.h -o test.h.gch", as GCC has it.
+            const emit_pch = switch (file_ext orelse named: {
+                const files = create_module.c_source_files.items;
+                break :named if (files.len == 1) files[0].ext orelse Compilation.classifyFileExt(files[0].src_path) else .unknown;
+            }) {
+                .h, .hpp, .hm, .hmm => c_out_mode == null or c_out_mode == .object,
                 else => false,
-            } else false;
+            };
             if (emit_pch) c_out_mode = .preprocessor;
 
             switch (c_out_mode orelse .link) {
@@ -3260,7 +3321,7 @@ fn buildOutputType(
                     // An error message is generated when there is more than 1 C source file.
                     if (create_module.c_source_files.items.len != 1) {
                         // For example `zig cc` and no args should print the "no input files" message.
-                        return process.exit(try clangMain(arena, all_args));
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     }
                     if (emit_pch) {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
@@ -3276,6 +3337,16 @@ fn buildOutputType(
                             clang_preprocessor_mode = .stdout;
                         }
                     }
+                },
+                .check => {
+                    create_module.opts.output_mode = .Obj;
+                    emit_bin = .no;
+                    if (create_module.c_source_files.items.len == 0) {
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
+                    }
+                    // This process ends behind the first one.
+                    if (create_module.c_source_files.items.len != 1) fatal("-fsyntax-only takes one file at a time", .{});
+                    clang_preprocessor_mode = .check;
                 },
                 .version => {
                     // We can't allow control flow to reach the simpler logic
@@ -3298,7 +3369,7 @@ fn buildOutputType(
             {
                 // For example `zig cc` and no args should print the "no input files" message.
                 // There could be other reasons to punt to clang, for example, --help.
-                return process.exit(try clangMain(arena, all_args));
+                return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
             }
         },
     }
@@ -3522,6 +3593,14 @@ fn buildOutputType(
     if (target.ofmt != .macho and darwin_options.any()) {
         fatal("options for Darwin's linker were given, but the output is {t}", .{target.ofmt});
     }
+    if (windows_options.any()) {
+        if (target.ofmt != .coff)
+            fatal("options for the linker of Windows were given, but the output is {t}", .{target.ofmt});
+        if (create_module.resolved_options.output_mode != .Exe and create_module.resolved_options.link_mode != .dynamic)
+            fatal("options for the linker of Windows were given, but the output is not a program or a dynamic library", .{});
+        if (create_module.resolved_options.use_lld)
+            fatal("LLD does not take these options for the linker of Windows; use -fno-lld", .{});
+    }
     if (darwin_options.exported) |*set| for (set.names.keys()) |name| {
         try linker_export_symbol_names.append(arena, name);
         // Members of archives are linked for it, and it has to exist.
@@ -3560,7 +3639,7 @@ fn buildOutputType(
         })
         fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
 
-    if (linker_defsyms.items.len != 0 and
+    if (linker_defsyms.items.len != 0 and !(target.ofmt == .coff and !create_module.resolved_options.use_lld) and
         (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
         fatal("this linker does not support --defsym", .{});
     if ((linker_script != null or version_script != null) and
@@ -3576,16 +3655,6 @@ fn buildOutputType(
         }
         if (contains_res_file) {
             fatal("res files are not allowed unless the target object format is coff (Windows/UEFI)", .{});
-        }
-    }
-
-    if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff) {
-        const total_obj_count = create_module.c_source_files.items.len +
-            @intFromBool(root_src_file != null) +
-            create_module.rc_source_files.items.len +
-            link.countObjectInputs(create_module.link_inputs.items);
-        if (total_obj_count > 1) {
-            fatal("{s} does not support linking multiple objects into one", .{@tagName(target.ofmt)});
         }
     }
 
@@ -3935,6 +4004,7 @@ fn buildOutputType(
         .dead_strip_dylibs = dead_strip_dylibs,
         .force_load_objc = force_load_objc,
         .darwin = darwin_options,
+        .windows = windows_options,
         .discard_local_symbols = discard_local_symbols,
         .reference_trace = reference_trace,
         .pdb_out_path = pdb_out_path,
@@ -4564,6 +4634,8 @@ fn createModule(
         error.OutOfMemory => |e| return e,
     };
     cli_mod.resolved = mod;
+    if (mod.whyNoBranches(create_module.resolved_options)) |why|
+        fatal("unable to create module {q}: {s}: {s}", .{ name, mod.protect_branches, why });
 
     for (create_module.c_source_files.items[cli_mod.c_source_files_start..cli_mod.c_source_files_end]) |*item| item.owner = mod;
 
@@ -5837,6 +5909,12 @@ fn argsCopyZ(alloc: Allocator, args: []const []const u8) ![:null]?[*:0]u8 {
     return argv;
 }
 
+/// The whole command line for Clang, or in a compiler without it the answer to what it asks.
+fn clangOrQueries(arena: Allocator, io: Io, environ_map: *const process.Environ.Map, args: []const []const u8) error{OutOfMemory}!u8 {
+    if (!build_options.have_llvm) return @import("cc_queries.sig").main(arena, io, environ_map, args);
+    return clangMain(arena, args);
+}
+
 pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
         fatal("this use of `sig cc` and `sig c++` needs Clang, which is no longer part of Sig", .{});
@@ -6085,9 +6163,7 @@ pub const ClangArgIterator = struct {
             },
             .remaining_args_joined => {
                 const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    @panic("TODO");
-                }
+                if (prefix_len != 0) fatal("{q} is not supported", .{arg});
             },
             .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
                 // Example `-sectcreate <arg1> <arg2> <arg3>`.

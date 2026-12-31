@@ -63,6 +63,11 @@ pub const unknown_pragma: Diagnostic = .{
     .kind = .off,
 };
 
+pub const bpf_relocatable: Diagnostic = .{
+    .fmt = "relocatable access to fields (CO-RE) is not supported without Clang; define BPF_NO_PRESERVE_ACCESS_INDEX to use this kernel's own layout",
+    .kind = .@"error",
+};
+
 pub const line_simple_digit: Diagnostic = .{
     .fmt = "#line directive requires a simple digit sequence",
     .kind = .@"error",

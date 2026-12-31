@@ -116,7 +116,7 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
         errdefer out.deinit(zcu.gpa);
-        try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out);
+        try shell.wrap(zcu, mod, func.ty, &out);
         return out;
     }
     return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: not supported: {s}", .{front.why});
@@ -673,6 +673,7 @@ const Job = struct {
             .varargs = if (!zcu.typeToFunc(cx.fn_type).?.is_var_args) .no else if (abi.wide) .above else .home,
             .gp = if (!pic) .none else if (abi.wide) .kept else .lost,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);

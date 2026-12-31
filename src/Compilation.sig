@@ -1286,6 +1286,7 @@ pub const cache_helpers = struct {
         hh.add(mod.unwind_tables);
         hh.add(mod.no_builtin);
         hh.add(mod.patchable_function_entry);
+        hh.addBytes(mod.protect_branches);
         hh.addListOfBytes(mod.cc_argv);
     }
 
@@ -1350,6 +1351,8 @@ pub const ClangPreprocessorMode = enum {
     pch,
     /// `--version`
     version,
+    /// `-fsyntax-only`: no output at all.
+    check,
 };
 
 pub const SystemLib = link.SystemLib;
@@ -1597,6 +1600,8 @@ pub const CreateOptions = struct {
     force_load_objc: bool = false,
     /// (Darwin) Further options of the linker for Mach-O
     darwin: link.File.OpenOptions.DarwinOptions = .{},
+    /// (Windows) Further options of the linker for COFF
+    windows: link.File.OpenOptions.WindowsOptions = .{},
     /// Whether local symbols should be discarded from the symbol table.
     discard_local_symbols: bool = false,
     /// (Windows) PDB source path prefix to instruct the linker how to resolve relative
@@ -2295,6 +2300,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .dead_strip_dylibs = options.dead_strip_dylibs,
             .force_load_objc = options.force_load_objc,
             .darwin = options.darwin,
+            .windows = options.windows,
             .discard_local_symbols = options.discard_local_symbols,
             .pdb_source_path = options.pdb_source_path,
             .pdb_out_path = options.pdb_out_path,
@@ -3664,6 +3670,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.minor_subsystem_version);
     man.hash.addOptionalBytes(opts.pdb_source_path);
     man.hash.addOptionalBytes(opts.module_definition_file);
+    opts.windows.hash(man);
 }
 
 fn emitFromCObject(
@@ -5487,13 +5494,15 @@ fn compileWithoutClang(
         .target = &mod.resolved_target.result,
         .lib_dir = comp.dirs.sig_lib.path orelse "",
         .language = switch (ext) {
-            .c => .c,
+            // A header is read alone for errors and as a precompiled one.
+            .c, .h => .c,
             .assembly => .assembly,
             .assembly_with_cpp => .assembly_with_cpp,
-            .cpp => .cpp,
+            .cpp, .hpp => .cpp,
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
         .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+        .named = try comp.nameOfOutput(arena, c_object.src.src_path),
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -5505,8 +5514,10 @@ fn compileWithoutClang(
             std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
         }
         if (failed) std.process.exit(1);
+        // Nothing was made, and that was the wish.
+        for (args) |arg| if (mem.eql(u8, arg, "-###")) std.process.exit(0);
         switch (comp.clang_preprocessor_mode) {
-            .stdout, .version => std.process.exit(0),
+            .stdout, .version, .check => std.process.exit(0),
             else => return,
         }
     }
@@ -5534,6 +5545,21 @@ fn compileWithoutClang(
         break :make made;
     };
     return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+}
+
+/// What the user of `sig cc` calls the object of a source, for rules of make (`-MMD` alone): the
+/// compiler itself writes to the cache. Null: the name of the source says it.
+fn nameOfOutput(comp: *const Compilation, arena: Allocator, source: []const u8) Allocator.Error!?[]const u8 {
+    if (!comp.clang_passthrough_mode) return null;
+    if (comp.emit_asm) |path| return path;
+    const lf = comp.bin_file orelse return null;
+    const whole = try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path});
+    if (comp.config.output_mode == .Obj) return whole;
+    const base = whole[0 .. whole.len - fs.path.extension(whole).len];
+    if (mem.eql(u8, fs.path.basename(base), "a")) return null;
+    if (comp.c_source_files.len == 1) return whole;
+    // One program of several files: a rule for each.
+    return try arena.print("{s}-{s}.o", .{ base, fs.path.stem(source) });
 }
 
 fn updateCObject(
@@ -5673,6 +5699,8 @@ fn updateCObject(
                 .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
                 .stdout => argv.appendAssumeCapacity("-E"),
                 .version => argv.appendAssumeCapacity("--version"),
+                // The option is there already.
+                .check => {},
             }
 
             if (comp.emit_asm != null) {
@@ -5724,6 +5752,8 @@ fn updateCObject(
             .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
             .stdout => argv.appendAssumeCapacity("-E"),
             .version => argv.appendAssumeCapacity("--version"),
+            // The option is there already.
+            .check => {},
         }
         if (out_diag_path) |diag_file_path| {
             argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
@@ -5771,7 +5801,7 @@ fn updateCObject(
                             std.process.exit(code);
                         }
                         switch (comp.clang_preprocessor_mode) {
-                            .stdout, .version => std.process.exit(0),
+                            .stdout, .version, .check => std.process.exit(0),
                             else => {},
                         }
                     },
@@ -5813,7 +5843,7 @@ fn updateCObject(
                 }
             }
             if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
-                .stdout, .version => std.process.exit(0),
+                .stdout, .version, .check => std.process.exit(0),
                 else => {},
             };
         }
@@ -6883,6 +6913,7 @@ pub fn addCCArgs(
         } else {
             try argv.append(arena, "-fno-stack-protector");
         }
+        if (mod.protect_branches.len != 0) try argv.append(arena, mod.protect_branches);
 
         try argv.append(arena, if (mod.no_builtin) "-fno-builtin" else "-fbuiltin");
 
@@ -7586,6 +7617,7 @@ fn buildOutputFromZig(
             .stack_protector = 0,
             .red_zone = comp.root_mod.red_zone,
             .omit_frame_pointer = comp.root_mod.omit_frame_pointer,
+            .protect_branches = comp.root_mod.branchesOfLibraries(),
             .unwind_tables = comp.root_mod.unwind_tables,
             .optimize_mode = optimize_mode,
             .no_builtin = true,
@@ -7770,6 +7802,7 @@ pub fn build_crt_file(
             .sanitize_thread = false,
             .red_zone = comp.root_mod.red_zone,
             .omit_frame_pointer = comp.root_mod.omit_frame_pointer,
+            .protect_branches = comp.root_mod.branchesOfLibraries(),
             .valgrind = false,
             .unwind_tables = comp.root_mod.unwind_tables,
             .optimize_mode = comp.compilerRtOptMode(),

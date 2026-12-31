@@ -157,7 +157,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     var out: ?Mir = null;
     if (!try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return null;
     errdefer out.?.deinit(zcu.gpa);
-    try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out.?);
+    try shell.wrap(zcu, mod, func.ty, &out.?);
     return out.?;
 }
 

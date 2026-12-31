@@ -171,6 +171,9 @@ pub fn calcLoadCommandsSizeObject(macho_file: *MachO) u32 {
         sizeofcmds += @sizeOf(macho.version_min_command);
     }
 
+    // LC_LINKER_OPTION
+    for (macho_file.linker_options.items) |command| sizeofcmds += command.len;
+
     return @as(u32, @intCast(sizeofcmds));
 }
 

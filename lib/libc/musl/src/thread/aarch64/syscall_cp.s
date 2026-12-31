@@ -15,6 +15,7 @@
 .hidden __syscall_cp_asm
 .type __syscall_cp_asm,%function
 __syscall_cp_asm:
+	hint #34 // bti c
 __cp_begin:
 	ldr w0,[x0]
 	cbnz w0,__cp_cancel
@@ -30,3 +31,15 @@ __cp_end:
 	ret
 __cp_cancel:
 	b __cancel
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",%note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000000
+	.long 4
+	.long 3
+	.long 0

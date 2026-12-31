@@ -1139,7 +1139,7 @@ pub fn generate(
 
     if (shell.refusal(zcu, function.target, func.ty)) |what| return function.fail("not supported: {s}", .{what});
     if (shell.needed(function.target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) {
-        const x = shell.make(zcu, function.target, func.ty, null);
+        const x = shell.make(zcu, mod, func.ty, null);
         try function.asmRawBytes(x.bytes()[0..x.call]);
         try function.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(@intCast(x.cfa)));
         try function.asmRawBytes(x.bytes()[x.call..]);
@@ -2197,6 +2197,7 @@ fn gen(
     for (0..self.mod.patchable_function_entry) |_| {
         try self.asmOpOnly(.{ ._, .nop });
     }
+    if (self.mod.branches().landing) try self.asmOpOnly(.{ ._64, .endbr });
 
     if (fn_info.cc != .naked) {
         try self.asmRegister(.{ ._, .push }, .rbp);
@@ -178782,7 +178783,7 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large) table: {
+    if (!zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large and !cg.mod.branches().landing) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;

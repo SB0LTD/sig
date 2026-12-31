@@ -11,6 +11,7 @@
 const std = @import("std");
 const InternPool = @import("../InternPool.sig");
 const Type = @import("../Type.sig");
+const Module = @import("../Module.sig");
 const Zcu = @import("../Zcu.sig");
 const Cc = std.lang.CallingConvention;
 
@@ -168,10 +169,18 @@ pub const Shell = struct {
 };
 
 /// The shell of a function that needs one. `body`: its code, or null when it is not known yet.
-pub fn make(zcu: *Zcu, target: *const std.Target, fn_ty: InternPool.Index, body: ?[]const u8) Shell {
+pub fn make(zcu: *Zcu, mod: *const Module, fn_ty: InternPool.Index, body: ?[]const u8) Shell {
     const info = zcu.typeToFunc(.fromInterned(fn_ty)).?;
+    const target = &mod.resolved_target.result;
     const cpu = &target.cpu;
     var s: Shell = .{ .endian = cpu.arch.endian() };
+    // `-fcf-protection`: the processor comes here for an interrupt or through an address.
+    if (mod.branches().landing) switch (cpu.arch) {
+        .x86_64 => s.put(&.{ 0xf3, 0x0f, 0x1e, 0xfa }), // endbr64
+        .x86 => s.put(&.{ 0xf3, 0x0f, 0x1e, 0xfb }), // endbr32
+        else => {},
+    };
+    const marks = Aarch64Marks.of(mod);
     switch (info.cc) {
         .x86_64_interrupt => x86_64Interrupt(&s, .{
             .code = info.param_types.len > 1,
@@ -198,11 +207,11 @@ pub fn make(zcu: *Zcu, target: *const std.Target, fn_ty: InternPool.Index, body:
         },
         .aarch64_preserve_most => {
             s.endian = .little;
-            aarch64PreserveMost(&s);
+            aarch64PreserveMost(&s, marks);
         },
         .aarch64_vfabi => {
             s.endian = .little;
-            aarch64Vectors(&s);
+            aarch64Vectors(&s, marks);
         },
         .riscv64_interrupt, .riscv32_interrupt => |o| riscvInterrupt(&s, .{
             .wide = target.ptrBitWidth() == 64,
@@ -235,12 +244,12 @@ pub fn make(zcu: *Zcu, target: *const std.Target, fn_ty: InternPool.Index, body:
 
 /// Puts the shell in front of `mir`, which has its code in `code` or `bytes`, and places in the
 /// code in fields `at`. How the frame is undone is not said of it: callers end there.
-pub fn wrap(zcu: *Zcu, target: *const std.Target, fn_ty: InternPool.Index, mir: anytype) std.mem.Allocator.Error!void {
+pub fn wrap(zcu: *Zcu, mod: *const Module, fn_ty: InternPool.Index, mir: anytype) std.mem.Allocator.Error!void {
     const gpa = zcu.gpa;
     const Mir = @TypeOf(mir.*);
-    if (!needed(target, zcu.typeToFunc(.fromInterned(fn_ty)).?.cc)) return;
+    if (!needed(&mod.resolved_target.result, zcu.typeToFunc(.fromInterned(fn_ty)).?.cc)) return;
     const name = if (@hasField(Mir, "code")) "code" else "bytes";
-    const shell = make(zcu, target, fn_ty, @field(mir, name));
+    const shell = make(zcu, mod, fn_ty, @field(mir, name));
     const all = try std.mem.concat(gpa, u8, &.{ shell.bytes(), @field(mir, name) });
     gpa.free(@field(mir, name));
     @field(mir, name) = all;
@@ -364,7 +373,23 @@ fn x86_64PreserveMost(s: *Shell, o: struct { rax: bool, rdx: bool, win: bool }) 
 fn aarch64Pair(op: u32, scale: u5, a: u32, off: u32) u32 {
     return op | ((off >> scale) << 15) | ((a + 1) << 10) | (31 << 5) | a;
 }
-fn aarch64PreserveMost(s: *Shell) void {
+/// `-mbranch-protection`: the first instruction, and the one in front of the return.
+const Aarch64Marks = struct {
+    first: ?u32 = null,
+    last: ?u32 = null,
+
+    fn of(mod: *const Module) Aarch64Marks {
+        const b = mod.branches();
+        // The shell always stores the return address. Signing is a landing place too.
+        if (b.sign != .none) return if (b.key_b)
+            .{ .first = 0xd503_237f, .last = 0xd503_23ff } // pacibsp, autibsp
+        else
+            .{ .first = 0xd503_233f, .last = 0xd503_23bf }; // paciasp, autiasp
+        return if (b.landing) .{ .first = 0xd503_245f } else .{}; // bti c
+    }
+};
+fn aarch64PreserveMost(s: *Shell, marks: Aarch64Marks) void {
+    if (marks.first) |x| s.word(x);
     s.words(&.{ 0xa9bb_7bfd, 0x9100_03fd }); // stp x29, x30, [sp, #-80]!; mov x29, sp
     for ([_]u32{ 9, 11, 13 }, 0..) |r, i| s.word(aarch64Pair(0xa900_0000, 3, r, @intCast(16 + 16 * i)));
     s.word(0xf900_23ef); // str x15, [sp, #64]
@@ -372,18 +397,23 @@ fn aarch64PreserveMost(s: *Shell) void {
     const at = s.n;
     s.word(0);
     for ([_]u32{ 9, 11, 13 }, 0..) |r, i| s.word(aarch64Pair(0xa940_0000, 3, r, @intCast(16 + 16 * i)));
-    s.words(&.{ 0xf940_23ef, 0xa8c5_7bfd, 0xd65f_03c0 }); // ldr x15, [sp, #64]; ldp x29, x30, [sp], #80; ret
+    s.words(&.{ 0xf940_23ef, 0xa8c5_7bfd }); // ldr x15, [sp, #64]; ldp x29, x30, [sp], #80
+    if (marks.last) |x| s.word(x);
+    s.word(0xd65f_03c0); // ret
     s.setWord(at, 0x9400_0000 | ((s.n - at) / 4)); // bl
 }
 /// All of q8 to q23 stays as it was; a function of C keeps the lower halves of the first eight.
-fn aarch64Vectors(s: *Shell) void {
+fn aarch64Vectors(s: *Shell, marks: Aarch64Marks) void {
+    if (marks.first) |x| s.word(x);
     s.words(&.{ 0xa9af_7bfd, 0x9100_03fd }); // stp x29, x30, [sp, #-272]!; mov x29, sp
     for (0..8) |i| s.word(aarch64Pair(0xad00_0000, 4, @intCast(8 + 2 * i), @intCast(16 + 32 * i)));
     s.call = s.n;
     const at = s.n;
     s.word(0);
     for (0..8) |i| s.word(aarch64Pair(0xad40_0000, 4, @intCast(8 + 2 * i), @intCast(16 + 32 * i)));
-    s.words(&.{ 0xa8d1_7bfd, 0xd65f_03c0 }); // ldp x29, x30, [sp], #272; ret
+    s.word(0xa8d1_7bfd); // ldp x29, x30, [sp], #272
+    if (marks.last) |x| s.word(x);
+    s.word(0xd65f_03c0); // ret
     s.setWord(at, 0x9400_0000 | ((s.n - at) / 4)); // bl
 }
 
@@ -661,10 +691,14 @@ test "x86-64" {
 
 test "ARM64" {
     var s: Shell = .{};
-    aarch64Vectors(&s);
+    aarch64Vectors(&s, .{});
     const x = s.bytes();
     try testing.expectEqual(0xad00_a7e8, std.mem.readInt(u32, x[8..12], .little)); // stp q8, q9, [sp, #16]
     try testing.expectEqual(0x9400_0000 + (s.n - s.call) / 4, std.mem.readInt(u32, x[s.call..][0..4], .little));
+    s = .{};
+    aarch64PreserveMost(&s, .{ .first = 0xd503_233f, .last = 0xd503_23bf });
+    try testing.expectEqual(0xd503_233f, std.mem.readInt(u32, s.bytes()[0..4], .little));
+    try testing.expectEqual(0xd503_23bf, std.mem.readInt(u32, s.bytes()[s.n - 8 ..][0..4], .little));
 }
 
 test "RISC-V" {

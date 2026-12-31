@@ -106,6 +106,7 @@ comptime {
     symbol(&__negxf2, "__negxf2");
 
     // other
+    if (builtin.cpu.arch == .m68k) _ = @import("compiler_rt/m68k.sig");
     _ = @import("compiler_rt/powiXf2.sig");
     _ = @import("compiler_rt/mulc3.sig");
     _ = @import("compiler_rt/divc3.sig");

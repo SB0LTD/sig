@@ -67,6 +67,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
             .stack_protector = 0,
             .red_zone = comp.root_mod.red_zone,
             .omit_frame_pointer = comp.root_mod.omit_frame_pointer,
+            .protect_branches = comp.root_mod.branchesOfLibraries(),
             .valgrind = false,
             .sanitize_c = .off,
             .sanitize_thread = false,

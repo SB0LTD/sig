@@ -54,6 +54,8 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     var cmd: sig_build.Command_Buffer = .{};
     try cmd.appendArg(compiler);
     try cmd.appendArg("build-exe");
+    try cmd.appendArg("-fno-llvm");
+    try cmd.appendArg("-fno-lld");
     // Target, CPU, optimization and threading are per-module CLI options;
     // they must precede the root -M declaration or they silently apply to no
     // module and a host executable is emitted instead.
@@ -152,6 +154,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try ctx.options.put("mem-leak-frames", "0");
     try ctx.options.put("tracy-callstack-depth", "0");
     try ctx.options.put("skip-non-native", "false");
+    try ctx.options.put("without-zpm", "true");
 
     _ = try ctx.addStep(
         "update-zig1",

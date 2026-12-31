@@ -88,7 +88,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     var out: ?Mir = null;
     if (!try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return null;
     errdefer out.?.deinit(zcu.gpa);
-    try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out.?);
+    try shell.wrap(zcu, mod, func.ty, &out.?);
     return out.?;
 }
 
@@ -461,6 +461,9 @@ const Job = struct {
         const call_align: u32 = cx.target.stackAlignment();
         // The operation there is no code for.
         var refused: ir.Op = .nop;
+        const landing = mod.branches().landing;
+        // `x86.generate` writes it with the frame, which this one has not.
+        if (landing and cc == .naked) try sink.code.bytes(&.{ 0xf3, 0x0f, 0x1e, 0xfb }); // endbr32
         const conf: x86.Config = .{
             .sse41 = cpu.has(.x86, .sse4_1),
             .popcnt = cpu.has(.x86, .popcnt),
@@ -470,6 +473,7 @@ const Job = struct {
             .call_align = call_align,
             .pop = b.pop,
             .naked = cc == .naked,
+            .landing = landing,
             .how = how,
             .refused = &refused,
         };
@@ -483,6 +487,7 @@ const Job = struct {
         errdefer vars.deinit(cx.gpa);
         j.out.* = try finish(cx, f.places, j.func.owner_nav, &sink, if (cc == .naked) null else .{
             .saved = @intCast(frame.saved_gp),
+            .head = if (landing) 4 else 0,
             .body = if (labels[0] == none) 0 else labels[0],
         });
         j.out.*.?.vars = vars;
@@ -566,7 +571,7 @@ const Sink = struct {
                 // mov eax, gs:[offset]
                 .thread => |offset| {
                     var x = [6]u8{ 0x65, 0xa1, 0, 0, 0, 0 };
-                    std.mem.writeInt(u32, x[2..6], offset, .little);
+                    std.mem.writeInt(i32, x[2..6], offset, .little);
                     return s.code.bytes(&x);
                 },
                 .symbol => return s.refuse("a guard value"), // the front end loads it
@@ -754,7 +759,8 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.
         } else if (r.sym < s.syms.len) switch (s.syms[r.sym]) {
             .nav, .tls => |nav| x.target = .{ .nav = nav },
             .uav => |uav| x.target = .{ .uav = uav },
-            .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
+            // Fastcall functions have the whole name of the object file here.
+            .name => |name| x.target = if (name[0] == '@') .{ .raw = try gpa.dupe(u8, name) } else .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
             .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of an instruction"),

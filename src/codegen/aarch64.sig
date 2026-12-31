@@ -479,6 +479,8 @@ pub fn generate(
     // The arguments are not in these registers.
     if (isel.counts) try isel.coveragePoint(.ip0, .ip1);
     if (guarded) try isel.saveStackGuard();
+    // The body is written from its end.
+    if (func_type.cc == .naked and mod.branches().landing) try isel.emit(.hint(34)); // bti c
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
     // its own body (typically inline asm), with no register saves, no stack

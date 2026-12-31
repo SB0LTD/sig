@@ -24,6 +24,9 @@ pub const Of = enum {
     dtpoff,
 };
 
+const nop = 0xd503_201f;
+const bti_c = 0xd503_245f;
+
 /// Null: this linker does not do it. Whole words are not here.
 pub fn of(r: R) ?Of {
     return switch (r) {
@@ -123,7 +126,6 @@ pub fn applyDescriptor(r: R, code: []u8, what: union(enum) {
     /// The offset from the thread pointer is known.
     known: u64,
 }) error{ RelocationMisaligned, RelocationOverflow }!void {
-    const nop = 0xd503_201f;
     std.mem.writeInt(u32, code[0..4], switch (what) {
         .ask => switch (r) {
             .TLSDESC_ADR_PAGE21 => 0x9000_0000, // adrp x0, 0
@@ -149,20 +151,21 @@ pub fn applyDescriptor(r: R, code: []u8, what: union(enum) {
     }
 }
 
-/// The start of the PLT, for functions that are not found yet. x16 has the address of a slot.
+/// The start of the PLT, for functions that are not found yet. x16 has the address of a slot, and the
+/// jump that came here is an indirect one.
 pub fn pltHeader(plt: u64, got_plt: u64) error{ RelocationMisaligned, RelocationOverflow }![32]u8 {
     var code: [32]u8 = undefined;
     for ([_]u32{
+        bti_c,
         0xa9bf_7bf0, // stp x16, x30, [sp, #-16]!
         0x9000_0010, // adrp x16, .got.plt + 16
         0xf940_0211, // ldr x17, [x16, #:lo12:.got.plt + 16]
         0x9100_0210, // add x16, x16, #:lo12:.got.plt + 16
         0xd61f_0220, // br x17
-        0xd503_201f,
-        0xd503_201f,
-        0xd503_201f,
+        nop,
+        nop,
     }, 0..) |word, i| std.mem.writeInt(u32, code[4 * i ..][0..4], word, .little);
-    try slotAddress(code[4..], plt +% 4, got_plt +% 16);
+    try slotAddress(code[8..], plt +% 8, got_plt +% 16);
     return code;
 }
 pub fn pltEntry(entry: u64, slot: u64) error{ RelocationMisaligned, RelocationOverflow }![16]u8 {
@@ -174,6 +177,15 @@ pub fn pltEntry(entry: u64, slot: u64) error{ RelocationMisaligned, RelocationOv
         0xd61f_0220, // br x17
     }, 0..) |word, i| std.mem.writeInt(u32, code[4 * i ..][0..4], word, .little);
     try slotAddress(&code, entry, slot);
+    return code;
+}
+/// The same where indirect branches only reach marks (`-mbranch-protection`): the address of an entry
+/// may be that of the function for the program.
+pub fn pltMarkedEntry(entry: u64, slot: u64) error{ RelocationMisaligned, RelocationOverflow }![24]u8 {
+    var code: [24]u8 = undefined;
+    std.mem.writeInt(u32, code[0..4], bti_c, .little);
+    code[4..20].* = try pltEntry(entry +% 4, slot);
+    std.mem.writeInt(u32, code[20..24], nop, .little);
     return code;
 }
 fn slotAddress(code: []u8, place: u64, slot: u64) error{ RelocationMisaligned, RelocationOverflow }!void {
@@ -215,4 +227,6 @@ test "PLT" {
     try std.testing.expectEqual(0x9000_0110, std.mem.readInt(u32, entry[0..4], .little)); // adrp x16, .+0x20000
     try std.testing.expectEqual(0xf940_0e11, std.mem.readInt(u32, entry[4..8], .little)); // ldr x17, [x16, #24]
     try std.testing.expectEqual(0x9100_6210, std.mem.readInt(u32, entry[8..12], .little)); // add x16, x16, #24
+    const marked = try pltMarkedEntry(0x1_001c, 0x3_0018);
+    try std.testing.expectEqualSlices(u8, &entry, marked[4..20]);
 }

@@ -376,7 +376,7 @@ pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
         .stage2_aarch64, .stage2_arm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
-        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
+        .stage2_loongarch, .stage2_mips, .stage2_m68k, .stage2_powerpc, .stage2_s390x, .stage2_sparc64 => supportsTailCall(target, backend),
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and (target.cpu.arch.isX86()),
         else => false,
     };
@@ -402,17 +402,20 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
             else => false,
         },
         .stage2_riscv64, .stage2_loongarch, .stage2_arm => !lacksOptimizer(target, backend, .panic_fn) and switch (target.os.tag) {
-            // Android has its own place for the value on RISC-V.
-            .linux => !(target.abi.isAndroid() and target.cpu.arch.isRiscv()),
+            // There is no Android for RV32: nothing says where the value would be.
+            .linux => !(target.cpu.arch == .riscv32 and target.abi.isAndroid()),
             .freebsd, .netbsd, .openbsd => true,
             else => false,
         },
-        .stage2_x86 => switch (target.os.tag) {
+        .stage2_powerpc, .stage2_s390x, .stage2_sparc64, .stage2_mips, .stage2_m68k => supportsTailCall(target, backend) and switch (target.os.tag) {
             .linux, .freebsd, .netbsd, .openbsd => true,
-            // Microsoft's check takes the value in ecx and has a name of its own.
-            .windows => target.abi != .msvc,
             else => false,
         },
+        .stage2_x86 => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd, .openbsd, .windows => true,
+            else => false,
+        },
+        // Also WebAssembly, whose return addresses are where no program can write.
         else => false,
     };
 }
@@ -1085,11 +1088,11 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
+            .stage2_llvm, .stage2_arm, .stage2_bpf, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
+            .stage2_llvm, .stage2_arm, .stage2_bpf, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {

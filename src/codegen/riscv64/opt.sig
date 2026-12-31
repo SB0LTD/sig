@@ -11,6 +11,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const floatAbi = @import("../../link/riscv.sig").floatAbi;
@@ -256,7 +257,7 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     front.why = "too large";
     if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
         errdefer out.deinit(zcu.gpa);
-        try shell.wrap(zcu, &mod.resolved_target.result, func.ty, &out);
+        try shell.wrap(zcu, mod, func.ty, &out);
         return out;
     }
     return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: not supported: {s}", .{front.why});
@@ -572,6 +573,10 @@ const Job = struct {
             switch (x) {
                 .breakpoint => m.* = if (short) 2 else 4,
                 .count => m.* = 20,
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, short);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -1011,7 +1016,12 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
                 try o.put(r.at + 16, .{ .op = .sb, .b = t1, .a = t0 });
                 try points.append(gpa, r.at + 20);
             },
-            .uav, .lazy, .tls, .cas16, .guard, .pause, .prefetch => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const guard = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..guard.len], guard);
+            },
+            .uav, .lazy, .tls, .cas16, .pause, .prefetch => return no("call of data"),
         }
     }
 

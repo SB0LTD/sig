@@ -213,7 +213,7 @@ fn parseLongOption(args_it: anytype, config: *Cli_Config, arg: []const u8) Parse
             return error.MissingZigLibDir;
         }
     } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
-        // Additional search prefix for LLVM discovery, headers, etc.
+        // Additional search prefix for libraries, headers, etc.
         if (args_it.next() catch return error.DecodeError) |value| {
             if (value.len > PATH_BUF_SIZE) return error.PathTooLong;
             // Store as a known -D option so discovery steps can read it.

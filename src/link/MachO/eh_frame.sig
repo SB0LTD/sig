@@ -14,9 +14,13 @@ pub const Cie = struct {
         defer tracy.end();
 
         const data = cie.getData(macho_file);
-        const aug = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(data.ptr + 9)), 0);
+        if (data.len < 10) return cie.unsupported(macho_file, "size");
+        const aug_len = std.mem.findScalar(u8, data[9..], 0) orelse
+            return cie.unsupported(macho_file, "augmentation string");
+        const aug = data[9..][0..aug_len];
 
-        if (aug[0] != 'z') return; // TODO should we error out?
+        // Without it, the pointers would be absolute addresses, which no compiler for Darwin makes.
+        if (!std.mem.startsWith(u8, aug, "z")) return cie.unsupported(macho_file, "augmentation string");
 
         var reader: std.Io.Reader = .fixed(data[9 + aug.len + 1 ..]);
 
@@ -28,34 +32,39 @@ pub const Cie = struct {
         for (aug[1..]) |ch| switch (ch) {
             'R' => {
                 const enc: DW.EH.PE = @bitCast(try reader.takeByte());
-                if (enc.rel != .pcrel) {
-                    @panic("unexpected pointer encoding"); // TODO error
-                }
-
+                if (enc.rel != .pcrel or enc.indirect) return cie.unsupported(macho_file, "pointer encoding");
                 switch (enc.type) {
                     .sdata4 => cie.address_ptr_size = .p32,
                     .absptr => cie.address_ptr_size = .p64,
-                    else => @panic("unexpected pointer encoding"), // TODO error
+                    else => return cie.unsupported(macho_file, "pointer encoding"),
                 }
             },
             'P' => {
                 const enc: DW.EH.PE = @bitCast(try reader.takeByte());
                 if (enc != @as(DW.EH.PE, .{ .type = .sdata4, .rel = .pcrel, .indirect = true })) {
-                    @panic("unexpected personality pointer encoding"); // TODO error
+                    return cie.unsupported(macho_file, "personality pointer encoding");
                 }
                 _ = try reader.takeInt(u32, .little); // personality pointer
             },
             'L' => {
                 const enc: DW.EH.PE = @bitCast(try reader.takeByte());
+                if (enc.rel != .pcrel or enc.indirect) return cie.unsupported(macho_file, "LSDA pointer encoding");
                 switch (enc.type) {
                     .sdata4 => cie.lsda_size = .p32,
                     .absptr => cie.lsda_size = .p64,
-                    else => @panic("unexpected lsda encoding"), // TODO error
+                    else => return cie.unsupported(macho_file, "LSDA pointer encoding"),
                 }
             },
             'S' => {}, // skip
-            else => @panic("unexpected augmentation string"), // TODO error
+            else => return cie.unsupported(macho_file, "augmentation string"),
         };
+    }
+
+    fn unsupported(cie: *const Cie, macho_file: *MachO, what: []const u8) error{ OutOfMemory, MalformedObject } {
+        macho_file.reportParseError2(cie.file, "unsupported {s} in the CIE at offset 0x{x} of __eh_frame", .{
+            what, cie.offset,
+        }) catch |err| return err;
+        return error.MalformedObject;
     }
 
     pub inline fn getSize(cie: Cie) u32 {
@@ -80,11 +89,10 @@ pub const Cie = struct {
 
     pub fn eql(cie: Cie, other: Cie, macho_file: *MachO) bool {
         if (!std.mem.eql(u8, cie.getData(macho_file), other.getData(macho_file))) return false;
-        if (cie.personality != null and other.personality != null) {
-            if (cie.personality.?.index != other.personality.?.index) return false;
-        }
-        if (cie.personality != null or other.personality != null) return false;
-        return true;
+        if (cie.personality == null and other.personality == null) return true;
+        // The indexes are those of the object that each of them is from.
+        return cie.getPersonality(macho_file) == other.getPersonality(macho_file) and
+            cie.getPersonality(macho_file) != null;
     }
 
     pub fn fmt(cie: Cie, macho_file: *MachO) std.fmt.Alt(Format, Format.default) {
@@ -141,7 +149,7 @@ pub const Fde = struct {
 
         // Associate with a CIE
         const cie_ptr = std.mem.readInt(u32, data[4..8], .little);
-        const cie_offset = fde.offset + 4 - cie_ptr;
+        const cie_offset = @as(u64, fde.offset) + 4 -% cie_ptr;
         const cie_index = for (object.cies.items, 0..) |cie, cie_index| {
             if (cie.offset == cie_offset) break @as(Cie.Index, @intCast(cie_index));
         } else null;
@@ -155,13 +163,21 @@ pub const Fde = struct {
         }
 
         const cie = fde.getCie(macho_file);
+        const min_size: usize = switch (cie.address_ptr_size) {
+            .p32 => 16,
+            .p64 => 24,
+        };
+        if (data.len < min_size) {
+            try macho_file.reportParseError2(object.index, "FDE at offset {x} is too small", .{fde.offset});
+            return error.MalformedObject;
+        }
 
         // Parse target atom index
         const pc_begin = switch (cie.address_ptr_size) {
             .p32 => std.mem.readInt(i32, data[8..][0..4], .little),
             .p64 => std.mem.readInt(i64, data[8..][0..8], .little),
         };
-        const taddr: u64 = @intCast(@as(i64, @intCast(sect.addr + fde.offset + 8)) + pc_begin);
+        const taddr = sect.addr +% fde.offset +% 8 +% @as(u64, @bitCast(@as(i64, pc_begin)));
         fde.atom = object.findAtom(taddr) orelse {
             try macho_file.reportParseError2(object.index, "{s},{s}: 0x{x}: invalid function reference in FDE", .{
                 sect.segName(), sect.sectName(), fde.offset + 8,
@@ -190,7 +206,9 @@ pub const Fde = struct {
                 .p32 => try reader.takeInt(i32, .little),
                 .p64 => try reader.takeInt(i64, .little),
             };
-            const lsda_addr: u64 = @intCast(@as(i64, @intCast(sect.addr + fde.offset + fde.lsda_ptr_offset)) + lsda_ptr);
+            // Functions without an LSDA can have the CIE of others.
+            if (lsda_ptr == 0) return;
+            const lsda_addr = sect.addr +% fde.offset +% fde.lsda_ptr_offset +% @as(u64, @bitCast(@as(i64, lsda_ptr)));
             fde.lsda = object.findAtom(lsda_addr) orelse {
                 try macho_file.reportParseError2(object.index, "{s},{s}: 0x{x}: invalid LSDA reference in FDE", .{
                     sect.segName(), sect.sectName(), fde.offset + fde.lsda_ptr_offset,
@@ -266,15 +284,17 @@ pub const Iterator = struct {
         size: u32,
     };
 
-    pub fn next(it: *Iterator) !?Record {
-        if (it.pos >= it.data.len) return null;
+    pub fn next(it: *Iterator) error{MalformedEhFrame}!?Record {
+        const data = it.data[it.pos..];
+        if (data.len < 4) return null;
 
-        var reader: std.Io.Reader = .fixed(it.data[it.pos..]);
+        const size = std.mem.readInt(u32, data[0..4], .little);
+        // An entry without contents ends the list.
+        if (size == 0) return null;
+        // This also refuses the 64-bit format, which starts with 0xffffffff.
+        if (size < 4 or size > data.len - 4) return error.MalformedEhFrame;
 
-        const size = try reader.takeInt(u32, .little);
-        if (size == 0xFFFFFFFF) @panic("DWARF CFI is 32bit on macOS");
-
-        const id = try reader.takeInt(u32, .little);
+        const id = std.mem.readInt(u32, data[4..8], .little);
         const record = Record{
             .tag = if (id == 0) .cie else .fde,
             .offset = it.pos,
@@ -285,6 +305,26 @@ pub const Iterator = struct {
         return record;
     }
 };
+
+test Iterator {
+    const testing = std.testing;
+    const cie = "\x04\x00\x00\x00\x00\x00\x00\x00";
+    const fde = "\x08\x00\x00\x00\x0c\x00\x00\x00abcd";
+    {
+        var it: Iterator = .{ .data = cie ++ fde ++ "\x00\x00\x00\x00" ++ cie };
+        try testing.expectEqual(Iterator.Record{ .tag = .cie, .offset = 0, .size = 4 }, (try it.next()).?);
+        try testing.expectEqual(Iterator.Record{ .tag = .fde, .offset = 8, .size = 8 }, (try it.next()).?);
+        try testing.expect(try it.next() == null);
+    }
+    {
+        var it: Iterator = .{ .data = fde[0..10] };
+        try testing.expectError(error.MalformedEhFrame, it.next());
+    }
+    {
+        var it: Iterator = .{ .data = "\xff\xff\xff\xff\x00\x00\x00\x00" };
+        try testing.expectError(error.MalformedEhFrame, it.next());
+    }
+}
 
 pub fn calcSize(macho_file: *MachO) !u32 {
     const tracy = trace(@src());
@@ -367,10 +407,6 @@ pub fn write(macho_file: *MachO, buffer: []u8) void {
 
     const sect = macho_file.sections.items(.header)[macho_file.eh_frame_sect_index.?];
     writeZigObject(macho_file, buffer, sect.addr);
-    const addend: i64 = switch (macho_file.getTarget().cpu.arch) {
-        .x86_64 => 4,
-        else => 0,
-    };
 
     for (macho_file.objects.items) |index| {
         const object = macho_file.getFile(index).?.object;
@@ -435,7 +471,7 @@ pub fn write(macho_file: *MachO, buffer: []u8) void {
                     .p32 => std.mem.writeInt(
                         i32,
                         buffer[offset..][0..4],
-                        @intCast(@as(i64, @intCast(taddr)) - @as(i64, @intCast(saddr)) + addend),
+                        @intCast(@as(i64, @intCast(taddr)) - @as(i64, @intCast(saddr))),
                         .little,
                     ),
                     .p64 => std.mem.writeInt(
@@ -457,10 +493,6 @@ pub fn writeRelocs(macho_file: *MachO, code: []u8, relocs: []macho.relocation_in
     const cpu_arch = macho_file.getTarget().cpu.arch;
     const sect = macho_file.sections.items(.header)[macho_file.eh_frame_sect_index.?];
     writeZigObject(macho_file, code, sect.addr);
-    const addend: i64 = switch (cpu_arch) {
-        .x86_64 => 4,
-        else => 0,
-    };
 
     var i: usize = 0;
     for (macho_file.objects.items) |index| {
@@ -532,7 +564,7 @@ pub fn writeRelocs(macho_file: *MachO, code: []u8, relocs: []macho.relocation_in
                     .p32 => std.mem.writeInt(
                         i32,
                         code[offset..][0..4],
-                        @intCast(@as(i64, @intCast(taddr)) - @as(i64, @intCast(saddr)) + addend),
+                        @intCast(@as(i64, @intCast(taddr)) - @as(i64, @intCast(saddr))),
                         .little,
                     ),
                     .p64 => std.mem.writeInt(

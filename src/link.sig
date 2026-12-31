@@ -34,6 +34,8 @@ pub const aarch64 = @import("link/aarch64.sig");
 pub const arm = @import("link/arm.sig");
 pub const mips = @import("link/mips.sig");
 pub const avr = @import("link/avr.sig");
+pub const bpf = @import("link/bpf.sig");
+pub const bpf_kernel = @import("link/bpf_kernel.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
@@ -522,7 +524,10 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+        /// Further options of the linker for Windows.
+        windows: WindowsOptions,
 
+        pub const WindowsOptions = @import("link/Coff/options.sig").Options;
         pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {

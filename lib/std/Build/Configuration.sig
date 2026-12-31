@@ -1871,6 +1871,39 @@ pub const Module = struct {
         }
     };
 
+    pub const CfProtection = enum(u3) {
+        none,
+        branch,
+        @"return",
+        full,
+        default,
+
+        pub fn init(x: ?std.sig.CfProtection) CfProtection {
+            return switch (x orelse return .default) {
+                .none => .none,
+                .branch => .branch,
+                .@"return" => .@"return",
+                .full => .full,
+            };
+        }
+    };
+
+    pub const BranchProtection = bitpack struct(u5) {
+        /// Not the default.
+        given: bool,
+        bti: bool,
+        sign: std.sig.BranchProtection.Sign,
+        b_key: bool,
+
+        pub fn init(x: ?std.sig.BranchProtection) BranchProtection {
+            const p = x orelse return .{ .given = false, .bti = false, .sign = .none, .b_key = false };
+            return .{ .given = true, .bti = p.bti, .sign = p.sign, .b_key = p.b_key };
+        }
+        pub fn get(p: BranchProtection) ?std.sig.BranchProtection {
+            return if (p.given) .{ .bti = p.bti, .sign = p.sign, .b_key = p.b_key } else null;
+        }
+    };
+
     pub const DwarfFormat = enum(u2) {
         @"32",
         @"64",
@@ -1915,7 +1948,9 @@ pub const Module = struct {
         link_libcpp: DefaultingBool,
         no_builtin: DefaultingBool,
         allow_deprecated: DefaultingBool,
-        _: u14 = 0,
+        cf_protection: CfProtection,
+        branch_protection: BranchProtection,
+        _: u6 = 0,
     };
 
     pub const IncludeDir = union(enum(u3)) {
