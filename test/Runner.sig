@@ -1905,7 +1905,7 @@ fn handleCommand(
                     .default => switch (update.target.cache_mode) {
                         .whole => switch (update.target.resolved.cpu.arch) {
                             else => false,
-                            .sparc64 => true,
+                            .aarch64be, .sparc64 => true,
                         },
                         .incremental => true,
                     },

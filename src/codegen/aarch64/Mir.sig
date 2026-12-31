@@ -175,6 +175,18 @@ fn emitAll(
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
+    switch (debug_output) {
+        inline .dwarf2, .eh_frame => |dwarf| {
+            // The key for signed return addresses is said once for the whole program.
+            const branches = mod.branches();
+            const other_key = branches.sign != .none and branches.key_b != zcu.comp.root_mod.branches().key_b;
+            if (other_key or zcu.typeToFunc(.fromInterned(func.ty)).?.cc == .naked)
+                try frame.describeUnknown(dwarf)
+            else
+                try frame.describe(dwarf, w.buffered(), wrapper.n, target.cpu.arch.endian() == .big);
+        },
+        .dwarf, .code_view, .none => {},
+    }
     if (mir.places.vars.len != 0) {
         const starts = try zcu.gpa.alloc(u32, mir.places.points.len);
         defer zcu.gpa.free(starts);
@@ -756,6 +768,7 @@ const Air = @import("../../Air.sig");
 const assert = std.safety.assert;
 const mir_log = std.log.scoped(.mir);
 const Far = @import("far.sig");
+const frame = @import("frame.sig");
 const shell = @import("../shell.sig");
 const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");

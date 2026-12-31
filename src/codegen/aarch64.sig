@@ -566,6 +566,7 @@ pub fn generate(
 test {
     _ = Assemble;
     _ = @import("aarch64/far.sig");
+    _ = @import("aarch64/frame.sig");
     _ = @import("aarch64/assembler.sig");
 }
 

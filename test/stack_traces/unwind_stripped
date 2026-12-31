@@ -1,0 +1,33 @@
+# "Without debug information only the unwind tables find the callers, also behind an epilogue in the middle."
+#require safe-unwind
+#require new-linker
+#require !incremental
+#sig build-exe {
+--name test -fstrip -fasync-unwind-tables -O fast
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub const std_options: std.Options = .{ .allow_stack_tracing = true };
+
+var input: u32 = 20;
+var addresses: [64]usize = undefined;
+
+noinline fn deeper(n: u32, x: u64) u64 {
+    if (n == 0) return std.debug.captureCurrentStackTrace(.{}, &addresses).return_addresses.len;
+    if (n > 1000) return x;
+    const y = x *% 7 +% n;
+    // More work behind the call, so it is no jump, and values that have to be saved.
+    const found = deeper(n - 1, y);
+    return if (y == 1) found +% x else found;
+}
+
+pub fn main() void {
+    const n: *volatile u32 = &input;
+    const found = deeper(n.*, 3);
+    std.process.exit(if (found > 20) 0 else 1);
+}
+const std = @import("std");
+#}
+#update
+#check exit "0"
