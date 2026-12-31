@@ -10,6 +10,7 @@ on:
       - 'test/behavior.sig'
       - 'test/behavior/**'
       - 'ci/build-sb0-codegen.sh'
+      - 'ci/build-compiler.sh'
       - 'ci/fetch-zpm.sh'
       - 'ci/zpm.commit'
       - 'ci/test-arm64-systems.sh'

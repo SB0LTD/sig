@@ -1,7 +1,7 @@
 name: Native no-libc I/O
 on:
   pull_request:
-    paths: ['lib/sig/os.sig', 'lib/sig/io.sig', 'tools/sig_build/main.sig', 'test/standalone/sig_no_libc_io/**', 'ci/bootstrap.env', 'ci/install-bootstrap.sh', '.github/workflows/no-libc-runtime.yml']
+    paths: ['lib/sig/os.sig', 'lib/sig/io.sig', 'tools/sig_build/main.sig', 'test/standalone/sig_no_libc_io/**', 'ci/bootstrap.env', 'ci/install-bootstrap.sh', 'ci/build-compiler.sh', '.github/actions/use-compiler/**', '.github/workflows/compilers.yml', '.github/workflows/no-libc-runtime.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,7 +9,12 @@ concurrency:
   group: native-no-libc-io-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  compilers:
+    uses: ./.github/workflows/compilers.yml
+    with:
+      platforms: '["aarch64-linux"]'
   contract:
+    needs: compilers
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
@@ -18,13 +23,15 @@ jobs:
         include:
           - runner: ubuntu-latest
             arch: x86_64
+            platform: x86_64-linux
           - runner: ubuntu-24.04-arm
             arch: aarch64
+            platform: aarch64-linux
     steps:
-      - uses: actions/checkout@v4
-      - name: Install the Sig bootstrap
-        shell: bash
-        run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/use-compiler
+        with:
+          platform: ${{ matrix.platform }}
       - name: Compile with matching standard library
         shell: bash
         run: |
