@@ -17,6 +17,7 @@ const Path = std.Build.Cache.Path;
 pub const Linker = @import("Linker.sig");
 const decorate = @import("decorate.sig");
 pub const dll = @import("dll.sig");
+const Merge = @import("Merge.sig");
 const Pdb = @import("Pdb.sig");
 
 arena_state: std.heap.ArenaAllocator,
@@ -424,18 +425,54 @@ fn run(
     linker: *Linker,
     object: ?[]const u8,
 ) (Linker.Error || link.Error)![]const u8 {
+    for (try image.allInputs(comp, object)) |input| try linker.addInput(input);
+    return linker.link();
+}
+
+/// `object` first, then the inputs, and the resources that were compiled.
+fn allInputs(image: *Image, comp: *Compilation, object: ?[]const u8) link.Error![]const Linker.Input {
     const arena = image.arena_state.allocator();
-    if (object) |bytes| try linker.addInput(.{ .path = comp.root_name, .bytes = bytes });
-    for (image.inputs.items) |input| try linker.addInput(input);
+    var all: std.ArrayList(Linker.Input) = .empty;
+    if (object) |bytes| try all.append(arena, .{ .path = comp.root_name, .bytes = bytes });
+    try all.appendSlice(arena, image.inputs.items);
     for (comp.win32_resources.items) |win32_resource| {
         const path = win32_resource.status.success.res_path;
         const bytes = Io.Dir.cwd().readFileAlloc(comp.io, path, arena, .unlimited) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => |e| return comp.link_diags.fail("unable to read '{s}': {t}", .{ path, e }),
         };
-        try linker.addInput(.{ .path = path, .bytes = bytes });
+        try all.append(arena, .{ .path = path, .bytes = bytes });
     }
-    return linker.link();
+    return all.items;
+}
+
+/// Makes one object file of `object`, which has the Sig code, and the inputs.
+pub fn finishObject(image: *Image, base: *link.File, object: ?[]const u8) link.Error!void {
+    const comp = base.comp;
+    const diags = &comp.link_diags;
+    const arena = image.arena_state.allocator();
+    const inputs = try image.allInputs(comp, object);
+    const bytes = bytes: {
+        // One object, a C file for example, stays as it is.
+        if (inputs.len == 1 and Merge.isObject(inputs[0].bytes)) break :bytes inputs[0].bytes;
+        const machine = machineOf(comp) orelse
+            return diags.fail("objects for {t} cannot be put together to one", .{comp.root_mod.resolved_target.result.cpu.arch});
+        const linker = try arena.create(Linker);
+        const is_mingw = comp.root_mod.resolved_target.result.isMinGW();
+        const merged = Merge.run(arena, linker, machine, base.emit.basename(), is_mingw, inputs) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.LinkFailure => {
+                for (linker.errors.items) |text| diags.addError("{s}", .{text});
+                return error.AlreadyReported;
+            },
+        };
+        for (linker.warnings.items) |text| log.warn("{s}", .{text});
+        break :bytes merged;
+    };
+    writeFile(base.file.?, comp.io, bytes) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to write output file: {t}", .{e}),
+    };
 }
 
 fn writeFile(file: Io.File, io: Io, bytes: []const u8) !void {
@@ -577,6 +614,7 @@ test {
     _ = dll;
     _ = @import("options.sig");
     _ = @import("Driver.sig");
+    _ = Merge;
     _ = @import("unwind.sig");
     _ = @import("frame.sig");
     _ = Pdb;

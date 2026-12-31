@@ -3584,16 +3584,6 @@ fn buildOutputType(
         }
     }
 
-    if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff) {
-        const total_obj_count = create_module.c_source_files.items.len +
-            @intFromBool(root_src_file != null) +
-            create_module.rc_source_files.items.len +
-            link.countObjectInputs(create_module.link_inputs.items);
-        if (total_obj_count > 1) {
-            fatal("{s} does not support linking multiple objects into one", .{@tagName(target.ofmt)});
-        }
-    }
-
     var cleanup_emit_bin_dir: ?Io.Dir = null;
     defer if (cleanup_emit_bin_dir) |*dir| dir.close(io);
 

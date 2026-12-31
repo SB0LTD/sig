@@ -425,30 +425,41 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
     };
 
     if (comp.config.output_mode == .Obj) {
-        // LLD's COFF driver does not support the equivalent of `-r` so we do a simple file copy
-        // here. TODO: think carefully about how we can avoid this redundant operation when doing
-        // build-obj. See also the corresponding TODO in linkAsArchive.
-        const the_object_path = blk: {
-            if (link.firstObjectInput(comp.link_inputs)) |obj| break :blk obj.path;
-
-            if (comp.c_objects.items.len != 0)
-                break :blk comp.c_objects.items[0].status.success.object_path;
-
-            if (zcu_obj_path) |p|
-                break :blk p;
-
-            // TODO I think this is unreachable. Audit this situation when solving the above TODO
-            // regarding eliding redundant object -> object transformations.
-            return error.NoObjectsToLink;
+        // LLD has no `-r` for COFF; our own linker makes one object of several.
+        var paths: std.ArrayList([]const u8) = .empty;
+        if (zcu_obj_path) |p| try paths.append(arena, try p.toString(arena));
+        for (comp.c_objects.items) |c_object| try paths.append(arena, try c_object.status.success.object_path.toString(arena));
+        for (comp.link_inputs) |input| switch (input) {
+            .object, .archive, .res => try paths.append(arena, try input.path().toString(arena)),
+            .dso, .tbd => {},
         };
-        try Io.Dir.copyFile(
-            the_object_path.root_dir.handle,
-            the_object_path.sub_path,
-            directory.handle,
-            base.emit.sub_path,
-            io,
-            .{},
-        );
+        for (comp.win32_resources.items) |win32_resource| try paths.append(arena, win32_resource.status.success.res_path);
+        if (paths.items.len == 0) return error.NoObjectsToLink;
+        const Merge = @import("Coff/Merge.sig");
+        const inputs = try arena.alloc(Merge.Input, paths.items.len);
+        for (paths.items, inputs) |path, *input| input.* = .{
+            .path = path,
+            .bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited),
+        };
+        const bytes = if (inputs.len == 1 and Merge.isObject(inputs[0].bytes)) inputs[0].bytes else merged: {
+            const linker = try arena.create(Merge.Linker);
+            const machine: Merge.Machine = switch (target.cpu.arch) {
+                .x86 => .x86,
+                .x86_64 => .x86_64,
+                .aarch64 => .aarch64,
+                else => return comp.link_diags.fail("objects for {t} cannot be put together to one", .{target.cpu.arch}),
+            };
+            const merged = Merge.run(arena, linker, machine, base.emit.basename(), target.isMinGW(), inputs) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.LinkFailure => {
+                    for (linker.errors.items) |text| comp.link_diags.addError("{s}", .{text});
+                    return error.AlreadyReported;
+                },
+            };
+            for (linker.warnings.items) |text| log.warn("{s}", .{text});
+            break :merged merged;
+        };
+        try directory.handle.writeFile(io, .{ .sub_path = base.emit.sub_path, .data = bytes });
     } else {
         // Create an LLD command line and invoke it.
         var argv: std.ArrayList([]const u8) = .empty;

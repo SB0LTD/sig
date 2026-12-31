@@ -483,7 +483,7 @@ const PseudoReloc = struct {
     bits: u8,
 };
 
-const Reloc = struct {
+pub const Reloc = struct {
     offset: u32,
     symbol: u32,
     type: u16,
@@ -597,11 +597,11 @@ pub fn init(arena: Allocator, options: Options) Error!Linker {
 }
 
 /// Reports a problem. The link goes on until the end of the current step.
-fn fail(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!void {
+pub fn fail(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!void {
     try l.errors.append(l.arena, try l.arena.print(format, args));
 }
 
-fn warn(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!void {
+pub fn warn(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!void {
     try l.warnings.append(l.arena, try l.arena.print(format, args));
 }
 
@@ -1567,6 +1567,8 @@ fn loadMember(l: *Linker, archive_index: u32, offset: usize) Error!void {
 // Imports.
 
 fn addShortImport(l: *Linker, name: Object, bytes: []const u8) Error!void {
+    // The symbol stays undefined in the new object: whoever links that gives the library again.
+    if (l.options.makes_object) return;
     if (read16(bytes, 6) != @backingInt(l.options.machine))
         return l.fail("{f}: made for another processor (machine type 0x{x})", .{ name, read16(bytes, 6) });
     const symbol = cString(bytes, 20) orelse return l.fail("{f}: damaged import", .{name});
@@ -1755,7 +1757,7 @@ fn mangled(l: *Linker, name: []const u8) Error![]const u8 {
     return l.arena.print("_{s}", .{name});
 }
 
-fn find(l: *const Linker, name: []const u8) ?u32 {
+pub fn find(l: *const Linker, name: []const u8) ?u32 {
     return l.globals.get(name);
 }
 
@@ -1822,7 +1824,7 @@ fn resolve(l: *Linker) Error!void {
     }
 }
 
-fn load(l: *Linker) Error!void {
+pub fn load(l: *Linker) Error!void {
     while (true) {
         if (l.default_libs_done < l.default_libs.count()) {
             const name = l.default_libs.keys()[l.default_libs_done];
@@ -2511,11 +2513,11 @@ fn isRuntimeSymbol(name: []const u8) bool {
 
 // Garbage collection.
 
-fn relocCount(section: Section) usize {
+pub fn relocCount(section: Section) usize {
     return section.relocs.len / 10;
 }
 
-fn relocAt(section: Section, i: usize) Reloc {
+pub fn relocAt(section: Section, i: usize) Reloc {
     const bytes = section.relocs[10 * i ..][0..10];
     return .{
         .offset = read32(bytes, 0) -% section.address,
@@ -3623,7 +3625,7 @@ fn buildExports(l: *Linker) Error!void {
     l.sections.items[section].relocs = encoded;
 }
 
-fn buildResources(l: *Linker) Error!void {
+pub fn buildResources(l: *Linker) Error!void {
     // Objects have resources that other tools converted already. The sections of one are used as they
     // are; several, or some with `.res` files, are taken apart and put together again.
     var objects: std.array_hash_map.Auto(u32, void) = .empty;
@@ -4869,7 +4871,7 @@ const TestObject = struct {
 
     /// The symbols of the sections come first, two records each, so that `symbols[i]` has the
     /// number `2 * sections.len + i` if none before it is weak.
-    fn build(object: TestObject, arena: Allocator) ![]u8 {
+    pub fn build(object: TestObject, arena: Allocator) ![]u8 {
         var file: std.ArrayList(u8) = .empty;
         var strings: std.ArrayList(u8) = .empty;
         try strings.appendNTimes(arena, 0, 4);
@@ -4956,6 +4958,11 @@ const TestObject = struct {
         }
         return bytes;
     }
+};
+
+/// For the tests of `Merge.sig`.
+pub const testing_only = struct {
+    pub const Built = TestObject;
 };
 
 /// A program for the tests of other files.
