@@ -15,6 +15,7 @@ const canary = @import("../cfront/canary.sig");
 
 pub const guard = canary.place;
 pub const failure = canary.failure;
+pub const fastFailure = canary.fastFailure;
 pub const mixed = canary.mixed;
 
 /// The register that `front.Sym.guard` leaves the value in, where instructions of the backend get it;

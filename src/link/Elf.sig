@@ -4517,6 +4517,12 @@ pub fn getTarget(self: *const Elf) *const std.Target {
     return &self.base.comp.root_mod.resolved_target.result;
 }
 
+/// Whether the entries of `.plt` are for programs where indirect branches only reach instructions that
+/// allow it (`-fcf-protection`, `-mbranch-protection`). Those of x86-64 always are.
+pub fn protectsPlt(self: *const Elf) bool {
+    return self.base.comp.root_mod.branches().landing;
+}
+
 pub fn requiresThunks(self: Elf) bool {
     return switch (self.getTarget().cpu.arch) {
         .aarch64, .aarch64be, .arm, .thumb => true,

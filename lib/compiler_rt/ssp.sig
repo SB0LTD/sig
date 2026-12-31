@@ -23,6 +23,10 @@ extern fn memmove(dest: ?[*]u8, src: ?[*]const u8, n: usize) callconv(.c) ?[*]u8
 
 comptime {
     symbol(&__stack_chk_fail, if (builtin.os.tag == .openbsd) "__stack_smash_handler" else "__stack_chk_fail");
+    // Position-independent code of these does not call through the PLT, for which it had to set up a
+    // register: every program and every library has one of its own.
+    if (builtin.object_format == .elf and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isPowerpc32()))
+        symbol(&__stack_chk_fail, "__stack_chk_fail_local");
     symbol(&__chk_fail, "__chk_fail");
     symbol(&__stack_chk_guard, if (builtin.os.tag == .openbsd) "__guard_local" else "__stack_chk_guard");
     symbol(&__strcpy_chk, "__strcpy_chk");

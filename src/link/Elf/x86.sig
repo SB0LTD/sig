@@ -257,6 +257,40 @@ pub fn pltEntry(slot: u32, pic: bool, index: u32, start: u32) [plt_entry_size]u8
     return code;
 }
 
+// The same for programs whose indirect branches only reach `endbr32`: a pointer to the function may
+// lead to the start of an entry, and its slot leads to the second half until the function is bound.
+pub const plt_marked_entry_size = 32;
+pub const plt_marked_lazy_offset = 16;
+pub const plt_got_marked_entry_size = 16;
+
+pub fn pltMarkedEntry(slot: u32, pic: bool, index: u32, start: u32) [plt_marked_entry_size]u8 {
+    var code: [plt_marked_entry_size]u8 = .{
+        0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+        0xff, 0x25, 0, 0, 0, 0, // jmp *slot
+        0x66, 0x0f, 0x1f, 0x44, 0, 0, // nop
+        0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+        0x68, 0, 0, 0, 0, // push $relocation
+        0xe9, 0, 0, 0, 0, // jmp .plt
+        0x66, 0x90, // nop
+    };
+    if (pic) code[5] = 0xa3;
+    mem.writeInt(u32, code[6..10], slot, .little);
+    mem.writeInt(u32, code[21..25], index * @sizeOf(elf.Elf32.Rel), .little);
+    mem.writeInt(u32, code[26..30], 0 -% (start + 30), .little);
+    return code;
+}
+
+pub fn pltGotMarkedEntry(slot: u32, pic: bool) [plt_got_marked_entry_size]u8 {
+    var code: [plt_got_marked_entry_size]u8 = .{
+        0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+        0xff, 0x25, 0, 0, 0, 0, // jmp *slot
+        0x66, 0x0f, 0x1f, 0x44, 0, 0, // nop
+    };
+    if (pic) code[5] = 0xa3;
+    mem.writeInt(u32, code[6..10], slot, .little);
+    return code;
+}
+
 pub fn pltGotEntry(slot: u32, pic: bool) [plt_got_entry_size]u8 {
     var code: [plt_got_entry_size]u8 = .{ 0xff, 0x25, 0, 0, 0, 0, 0x66, 0x90 };
     if (pic) code[1] = 0xa3;
@@ -329,6 +363,13 @@ test "plt" {
         0xff, 0x25, 0x0c, 0xa0, 0x04, 0x08, 0x68, 8, 0, 0, 0, 0xe9, 0xd0, 0xff, 0xff, 0xff,
     }, pltEntry(0x804a00c, false, 1, 32));
     try testing.expectEqual([_]u8{ 0xff, 0xa3, 0x0c, 0, 0, 0, 0x66, 0x90 }, pltGotEntry(12, true));
+    try testing.expectEqual([_]u8{
+        0xf3, 0x0f, 0x1e, 0xfb, 0xff, 0x25, 0x0c, 0xa0, 0x04, 0x08, 0x66, 0x0f, 0x1f, 0x44, 0, 0,
+        0xf3, 0x0f, 0x1e, 0xfb, 0x68, 8,    0,    0,    0,    0xe9, 0xb2, 0xff, 0xff, 0xff, 0x66, 0x90,
+    }, pltMarkedEntry(0x804a00c, false, 1, 48));
+    try testing.expectEqual([_]u8{
+        0xf3, 0x0f, 0x1e, 0xfb, 0xff, 0xa3, 0x0c, 0, 0, 0, 0x66, 0x0f, 0x1f, 0x44, 0, 0,
+    }, pltGotMarkedEntry(12, true));
     try testing.expectEqual([_]u8{
         0xff, 0xb3, 4, 0, 0, 0, 0xff, 0xa3, 8, 0, 0, 0, 0x90, 0x90, 0x90, 0x90,
     }, pltPreamble(0x804a000, true));

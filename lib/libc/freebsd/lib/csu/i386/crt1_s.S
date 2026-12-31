@@ -21,12 +21,19 @@
  */
 
 #include <machine/asm.h>
+
+#ifdef __CET__
+#include <cet.h>
+#else
+#define _CET_ENDBR
+#endif
 	.text
 	.align	4
 	.globl	_start
 	.type	_start, @function
 _start:
 	.cfi_startproc
+	_CET_ENDBR
 	.cfi_undefined %eip
 	popl	%esi		# Pop argc
 	.cfi_def_cfa_offset -4

@@ -1,6 +1,7 @@
 .global feclearexcept
 .type feclearexcept,@function
 feclearexcept:
+	endbr64
 		# maintain exceptions in the sse mxcsr, clear x87 exceptions
 	mov %edi,%ecx
 	and $0x3f,%ecx
@@ -22,6 +23,7 @@ feclearexcept:
 .global feraiseexcept
 .type feraiseexcept,@function
 feraiseexcept:
+	endbr64
 	and $0x3f,%edi
 	stmxcsr -8(%rsp)
 	or %edi,-8(%rsp)
@@ -33,6 +35,7 @@ feraiseexcept:
 .hidden __fesetround
 .type __fesetround,@function
 __fesetround:
+	endbr64
 	push %rax
 	xor %eax,%eax
 	mov %edi,%ecx
@@ -51,6 +54,7 @@ __fesetround:
 .global fegetround
 .type fegetround,@function
 fegetround:
+	endbr64
 	push %rax
 	stmxcsr (%rsp)
 	pop %rax
@@ -61,6 +65,7 @@ fegetround:
 .global fegetenv
 .type fegetenv,@function
 fegetenv:
+	endbr64
 	xor %eax,%eax
 	fnstenv (%rdi)
 	stmxcsr 28(%rdi)
@@ -69,6 +74,7 @@ fegetenv:
 .global fesetenv
 .type fesetenv,@function
 fesetenv:
+	endbr64
 	xor %eax,%eax
 	inc %rdi
 	jz 1f
@@ -88,6 +94,7 @@ fesetenv:
 .global fetestexcept
 .type fetestexcept,@function
 fetestexcept:
+	endbr64
 	and $0x3f,%edi
 	push %rax
 	stmxcsr (%rsp)
@@ -96,3 +103,15 @@ fetestexcept:
 	or %esi,%eax
 	and %edi,%eax
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1
+	.long 0
