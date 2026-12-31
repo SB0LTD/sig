@@ -1753,7 +1753,7 @@ fn transWhileStmt(t: *Translator, scope: *Scope, while_stmt: Node.WhileStmt) Tra
     return ZigTag.@"while".create(t.arena, .{ .cond = cond, .body = body, .cont_expr = null });
 }
 
-fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) TransError!ZigNode {
+fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.WhileStmt) TransError!ZigNode {
     var loop_scope: Scope = .{
         .parent = scope,
         .id = .do_loop,

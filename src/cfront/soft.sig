@@ -6,7 +6,6 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const Loc = opt.ir.Loc;
-const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const general_only = @import("../codegen/general_only.sig");
 const cfront = @import("cfront.sig");
@@ -45,7 +44,7 @@ const Library = struct {
 
 /// Turns the floats of a function into integers. After the passes of the optimizer, before anything
 /// of the processor.
-pub fn run(l: *Lower) Error!void {
+pub fn run(l: anytype) Error!void {
     const m = l.m;
     const f = l.f;
     if (!m.o.soft) return;
@@ -88,6 +87,6 @@ pub fn run(l: *Lower) Error!void {
 }
 /// Whether the code generator may keep to the general registers, and has to: also in a function
 /// without floats of a program that wants to see where the others are used (-mno-implicit-float).
-pub fn isGeneral(l: *const Lower) bool {
+pub fn isGeneral(l: anytype) bool {
     return (l.m.o.general_only or !l.m.o.implicit_float) and !opt.softfloat.hasFloats(l.f);
 }

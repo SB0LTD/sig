@@ -76,7 +76,8 @@ pub const Suffix = enum {
     pub fn fromString(text: []const u8, kind: enum { int, float }, sized: bool) ?Suffix {
         if (text.len > 6) return null;
         var buf: [6]u8 = undefined;
-        const s = std.ascii.lowerString(&buf, text);
+        std.ascii.lowerString(buf[0..text.len], text);
+        const s = buf[0..text.len];
         if (kind == .float) {
             if (floats.get(s)) |x| return x;
             // `fi`, `if`
