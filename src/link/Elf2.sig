@@ -8755,7 +8755,7 @@ fn initHeaders(
                         // while lld uses 4 everywhere (but lld lacks support for the alpha/s390x special
                         // case). Matching the hash word (= entry) size seems like the actually sane choice,
                         // and is what mold does too.
-                        .addralign = .fromByteUnits(if (elf.options.hash_style == .gnu) 8 else @sizeOf(info.Int())),
+                        .addralign = .fromByteUnits(if (elf.options.hash_style == .gnu) @min(@sizeOf(info.Int()), elf.targetPtrSize()) else @sizeOf(info.Int())),
                         // initially: nbucket = 8 + nchain = 1
                         .size = @sizeOf(info.Header()) + @sizeOf(info.Int()) * (8 + 1),
                         .node_tag = .custom,
@@ -8778,8 +8778,9 @@ fn initHeaders(
                     .type = .GNU_HASH,
                     .flags = .{ .ALLOC = true },
                     .link = elf.shndx.dynsym.toSectionIndex().?,
-                    .addralign = .@"8",
-                    .size = gnu_hash.Layout.init(1, elf.targetPtrSize()).size(),
+                    // Its filter has words as wide as an address.
+                    .addralign = addr_align,
+                    .size = addr_align.forward(gnu_hash.Layout.init(1, elf.targetPtrSize()).size()),
                     .node_tag = .custom,
                 }),
             };
@@ -12396,6 +12397,10 @@ fn loadObject(
                                             );
                                             continue;
                                         }
+                                        // An empty section, such as the .debug_line of a file
+                                        // without code: nothing is there to be found.
+                                        if (!loc_sec.shdr.flags.shf.ALLOC and
+                                            (sections[input_shndx].shdr.type == .NULL or sections[input_shndx].shdr.size == 0)) continue;
                                         diags.addParseError(
                                             path,
                                             "unsupported section symbol at index {d} required for relocation",
