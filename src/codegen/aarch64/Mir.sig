@@ -354,7 +354,10 @@ fn emitAll(
     for (0..mir.coverage.len) |number| {
         // `adrp`, `add`, then the counting
         const label = mir.coverage[mir.coverage.len - 1 - number];
-        const counters = try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
+        const counters = if (zcu.coverage.counters) |x|
+            try lf.navSymbol(x)
+        else
+            try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
         for ([_]u32{ label + 4, label + 3 }) |address_label| try emitReloc(
             lf,
             zcu,

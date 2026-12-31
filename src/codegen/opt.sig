@@ -311,8 +311,9 @@ pub const legalize: Air.Legalize.Features = blk: {
 /// Whether functions of this module are optimized at all.
 pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
     const comp = pt.zcu.comp;
-    // The other ways of generating code announce nothing to ThreadSanitizer.
-    if (!mod.sanitize_thread and (!Inliner.usable(mod) or airs > 40_000)) return false;
+    // The other ways of generating code announce nothing to ThreadSanitizer, and have no guards.
+    const announces = mod.sanitize_thread or coverage.guarded(pt.zcu, mod, func);
+    if (!announces and (!Inliner.usable(mod) or airs > 40_000)) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
 }
@@ -320,6 +321,8 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
 /// Whether a function that was not translated must not go another way: ThreadSanitizer would not
 /// hear of its atomic operations, and call what they protect a data race.
 pub fn unheard(zcu: *const Zcu, mod: *const Module, func: *const InternPool.Key.Func, air: Air) bool {
+    // Such a function runs as it should; whoever looks at the coverage has to know that it is missing.
+    if (coverage.guarded(zcu, mod, func)) std.log.warn("no coverage of '{s}': {s}", .{ zcu.intern_pool.getNav(func.owner_nav).fqn.toSlice(&zcu.intern_pool), why });
     if (!mod.sanitize_thread or func.analysisUnordered(&zcu.intern_pool).disable_instrumentation) return false;
     for (air.instructions.items(.tag)) |tag| switch (tag) {
         .atomic_load,
@@ -430,7 +433,7 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
         .vars = if (cg.vars and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
     };
     f.strict = cg.can.strict;
-    if (cg.func) |func| {
+    if (cg.func orelse cg.named) |func| {
         const ip = &cg.pt.zcu.intern_pool;
         b.counts = coverage.enabled(cg.mod, func, cc, ip);
         b.watched = cg.mod.sanitize_thread and cc != .naked and !func.analysisUnordered(ip).disable_instrumentation;
@@ -440,6 +443,8 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
     why = "?";
     if (b.watched) f.threads = try b.threadLibrary();
     try b.run();
+    // Else `Inliner.run` does it.
+    if (cg.pt.zcu.inliner == null) try b.guardEdges(s);
     return b;
 }
 
@@ -564,7 +569,7 @@ pub const Inliner = struct {
         const gpa = cg.gpa;
         const info = cg.pt.zcu.funcInfo(func);
         // Nor its code in a function that announces or counts what it does.
-        if ((cg.mod.sanitize_thread or cg.mod.fuzz) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
+        if ((cg.mod.sanitize_thread or cg.mod.fuzz or cg.pt.zcu.coverage.guards != null) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
         var named = cg.*;
         named.func = &info;
         var s: ir.Scratch = .{ .mem = mem };
@@ -624,6 +629,10 @@ pub const Inliner = struct {
     const Call = struct { v: V, depth: u8, again: u8 };
 
     pub fn run(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
+        try in.copy(b, self, s);
+        try b.guardEdges(s);
+    }
+    fn copy(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
         if (!b.f.has_call) return;
         // Code that must not call the libraries of the sanitizers would get what does.
         if ((b.cg.mod.sanitize_thread and !b.watched) or (b.cg.mod.fuzz and !b.counts)) return;
@@ -2434,6 +2443,55 @@ pub const Build = struct {
         const v = (try b.emitCall(.auto, try b.number(.count), none, &.{}, &.{}, 0, &.{}))[0];
         b.f.call(v).gp_clobber = 0;
         b.f.call(v).sse_clobber = 0;
+    }
+
+    /// `-fsanitize-coverage-trace-pc-guard`: every edge between two blocks calls the library. Behind the
+    /// inliner: each copy of a function has edges of its own.
+    fn guardEdges(b: *Build, s: *ir.Scratch) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const guards = zcu.coverage.guards orelse return;
+        const func = b.cg.func orelse b.cg.named orelse return;
+        if (b.cc == .naked or !coverage.guarded(zcu, b.cg.mod, func)) return;
+        // What `opt.coverage` asks of a front end that writes text; the array is not made here.
+        const Module_ = struct {
+            b: *Build,
+            guards: InternPool.Nav.Index,
+            sym: u32 = none,
+            const M = @This();
+            pub fn localLabel(_: *M, _: []const u8) Error![]const u8 {
+                return "";
+            }
+            pub fn symNamed(m: *M, _: []const u8, _: bool) Error!u32 {
+                m.sym = try m.b.number(.{ .nav = m.guards });
+                return m.sym;
+            }
+            pub fn library(m: *M, name: []const u8) Error!u32 {
+                return m.b.number(.{ .name = name });
+            }
+            pub fn print(_: *M, comptime _: []const u8, _: anytype) Error!void {}
+            pub fn kept(_: *M) void {}
+            pub fn blob(_: *M, _: []const u8) Error!u32 {
+                return no("text as an instruction");
+            }
+        };
+        const L = struct { m: *Module_, f: *ir.Func };
+        var m: Module_ = .{ .b = b, .guards = guards };
+        var locs: [2]u32 = undefined;
+        const c = b.libraryPlaces(&locs);
+        const k = b.clobbersOf(c.cc);
+        b.call_align = @max(b.call_align, 16);
+        const before = b.f.n;
+        const n = try opt.coverage.run(L{ .m = &m, .f = b.f }, s, .{ .guards = true }, .{ .macho = false }, &.{
+            .args = locs,
+            .gp_clobber = k.gp,
+            .sse_clobber = k.sse,
+            .stack = c.stack,
+        });
+        if (n == 0) return;
+        const first = zcu.coverage.reserve(n) orelse return no("too many places to count");
+        for (b.f.insts[before..b.f.n]) |*i| {
+            if (i.op == .sym and i.aux == m.sym) i.imm += 4 * @as(i64, first);
+        }
     }
 
     /// The functions of ThreadSanitizer's library that `opt.sanitize` calls.

@@ -21,6 +21,8 @@ const TypeDescriptor = extern struct {
     const Kind = enum(u16) {
         integer = 0x0000,
         float = 0x0001,
+        /// `_BitInt(N)`: `info` is that of the integer it is kept in, and N follows the name.
+        bit_int = 0x0002,
         unknown = 0xFFFF,
         _,
     };
@@ -33,14 +35,26 @@ const TypeDescriptor = extern struct {
         float: u16,
     };
 
+    fn isInteger(desc: TypeDescriptor) bool {
+        return desc.kind == .integer or desc.kind == .bit_int;
+    }
+
+    /// Of the memory it is kept in.
     fn getIntegerSize(desc: TypeDescriptor) u64 {
-        assert(desc.kind == .integer);
+        assert(desc.isInteger());
         const bit_width = desc.info.integer.bit_width;
         return @as(u64, 1) << @intCast(bit_width);
     }
 
     fn isSigned(desc: TypeDescriptor) bool {
-        return desc.kind == .integer and desc.info.integer.signed;
+        return desc.isInteger() and desc.info.integer.signed;
+    }
+
+    /// How many bits the type itself has.
+    fn getBits(desc: *const TypeDescriptor) u64 {
+        if (desc.kind != .bit_int) return desc.getIntegerSize();
+        const name = desc.getName();
+        return std.mem.readInt(u32, name.ptr[name.len + 1 ..][0..4], builtin.cpu.arch.endian());
     }
 
     fn getName(desc: *const TypeDescriptor) [:0]const u8 {
@@ -63,6 +77,7 @@ const Value = extern struct {
         }
 
         return switch (size) {
+            32 => @as(*const u32, @ptrCast(@alignCast(value.handle))).*,
             64 => @as(*const u64, @ptrCast(@alignCast(value.handle))).*,
             128 => @as(*const u128, @ptrCast(@alignCast(value.handle))).*,
             else => @trap(),
@@ -79,6 +94,7 @@ const Value = extern struct {
             return (handle << extra_bits) >> extra_bits;
         }
         return switch (size) {
+            32 => @as(*const i32, @ptrCast(@alignCast(value.handle))).*,
             64 => @as(*const i64, @ptrCast(@alignCast(value.handle))).*,
             128 => @as(*const i128, @ptrCast(@alignCast(value.handle))).*,
             else => @trap(),
@@ -90,13 +106,18 @@ const Value = extern struct {
         const size = value.td.info.float;
         const max_inline_size = @bitSizeOf(ValueHandle);
         if (size <= max_inline_size) {
-            return @as(switch (@bitSizeOf(usize)) {
-                32 => f32,
-                64 => f64,
-                else => @compileError("unsupported target"),
-            }, @bitCast(@intFromPtr(value.handle)));
+            // The lowest bits, whatever the size of an address.
+            const bits: u64 = @intFromPtr(value.handle);
+            return switch (size) {
+                16 => @as(f16, @bitCast(@as(u16, @truncate(bits)))),
+                32 => @as(f32, @bitCast(@as(u32, @truncate(bits)))),
+                64 => @as(f64, @bitCast(bits)),
+                else => @trap(),
+            };
         }
         return @floatCast(switch (size) {
+            // Addresses of 16 bits.
+            32 => @as(*const f32, @ptrCast(@alignCast(value.handle))).*,
             64 => @as(*const f64, @ptrCast(@alignCast(value.handle))).*,
             80 => @as(*const f80, @ptrCast(@alignCast(value.handle))).*,
             128 => @as(*const f128, @ptrCast(@alignCast(value.handle))).*,
@@ -126,7 +147,7 @@ const Value = extern struct {
 
     pub fn format(value: Value, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (value.td.kind) {
-            .integer => {
+            .integer, .bit_int => {
                 if (value.td.isSigned()) {
                     try writer.print("{d}", .{value.getSignedInteger()});
                 } else {
@@ -300,7 +321,7 @@ fn shiftOob(
     const rhs: Value = .{ .handle = rhs_handle, .td = data.rhs_type };
 
     if (rhs.isNegative() or
-        rhs.getPositiveInteger() >= data.lhs_type.getIntegerSize())
+        rhs.getPositiveInteger() >= data.lhs_type.getBits())
     {
         if (rhs.isNegative()) {
             panic(@returnAddress(), "shift exponent {f} is negative", .{rhs});
@@ -308,7 +329,7 @@ fn shiftOob(
             panic(
                 @returnAddress(),
                 "shift exponent {f} is too large for {d}-bit type {s}",
-                .{ rhs, data.lhs_type.getIntegerSize(), data.lhs_type.getName() },
+                .{ rhs, data.lhs_type.getBits(), data.lhs_type.getName() },
             );
         }
     } else {
@@ -589,43 +610,27 @@ fn vlaBoundNotPositive(
 }
 
 const FloatCastOverflowData = extern struct {
-    from: *const TypeDescriptor,
-    to: *const TypeDescriptor,
-};
-
-const FloatCastOverflowDataV2 = extern struct {
     loc: SourceLocation,
     from: *const TypeDescriptor,
     to: *const TypeDescriptor,
 };
 
 fn floatCastOverflowAbort(
-    data_handle: *align(8) const anyopaque,
+    data: *const FloatCastOverflowData,
     from_handle: ValueHandle,
 ) callconv(.c) noreturn {
-    floatCastOverflow(data_handle, from_handle);
+    floatCastOverflow(data, from_handle);
 }
 
 fn floatCastOverflow(
-    data_handle: *align(8) const anyopaque,
+    data: *const FloatCastOverflowData,
     from_handle: ValueHandle,
 ) callconv(.c) noreturn {
-    // See: https://github.com/llvm/llvm-project/blob/release/19.x/compiler-rt/lib/ubsan/ubsan_handlers.cpp#L463
-    // for more information on this check.
-    const ptr: [*]const u8 = @ptrCast(data_handle);
-    if (@as(u16, ptr[0]) + @as(u16, ptr[1]) < 2 or ptr[0] == 0xFF or ptr[1] == 0xFF) {
-        const data: *const FloatCastOverflowData = @ptrCast(data_handle);
-        const from_value: Value = .{ .handle = from_handle, .td = data.from };
-        panic(@returnAddress(), "{f} is outside the range of representable values of type {s}", .{
-            from_value, data.to.getName(),
-        });
-    } else {
-        const data: *const FloatCastOverflowDataV2 = @ptrCast(data_handle);
-        const from_value: Value = .{ .handle = from_handle, .td = data.from };
-        panic(@returnAddress(), "{f} is outside the range of representable values of type {s}", .{
-            from_value, data.to.getName(),
-        });
-    }
+    // Compilers before 2018 left the place out, and no compiler that this one links with does.
+    const from_value: Value = .{ .handle = from_handle, .td = data.from };
+    panic(@returnAddress(), "{f} is outside the range of representable values of type {s}", .{
+        from_value, data.to.getName(),
+    });
 }
 
 fn exportHandler(

@@ -322,6 +322,8 @@ test_filters: []const []const u8,
 test_functions: std.array_hash_map.Auto(InternPool.Nav.Index, void),
 /// What `-ffuzz` counts, without LLVM. Allocated into `gpa`.
 fuzz_points: std.ArrayList(@import("codegen/coverage.sig").Point),
+/// The same outside tests, and the guards of `-fsanitize-coverage-trace-pc-guard`.
+coverage: @import("codegen/coverage.sig").State = .{},
 
 global_assembly: std.array_hash_map.Auto(AnalUnit, []u8),
 

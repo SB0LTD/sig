@@ -50,7 +50,8 @@ pub fn main(init: std.process.Init) !void {
     var cache_dir = try std.Io.Dir.cwd().openDir(io, cache_dir_path, .{});
     defer cache_dir.close(io);
 
-    abi.fuzzer_init(.fromSlice(cache_dir_path));
+    // Only the tests of `sig test` have a list of points: this program's are in sections.
+    abi.fuzzer_init(.fromSlice(cache_dir_path), &[0]*const anyopaque{}, 0);
     abi.fuzzer_main(1, 0, .iterations, 100);
 
     const pc_digest = abi.fuzzer_coverage().id;

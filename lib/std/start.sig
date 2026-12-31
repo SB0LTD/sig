@@ -17,13 +17,32 @@ const start_sym_name = if (native_arch.isMips()) "__start" else "_start";
 /// Starts ThreadSanitizer's library before anything calls it. LLVM adds this by itself.
 const thread_sanitizer = struct {
     extern fn __tsan_init() callconv(.c) void;
-    const init: *const fn () callconv(.c) void linksection(if (builtin.object_format == .macho)
-        "__DATA,__mod_init_func,mod_init_funcs"
-    else
-        ".init_array") = &__tsan_init;
+    const section = if (builtin.object_format == .macho) "__DATA,__mod_init_func,mod_init_funcs" else ".init_array";
+    const init: *const fn () callconv(.c) void linksection(section) = &__tsan_init;
+};
+
+/// Tells whoever looks at the coverage of `-fsanitize-coverage-trace-pc-guard` where the numbers of
+/// this program's or library's edges are, before anything else runs. LLVM adds this by itself.
+const trace_pc_guard = struct {
+    extern fn __sanitizer_cov_trace_pc_guard_init(first: [*]u32, end: [*]u32) callconv(.c) void;
+    fn tell() callconv(.c) void {
+        @disableInstrumentation();
+        const guards: [*]u32 = &builtin.coverage_guards;
+        const n = builtin.coverage_guard_count;
+        if (n != 0) __sanitizer_cov_trace_pc_guard_init(guards, guards + n);
+    }
+    const init: *const fn () callconv(.c) void linksection(thread_sanitizer.section) = &tell;
 };
 
 comptime {
+    if (@hasDecl(builtin, "coverage_guards")) {
+        if (builtin.object_format == .macho) {
+            // The linker keeps everything that is analyzed. Of two weak ones in one program it would not.
+            _ = trace_pc_guard.init;
+        } else {
+            @export(&trace_pc_guard.init, .{ .name = "__sig_sancov_init", .linkage = .weak, .visibility = .hidden });
+        }
+    }
     if (builtin.sanitize_thread and builtin.sig_backend != .stage2_llvm and builtin.output_mode == .Exe) {
         @export(&thread_sanitizer.init, .{ .name = "__sig_tsan_init", .visibility = .hidden });
     }

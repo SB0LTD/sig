@@ -696,7 +696,8 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
             },
             .count => {
                 // Its number is added when the function is written.
-                try o.address(r.at, t6, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                const counters: Code.Target = if (cx.pt.zcu.coverage.counters) |x| .{ .nav = x } else try o.name(coverage.counters_name);
+                try o.address(r.at, t6, .relative, counters, @intCast(points.items.len));
                 for (o.relocs.items[o.relocs.items.len - 2 ..]) |*x| x.count = true;
                 try o.put(r.at + 8, .{ .op = .ld_bu, .d = t7, .a = t6 });
                 try o.put(r.at + 12, .{ .op = .addi_d, .d = t7, .a = t7, .imm = 1 });

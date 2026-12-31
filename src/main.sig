@@ -4576,7 +4576,7 @@ fn createModule(
             error.TargetRequiresPie => fatal("the specified target requires position independent executables", .{}),
             error.SanitizeThreadRequiresPie => fatal("thread sanitization requires position independent executables", .{}),
             error.SanitizeThreadRequiresLlvmBackend => fatal("thread sanitization of this target requires the LLVM backend", .{}),
-            error.FuzzRequiresLlvmBackend => fatal("fuzzing requires the LLVM backend, except for the tests of an x86_64, aarch64, riscv64 or loongarch64 target", .{}),
+            error.FuzzRequiresLlvmBackend => fatal("without LLVM, -ffuzz needs an x86_64, aarch64, riscv64 or loongarch64 target, and -fsanitize-coverage-trace-pc-guard one with ELF or Mach-O files", .{}),
             error.BackendLacksErrorTracing => fatal("the selected backend has not yet implemented error return tracing", .{}),
             error.LlvmLibraryUnavailable => fatal("zig was compiled without LLVM libraries", .{}),
             error.LldUnavailable => fatal("zig was compiled without LLD libraries", .{}),

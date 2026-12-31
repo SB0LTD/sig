@@ -25,6 +25,7 @@ const z_text = @import("z_text.sig");
 const m68k_text = @import("m68k_text.sig");
 const wasm_text = @import("wasm_text.sig");
 const machine = @import("machine.sig");
+const sanitize = @import("sanitize.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -120,6 +121,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
     if (x.o.small) try s.text.appendSlice(arena, "#define __OPTIMIZE_SIZE__ 1\n");
+    if (x.o.tsan) try s.text.appendSlice(arena, "#define __SANITIZE_THREAD__ 1\n");
+    s.o.thread_sanitizer = x.o.tsan;
+    s.o.nonnull = x.o.ubsan.on.has(.nonnull_attribute) or x.o.ubsan.on.has(.returns_nonnull_attribute);
     if (x.o.protector.macro()) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     var room: [2][2][]const u8 = undefined;
     for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
@@ -647,7 +651,15 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .data_sections = o.data_sections,
             .omit_frame_pointer = o.omit_frame_pointer,
             .unwind_tables = c.o.unwind_tables,
-            .trap_undefined = o.trap_undefined,
+            .ubsan = o.ubsan,
+            .builtins = o.builtins,
+            .tsan = o.tsan,
+            .tls_model = if (o.tls_model) |k| switch (k) {
+                .@"local-exec" => .local_exec,
+                .@"initial-exec" => .initial_exec,
+                .@"local-dynamic", .@"global-dynamic" => .dynamic,
+            } else null,
+            .coverage = o.coverage,
             .trap_overflow = o.trap_overflow,
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
@@ -663,6 +675,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .out = &c.out.writer,
         .mem = mem,
         .path = in.source,
+        .sites = .{ .ctx = &lines, .place = Lines.site },
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
     b.m = &m;
@@ -675,6 +688,10 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             error.Unsupported => return job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
             error.Invalid => return report(job, pp, p.u.log),
         }
+    };
+    sanitize.finish(&c, m.counted) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
     };
     m.finishText() catch |e| return switch (e) {
         error.NoSpace => if (lines.no_memory) error.OutOfMemory else error.NoSpace,
@@ -749,6 +766,19 @@ const Lines = struct {
             return error.NoSpace;
         };
         return .{ .file = n, .line = at.line };
+    }
+    /// For ubsan.sig: with the column, and the name as it was written.
+    fn site(ctx: *anyopaque, loc: u32) opt.ubsan.Place {
+        const x: *Lines = @ptrCast(@alignCast(ctx));
+        const at = (x.find(loc) catch {
+            // Seen after the function is made.
+            x.no_memory = true;
+            return .{};
+        }) orelse return .{};
+        const f = x.pp.fileAt(loc) orelse return .{};
+        const here: usize = loc - f.base;
+        const start = if (std.mem.findScalarLast(u8, f.src[0..here], '\n')) |i| i + 1 else 0;
+        return .{ .path = x.pp.symbols.text(f.name), .line = at.line, .column = @intCast(here - start + 1) };
     }
 };
 
@@ -1055,6 +1085,128 @@ fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
     const list = try tmp.dir.readFileAlloc(io, "a.d", arena, .unlimited);
     try std.testing.expect(std.mem.find(u8, list, "a.cpp") != null);
     return tmp.dir.readFileAlloc(io, "out", arena, .unlimited);
+}
+
+test "C++ to text: reports of what is undefined, ThreadSanitizer, coverage" {
+    const source =
+        \\struct s { int a, b; int f() { return b; } };
+        \\struct v { virtual ~v(); virtual int f(); int n; };
+        \\struct w : v { w(); int f() override; };
+        \\w::w() {}
+        \\enum e { one = 1, two = 2 };
+        \\void may();
+        \\int sum(int a, int b) { return a + b; }
+        \\int quotient(int a, int b) { return a / b; }
+        \\int left(int a, int n) { return a << n; }
+        \\int pick(int k) { static int t[4]; return t[k]; }
+        \\int member(s *p) { return p->b; }
+        \\int method(s *p) { return p->f(); }
+        \\bool truth(bool *p) { return *p; }
+        \\e choice(e *p) { return *p; }
+        \\int whole(double d) { return (int)d; }
+        \\int opposite(int a) { return -a; }
+        \\int *next(int *p, long n) { return p + n; }
+        \\int missing(int a) { if (a) return 1; }
+        \\void never() { __builtin_unreachable(); }
+        \\void full(char *) __attribute__((nonnull));
+        \\void give(char *p) { full(p); }
+        \\int &bind(int *p) { return *p; }
+        \\template <class T> __attribute__((no_sanitize("signed-integer-overflow"))) T plain(T a, T b) { return a * b; }
+        \\int use(int a) { return plain(a, a); }
+        \\int which(int a) { switch (a) { case 1: may(); return 3; case 7: return 4; } return a == 9; }
+        \\
+    ;
+    const has = struct {
+        fn all(text: []const u8, words: []const []const u8) !void {
+            for (words) |word| std.testing.expect(std.mem.find(u8, text, word) != null) catch |err| {
+                std.debug.print("no {s}\n", .{word});
+                return err;
+            };
+        }
+    }.all;
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-macos-none", "riscv64-linux-musl" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try testText(a, source, triple, &.{ level, "-S", "-fsanitize=undefined" });
+        try has(text, &.{
+            "__ubsan_handle_add_overflow",     "__ubsan_handle_divrem_overflow", "__ubsan_handle_shift_out_of_bounds", "__ubsan_handle_out_of_bounds",  "__ubsan_handle_type_mismatch_v1",    "__ubsan_handle_load_invalid_value",
+            "__ubsan_handle_float_cast_overflow", "__ubsan_handle_negate_overflow", "__ubsan_handle_pointer_overflow", "__ubsan_handle_missing_return", "__ubsan_handle_builtin_unreachable", "__ubsan_handle_nonnull_arg",
+        });
+        try std.testing.expect(std.mem.find(u8, text, "mul_overflow") == null);
+        const traps = try testText(a, source, triple, &.{ level, "-S", "-fsanitize=undefined", "-fsanitize-trap=undefined" });
+        try std.testing.expect(std.mem.find(u8, traps, "__ubsan") == null);
+        try has(try testText(a, source, triple, &.{ level, "-S", "-fexceptions", "-fsanitize=thread" }), &.{ "__tsan_init", "__tsan_func_entry", "__tsan_func_exit", "__tsan_vptr_update", "__tsan_unaligned_read4" });
+        try has(try testText(a, source, triple, &.{ level, "-S", "-fsanitize=fuzzer-no-link" }), &.{ "__sancov_cntrs", "__sancov_pcs1" });
+        try has(try testText(a, source, triple, &.{ level, "-S", "-fsanitize-coverage=trace-pc-guard,trace-cmp" }), &.{ "__sanitizer_cov_trace_pc_guard_init", "__sancov_guards", "__sanitizer_cov_trace_switch", "__sanitizer_cov_trace_const_cmp4" });
+        for ([_][]const u8{ "-fsanitize=undefined,thread", "-fsanitize=fuzzer-no-link", "-fsanitize-coverage=trace-pc-guard,trace-cmp" }) |arg| _ = try testText(a, source, triple, &.{ level, "-c", arg });
+    };
+}
+
+test "C++ to text: too small, null and askew for new, casts and the C library" {
+    const Want = struct { source: []const u8, reports: []const u8, level: []const u8 = "-O2", there: bool = true };
+    const head =
+        \\using n = decltype(sizeof 0);
+        \\inline void *operator new(n, void *p) noexcept { return p; }
+        \\extern "C" void *memcpy(void *, const void *, n);
+        \\struct a { int x; a(); }; struct b { int y; }; struct both : a, b { int z; both(); };
+        \\extern "C" char room[];
+        \\
+    ;
+    // Only the check in question is on, so its call is the only one there can be.
+    for ([_]struct { Want, []const u8 }{
+        .{ .{ .source = "a *f(void *p) { return new (p) a; }", .reports = "type_mismatch_v1", .level = "-O0" }, "null" },
+        .{ .{ .source = "a *f(void *p) { return new (p) a; }", .reports = "type_mismatch_v1", .level = "-O0" }, "alignment" },
+        .{ .{ .source = "a *f() { return new a; }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "null" },
+        .{ .{ .source = "void g(void *); void f() { char s[4]; g(new (s) both); }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "void g(void *); void f() { char s[12]; g(new (s) both); }", .reports = "type_mismatch_v1", .there = false }, "object-size" },
+        .{ .{ .source = "void g(void *); void f() { char s[4]; g(new (s) both); }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "object-size" },
+        .{ .{ .source = "int f() { static int s[2]; return *(int *)((char *)s + 6); }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "int f() { static int s[2]; return *(int *)((char *)s + 4); }", .reports = "type_mismatch_v1", .there = false }, "object-size" },
+        .{ .{ .source = "both *f(b *p) { return static_cast<both *>(p); }", .reports = "type_mismatch_v1", .level = "-O0" }, "alignment" },
+        // Null becomes null.
+        .{ .{ .source = "both *f(b *p) { return static_cast<both *>(p); }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "null" },
+        .{ .{ .source = "b *f(both *p) { return p; }", .reports = "type_mismatch_v1", .level = "-O0", .there = false }, "alignment" },
+        .{ .{ .source = "int f() { static b s; return static_cast<both &>(s).z; }", .reports = "type_mismatch_v1" }, "object-size" },
+        .{ .{ .source = "void f(char *p) { memcpy(room, p, 8); }", .reports = "nonnull_arg", .level = "-O0" }, "nonnull-attribute" },
+        .{ .{ .source = "void f(char *p, n k) { __builtin_memcpy(p, room, k); }", .reports = "nonnull_arg", .level = "-O0" }, "nonnull-attribute" },
+        .{ .{ .source = "void f(char *p) { memcpy(room, p, 0); }", .reports = "nonnull_arg", .level = "-O0", .there = false }, "nonnull-attribute" },
+    }) |x| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const al = arena.allocator();
+        const text = try testText(al, try std.fmt.allocPrint(al, "{s}{s}\n", .{ head, x[0].source }), "x86_64-linux-musl", &.{ x[0].level, "-S", try std.fmt.allocPrint(al, "-fsanitize={s}", .{x[1]}) });
+        std.testing.expect((std.mem.find(u8, text, x[0].reports) != null) == x[0].there) catch |err| {
+            std.debug.print("{s} {s}\n", .{ x[1], x[0].source });
+            return err;
+        };
+    }
+}
+test "C++ to text: functions that return twice, variables of a thread" {
+    const source =
+        \\extern "C" int setjmp(long *);
+        \\extern "C" int again(long *) __attribute__((returns_twice));
+        \\void work(int &);
+        \\int caught(long *b) { int n = 1; if (setjmp(b)) return n; n = 2; work(n); return 0; }
+        \\int twice(long *b) { volatile int n = 1; if (again(b)) return n; return 0; }
+        \\__thread int plain;
+        \\__attribute__((tls_model("initial-exec"))) __thread int near;
+        \\int *first() { return &plain; }
+        \\int *second() { return &near; }
+        \\void *pointer() { return __builtin_thread_pointer(); }
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(a, source, "x86_64-linux-musl", &.{ level, "-S", "-fPIC" });
+        for ([_][]const u8{ "plain@TLSGD", "near@GOTTPOFF", "%fs:0", "setjmp", "again" }) |word| try std.testing.expect(std.mem.find(u8, text, word) != null);
+        try std.testing.expect(std.mem.find(u8, text, "near@TLSGD") == null);
+        const all = try testText(a, source, "x86_64-linux-musl", &.{ level, "-S", "-fPIC", "-ftls-model=initial-exec" });
+        try std.testing.expect(std.mem.find(u8, all, "@TLSGD") == null);
+        for ([_][]const u8{ "aarch64-linux-musl", "riscv64-linux-musl", "loongarch64-linux-musl", "s390x-linux-musl" }) |triple| _ = try testText(a, source, triple, &.{ level, "-c" });
+    }
 }
 
 test "C++ warnings of a file that is good" {
