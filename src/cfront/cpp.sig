@@ -347,7 +347,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     const arena = job.arena;
     const cpu = &x.cpu;
     const define = "#define {s} 1\n";
-    if (cpu.arch == .arm or cpu.arch == .thumb) {
+    if (cpu.arch.isArm()) {
         try armMacros(job, x, s);
     } else if (cpu.arch == .riscv64 or cpu.arch == .riscv32) {
         const F = std.Target.riscv.Feature;
@@ -471,6 +471,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (cpu.arch == .x86_64 and cpu.has(.x86, .cx16)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16"});
     } else {
         const F = std.Target.aarch64.Feature;
+        const vectors = cpu.arch == .aarch64;
         // Nothing about SVE and SME, whose functions there are not.
         for ([_]struct { F, []const u8 }{
             .{ .lse, "ATOMICS" },        .{ .crc, "CRC32" },    .{ .aes, "AES" },         .{ .sha2, "SHA2" },
@@ -478,9 +479,9 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .fullfp16, "FP16_VECTOR_ARITHMETIC" }, .{ .fp16fml, "FP16_FML" }, .{ .sha3, "SHA3" }, .{ .sha3, "SHA512" },
             .{ .sm4, "SM3" },            .{ .sm4, "SM4" },      .{ .complxnum, "COMPLEX" }, .{ .jsconv, "JCVT" },
             .{ .fptoint, "FRINT" },
-        }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
-        if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
-        if (!x.o.general_only) try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n");
+        }) |f| if (cpu.has(.aarch64, f[0]) and (vectors or f[0] == .lse or f[0] == .crc or f[0] == .jsconv)) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
+        if (vectors and cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
+        if (vectors and !x.o.general_only) try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n");
         try s.text.appendSlice(arena, "#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
     try cpp_target.system(arena, &s.text, job.target);
@@ -901,7 +902,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         },
         .abi = cfront.abiOf(t),
         .features = cfront.without(cfront.features(&x.cpu), x.o.general_only),
-        .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
+        .lse = x.cpu.arch.isAarch64() and x.cpu.has(.aarch64, .lse),
         .arm = cfront.arm(&x.cpu),
         .riscv = cfront.riscv(&x.cpu),
         .loong = cfront.loong(&x.cpu),
@@ -1239,7 +1240,7 @@ const Backend = struct {
     fn halves(ctx: *anyopaque, m: *cxx.module.Module) cxx.module.Error!opt.ir.Halves {
         const b: *Backend = @ptrCast(@alignCast(ctx));
         const x: Owner = .{ .m = m, .arch = b.c.arch, .abi = b.c.abi, .arm = b.c.arm };
-        return machine.halvesOf(x) catch |e| return b.invalid(e);
+        return machine.halvesOf(x, m.u.target.isBig()) catch |e| return b.invalid(e);
     }
     fn threadLocal(ctx: *anyopaque, _: *cxx.module.Module, name: []const u8, model: cxx.cpu.Model) cxx.module.Error!cxx.cpu.Tls {
         const b: *Backend = @ptrCast(@alignCast(ctx));
@@ -1976,7 +1977,7 @@ const test_source =
 ;
 
 /// The other processors of C++.
-const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" } ++ linked;
+const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "aarch64_be-linux-gnu", "armeb-linux-gnueabihf", "thumbeb-linux-musleabi" } ++ linked;
 const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu" };
 
 test "Objective-C and blocks as text" {

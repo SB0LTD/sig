@@ -28,7 +28,7 @@ pub fn set(job: *cfront.Job, x: *cfront.Flags) error{OutOfMemory}!void {
             if (general_only.isVector(@fromBackingInt(@intCast(f.index)))) x.cpu.features.removeFeature(f.index);
         }
         try x.text.appendSlice(job.arena, "#undef __MMX__\n#undef __SSE__\n#undef __SSE2__\n#undef __SSE_MATH__\n#undef __SSE2_MATH__\n");
-    } else if (arch == .aarch64) {
+    } else if (arch.isAarch64()) {
         for ([_]std.Target.aarch64.Feature{
             .aes, .sha2, .sha3, .sm4, .dotprod, .rdm, .i8mm, .fullfp16, .fp16fml, .complxnum, .jsconv, .fptoint, .neon, .fp_armv8,
         }) |f| x.cpu.features.removeFeature(@intCast(@backingInt(f)));

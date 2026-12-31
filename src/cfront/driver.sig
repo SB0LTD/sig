@@ -149,7 +149,7 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             try warn(job, "'{s}' has no effect: the program does not count what it runs", .{arg});
         } else if (general(job.target, arg)) {
             x.o.general_only = true;
-            if (job.target.cpu.arch != .aarch64) for (x.cpu.arch.allFeaturesList()) |f| {
+            if (!job.target.cpu.arch.isAarch64()) for (x.cpu.arch.allFeaturesList()) |f| {
                 if (cfront.anyStart(f.llvm_name orelse continue, &.{ "sse", "ssse", "avx", "fma", "f16c" })) x.cpu.features.removeFeature(f.index);
             };
         } else if (cut(u8, arg, "-march=") orelse cut(u8, arg, "-mcpu=")) |name| {
@@ -244,7 +244,7 @@ fn assembler(job: *Job, x: *Flags, words: []const []const u8) Error!void {
 /// Whether the option leaves only the general registers.
 fn general(target: *const std.Target, arg: []const u8) bool {
     const arch = target.cpu.arch;
-    if (arch != .x86_64 and arch != .x86 and arch != .aarch64) return false;
+    if (arch != .x86_64 and arch != .x86 and !arch.isAarch64()) return false;
     if (eql(u8, arg, "-mgeneral-regs-only")) return true;
     // Floats without SSE would travel in other registers than those of the ABI.
     return (arch == .x86_64 or @import("../codegen/general_only.sig").needed(target)) and cfront.any(arg, &.{ "-mno-sse", "-mno-sse2", "-msoft-float" });
@@ -269,7 +269,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         }
         // What the assembler's text has no name for.
         const raw = switch (job.target.cpu.arch) {
-            .aarch64 => cut(u8, line, "\t.inst "),
+            .aarch64, .aarch64be => cut(u8, line, "\t.inst "),
             .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el, .powerpc, .powerpc64, .powerpc64le, .sparc, .sparc64 => cut(u8, line, "\t.long 0x"),
             // Each line is one instruction.
