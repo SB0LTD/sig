@@ -267,6 +267,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .cmp64 = cg.hasFeature(.sse4_2),
         .unaligned = true,
         .widen = true,
+        .fma = cg.hasFeature(.fma),
     });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
@@ -718,7 +719,13 @@ const Sink = struct {
                 try cg.asmRegisterRegisterRegisterImmediate(s.fl(.round, ty), r(m.d, ty), r(m.b.reg, ty), r(m.b.reg, ty), .u(@intCast(m.imm)))
             else
                 try cg.asmRegisterRegisterImmediate(s.fl(.round, ty), r(m.d, ty), r(m.b.reg, ty), .u(@intCast(m.imm))),
-            .fma213 => try cg.asmRegisterRegisterRegister(s.fl(.fmadd213, ty), r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
+            .fma213 => try cg.asmRegisterRegisterRegister(switch (m.imm) {
+                0 => s.fl(.fmadd213, ty),
+                1 => s.fl(.fnmadd213, ty),
+                2 => s.fl(.fmsub213, ty),
+                3 => s.fl(.fnmsub213, ty),
+                else => return error.Unsupported,
+            }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .fcmp => try s.rx(s.fl(.ucomi, ty), r(m.a, ty), m.b, ty),
             .cvt_int_float => {
                 const x = r(m.b.reg, m.from);

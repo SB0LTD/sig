@@ -215,6 +215,16 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .neon = cpu.has(.arm, .neon),
     };
 }
+/// Whether the processor multiplies and adds in one step, and the code generator for it knows.
+fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
+    return switch (cpu.arch) {
+        .x86_64 => if (cpu.has(.x86, .fma)) .all else .none,
+        .aarch64 => .all,
+        .riscv64 => if (cpu.has(.riscv, .d)) .add else .none,
+        .powerpc64, .powerpc64le, .s390x => .add,
+        else => .none,
+    };
+}
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
     if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
     return .{
@@ -364,6 +374,7 @@ pub const Flags = struct {
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
+    x.o.contract = fuses(&x.cpu);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);
@@ -576,6 +587,13 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.lto = on;
     } else if (eql(u8, base, "vectorize") or eql(u8, base, "tree-vectorize")) {
         o.vectorize = on;
+    } else if (starts(u8, base, "fp-contract=")) {
+        const how = base["fp-contract=".len..];
+        if (off or !any(how, &.{ "on", "off", "fast", "fast-honor-pragmas" })) return job.fail("'{s}' is not known", .{arg});
+        // More than one expression is never looked at, which `fast` only allows.
+        o.contract = if (eql(u8, how, "off")) .none else fuses(&x.cpu);
+    } else if (on and starts(u8, base, "fp-model=")) {
+        o.contract = if (eql(u8, base, "fp-model=strict")) .none else fuses(&x.cpu);
     } else if (eql(u8, base, "jump-tables")) {
         o.jump_tables = on;
     } else if (eql(u8, base, "omit-frame-pointer")) {
@@ -776,6 +794,26 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
     try generate(job, x, comp, &tree, source.path);
 }
 
+/// `#pragma STDC FP_CONTRACT OFF` or `#pragma clang fp contract(off)` somewhere: it holds for the whole
+/// file here, which is never wrong.
+fn forbidsContract(tree: *const aro.Tree) bool {
+    const ids = tree.tokens.items(.id);
+    for (ids, 0..) |id, t| {
+        if (id != .keyword_pragma) continue;
+        var found = false;
+        var last: []const u8 = "";
+        for (t + 1..@min(t + 12, ids.len)) |k| {
+            if (ids[k] == .nl or ids[k] == .eof) break;
+            const word = tree.tokSlice(@intCast(k));
+            if (eql(u8, last, "FP_CONTRACT") and !eql(u8, word, "ON")) return true;
+            if (eql(u8, word, "contract")) found = true;
+            if (found and eql(u8, word, "off")) return true;
+            last = word;
+        }
+    }
+    return false;
+}
+
 fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree, path: []const u8) Error!void {
     const t = job.target;
     const o = &x.o;
@@ -790,6 +828,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     o.common = comp.code_gen_options.common;
     o.visibility = comp.langopts.default_symbol_visibility;
     o.debug_lines = comp.code_gen_options.debug == .dwarf;
+    if (o.contract != .none and forbidsContract(tree)) o.contract = .none;
     switch (comp.langopts.standard) {
         .c89, .gnu89, .iso9899 => o.gnu_inline = true,
         else => {},
@@ -1553,6 +1592,36 @@ test "-flto: C and C++ copy from each other, and what is in an archive stays ask
                 std.debug.print("{s}\n{s}: still in it: {s}\n", .{ text, triple, x });
                 return error.TestUnexpectedResult;
             };
+        }
+    }
+}
+
+test "C and C++: a product and a sum of one expression become one step" {
+    const source =
+        \\double one(double a, double b, double c) { return a * b + c; }
+        \\
+    ;
+    const less =
+        \\double two(double a, double b, double c) { return c - a * b; }
+        \\
+    ;
+    const apart =
+        \\double three(double a, double b, double c) { double p = a * b; p += c; return p; }
+        \\
+    ;
+    const never = "#pragma STDC FP_CONTRACT OFF\n" ++ source;
+    inline for (.{ .c, .cpp }) |language| {
+        var c: Case = try .init("x86_64-linux-gnu");
+        defer c.deinit();
+        const known = c.target.cpu.arch.allFeaturesList();
+        try testing.expect(std.mem.find(u8, try testCompile(&c, source, language, &.{ "-O2", "-S" }), "vfmadd") == null);
+        c.target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.fma));
+        c.target.cpu.features.populateDependencies(known);
+        try testing.expect(std.mem.find(u8, try testCompile(&c, source, language, &.{ "-O2", "-S" }), "vfmadd213sd") != null);
+        try testing.expect(std.mem.find(u8, try testCompile(&c, less, language, &.{ "-O2", "-S" }), "vfnmadd213sd") != null);
+        _ = try testCompile(&c, less, language, &.{ "-O2", "-c" });
+        inline for (.{ .{ apart, "-O2" }, .{ source, "-ffp-contract=off" }, .{ never, "-O2" } }) |t| {
+            try testing.expect(std.mem.find(u8, try testCompile(&c, t[0], language, &.{ "-O2", "-S", t[1] }), "213sd") == null);
         }
     }
 }

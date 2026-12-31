@@ -179,6 +179,7 @@ const Job = struct {
             .cmp64 = true,
             .unaligned = true,
             .widen = true,
+            .fma = true,
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;

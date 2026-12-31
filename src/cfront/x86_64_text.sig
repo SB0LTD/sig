@@ -465,12 +465,19 @@ const Text = struct {
             .fsqrt => try t.alone("sqrt", null, &m),
             .fround => try t.alone("round", m.imm, &m),
             .fma213 => {
-                try t.p("\tvfmadd213{s} ", .{switch (ty) {
+                const form = switch (m.imm) {
+                    0 => "vfmadd213",
+                    1 => "vfnmadd213",
+                    2 => "vfmsub213",
+                    3 => "vfnmsub213",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}{s} ", .{ form, switch (ty) {
                     .f32 => "ss",
                     .f64 => "sd",
                     .v2f64, .v4f64 => "pd",
                     else => "ps",
-                }});
+                } });
                 try t.arg(m.b, ty);
                 try t.p(", {f}, {f}\n", .{ Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
             },

@@ -2257,6 +2257,14 @@ pub fn arith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
     }
 }
 
+/// `arith` for an operation of the source, whose operands may be products of the same expression.
+fn sourceArith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
+    if (rep == .flt and (op == .add_expr or op == .sub_expr) and l.m.o.contract != .none) {
+        if (opt.fuse.join(l.f, if (op == .add_expr) .fadd else .fsub, rep.flt, a.v, b.v, l.m.o.contract == .all)) |i| return .{ .v = try l.add(i) };
+    }
+    return l.arith(op, rep, a, b);
+}
+
 fn intArith(l: *Lower, op: Tag, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
     const checked = l.m.o.trap_undefined and i.signed and i.bits == ty.bits() and ty.size() >= machine.int(l.m.arch).size();
@@ -3084,7 +3092,7 @@ fn binary(l: *Lower, node: Node.Index, op: Tag, x: Node.Binary) Error!Value {
         };
         return l.arith(op, r, a, n);
     }
-    return l.arith(op, r, a, b);
+    return l.sourceArith(op, r, a, b);
 }
 
 /// ++ and --.

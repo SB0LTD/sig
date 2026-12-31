@@ -59,6 +59,8 @@ pub const Options = struct {
     jump_tables: bool = true,
     /// The object says what other files may copy.
     lto: bool = false,
+    /// -ffp-contract: a product and a sum of one expression in one step.
+    contract: opt.fuse.Allowed = .none,
 };
 
 /// What a processor of ARM's 32-bit kind has.
