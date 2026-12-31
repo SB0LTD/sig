@@ -300,6 +300,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .left = n,
     };
     try arm64.run(f, s, conf, &r, &t);
+    if (t.home) f.built.?.size += 64;
     if (t.open) try m.print("\tbrk #1\n", .{});
     try x.end(l);
 }

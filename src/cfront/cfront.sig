@@ -1500,6 +1500,8 @@ test "C for debuggers: CodeView" {
                 return error.TestUnexpectedResult;
             };
             try testing.expect(std.mem.find(u8, text, "\t.loc ") == null);
+            // The size of the frame.
+            try testing.expect(std.mem.find(u8, text, ",0,18,16,") != null);
             // The assembler takes it: it would be left out with a warning.
             const object = try testCompile(&c, debug_source, .c, &.{ level, "-c", "-g", "-gcodeview" });
             for ([_][]const u8{ ".debug$S", ".debug$T", "total", "node" }) |part| try testing.expect(std.mem.find(u8, object, part) != null);

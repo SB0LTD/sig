@@ -77,6 +77,7 @@ pub const Debug = struct {
             .first = @intCast(d.variables.items.len),
         };
         try d.at(&f, g.tok);
+        if (l.f.built) |x| f.frame = .{ .size = x.size, .saved = x.saved, .reg = l.f.slots_at.reg };
         if (m.o.debug_types) {
             f.type = try d.number(g.qt);
             try d.scopes.appendSlice(a, l.debug_scopes.items);

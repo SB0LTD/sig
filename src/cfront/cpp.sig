@@ -1282,6 +1282,8 @@ test "C++ for debuggers: CodeView" {
     for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
         const text = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g", "-gcodeview", level });
         try expectParts(text, &.{ "\t.cv_file 1 \"", "\t.cv_func_id 0\n", "\t.cv_loc ", " 1 6 0\n", "\t.cv_linetable 0, ", "\t.section .debug$S,\"drD\",associative,_ZN4shop3BoxIcLi4EE3addEc\n", "\t.cv_filechecksums\n", "\t.section .debug$T,\"drD\"\n" });
+        // The size of the frame.
+        try std.testing.expect(std.mem.find(u8, text, ",0,18,16,") != null);
         try std.testing.expect(std.mem.find(u8, text, "\t.loc ") == null and std.mem.find(u8, text, "debug_info") == null);
         for ([_][]const u8{ test_debug, test_exceptions }) |source| {
             const object = try testText(arena.allocator(), source, triple, &.{ "-g", "-gcodeview", level });
