@@ -34,6 +34,8 @@ pub const aarch64 = @import("link/aarch64.sig");
 pub const arm = @import("link/arm.sig");
 pub const mips = @import("link/mips.sig");
 pub const avr = @import("link/avr.sig");
+pub const bpf = @import("link/bpf.sig");
+pub const bpf_kernel = @import("link/bpf_kernel.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{

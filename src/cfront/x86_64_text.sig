@@ -552,7 +552,7 @@ pub const Around = struct {
         const name = try m.quoted(g.link);
         try enter(l, name);
         const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
-        const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
+        const al: u32 = @max(g.alignment, @as(u32, if (m.arch.isBpf()) 8 else if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
         try m.alignTo(al);
         switch (m.format) {

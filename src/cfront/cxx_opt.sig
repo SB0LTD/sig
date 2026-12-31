@@ -20,3 +20,4 @@ pub const wasm = opt.wasm;
 pub const arm32 = opt.arm32;
 pub const x86_32 = opt.x86_32;
 pub const regalloc = opt.regalloc;
+pub const bpf_asm = opt.bpf_asm;

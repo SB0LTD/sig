@@ -127,6 +127,12 @@ pub const Signature = struct {
 
     pub const Val = opt.wasm.as.Val;
 };
+/// Who runs BPF, and which version of it; see `opt.bpf.Config`.
+pub const Bpf = struct {
+    /// Solana: 0 to 3. Otherwise it is the Linux kernel, with version 1 to 4.
+    solana: ?u2 = null,
+    version: u3 = 1,
+};
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
     fsqrt: bool = false,
@@ -251,6 +257,9 @@ sparc: Sparc = .{},
 m68k: M68k = .{},
 avr: Avr = .{},
 wasm: Wasm = .{},
+bpf: Bpf = .{},
+/// Of BPF: variables that hold the number of one of the kernel's functions; see `Lower.helper`.
+helpers: std.AutoHashMapUnmanaged(Node.Index, ?i64) = .empty,
 /// The kinds of exceptions this file throws or catches: their tags have to be named.
 tags: struct { cpp: bool = false, longjmp: bool = false } = .{},
 /// WebAssembly: of the functions that are called or defined, by the name of the assembler.
@@ -314,11 +323,16 @@ pub fn deinit(m: *Module) void {
     m.statics_queue.deinit(gpa);
     m.files.deinit(gpa);
     m.signatures.deinit(gpa);
+    m.helpers.deinit(gpa);
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
+/// BPF for Linux, whose objects libbpf loads and the kernel checks. There is no library.
+pub fn isKernel(m: *const Module) bool {
+    return m.arch.isBpf() and m.bpf.solana == null;
+}
 /// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and so has 32-bit
 /// ARM: `Lower.ehabi`. Of WebAssembly only the engine knows the frames.
 pub fn hasCfi(m: *const Module) bool {
@@ -343,6 +357,12 @@ pub fn asmTarget(m: *const Module) sig_asm.Target {
             .macho => .macho,
         },
         .release6 = m.arch.isMips() and m.mips.release == 6,
+        .bpf = if (m.bpf.solana) |v| switch (v) {
+            0 => .sbpf0,
+            1 => .sbpf1,
+            2 => .sbpf2,
+            3 => .sbpf3,
+        } else .kernel,
     };
 }
 
@@ -456,8 +476,8 @@ pub fn blob(m: *Module, text: []const u8) Error!u32 {
 
 /// Whether the address must come from a table: the thing may be in another file of the program.
 fn isIndirect(m: *const Module, g: *const Global) bool {
-    // The linker of WebAssembly makes one module.
-    if (g.isLocal() or machine.isWasm(m.arch)) return false;
+    // The linker of WebAssembly makes one module, and there is one program for BPF.
+    if (g.isLocal() or machine.isWasm(m.arch) or m.arch.isBpf()) return false;
     const vis = g.visibility orelse m.o.visibility;
     const hidden = vis != .default;
     switch (m.format) {
@@ -476,7 +496,7 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
     try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
-        return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch));
+        return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch) and !m.arch.isBpf());
     }
     if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symNamed(try m.fmtText("__imp_{s}", .{g.link}), true);
     return m.symNamed(g.link, m.isIndirect(g));
@@ -600,7 +620,7 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
                 g.tentative = true;
                 g.tok = name_tok;
             }
-            if (isConst(m, qt)) g.is_const = true;
+            if (m.inRodata(qt)) g.is_const = true;
         },
         else => unreachable,
     }
@@ -632,6 +652,15 @@ pub fn isConst(m: *Module, qt: QualType) bool {
     if (qt.@"const") return true;
     if (qt.get(m.comp, .array)) |a| return m.isConst(a.elem);
     return false;
+}
+
+/// Whether an object of this type goes where nobody writes. For the kernel also what is `volatile`:
+/// that is how a program says that it only reads what is set before it is loaded.
+fn inRodata(m: *Module, qt0: QualType) bool {
+    if (!m.isKernel()) return m.isConst(qt0);
+    var qt = qt0;
+    while (!qt.@"const") qt = (qt.get(m.comp, .array) orelse return false).elem;
+    return true;
 }
 
 fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
@@ -772,7 +801,7 @@ pub fn run(m: *Module) Error!void {
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
     try @import("property.sig").note(m);
     switch (m.format) {
-        .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
+        .elf => if (!m.arch.isBpf()) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
         .coff => {},
     }
@@ -798,6 +827,7 @@ fn finish(m: *Module, g: *Global) Error!void {
         try m.linkage(g, name);
         if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
         if (g.ifunc != null and m.format != .elf) return m.fail(g.tok, "ifunc is known on ELF targets only", .{});
+        if (g.ifunc != null and m.arch.isBpf()) return m.fail(g.tok, "ifunc is not known on this processor", .{});
         // The lowest bit of a function's address says Thumb: an alias has to know.
         const how = if (m.arch == .thumb and g.kind == .function and g.ifunc == null) ".thumb_set" else ".set";
         return m.print("\t{s} {s}, {s}\n", .{ how, name, try m.quoted(target) });
@@ -956,7 +986,7 @@ fn variable(m: *Module, g: *Global) Error!void {
         .thread_local = g.thread_local,
         .alignment = @max(g.alignment, g.qt.alignof(m.comp)),
         .section = g.section,
-        .is_const = g.is_const and !g.weak,
+        .is_const = g.is_const and (!g.weak or m.isKernel()),
         .tok = g.tok,
     });
     if (g.constructor != null or g.destructor != null) return m.fail(g.tok, "constructor on a variable", .{});
@@ -993,6 +1023,7 @@ const Object = struct {
 fn object(m: *Module, x0: Object) Error!void {
     var x = x0;
     x.alignment = m.even(x.alignment);
+    if (x.thread_local and m.arch.isBpf()) return m.fail(x.tok, "thread-local variables are not supported on this processor", .{});
     const name = try m.quoted(x.link);
     var data: Data = .{ .m = m };
     defer data.deinit();
@@ -1014,7 +1045,7 @@ fn object(m: *Module, x0: Object) Error!void {
         try m.print("\t.section {s}${s},\"{s}\",discard,{s}\n", .{ if (x.is_const) ".rdata" else ".data", x.link, if (x.is_const) "dr" else "dw", name });
     } else try m.section(
         x.section orelse "",
-        if (x.thread_local) (if (empty and m.format != .coff) .tbss else .tdata) else if (x.is_const) (if (data.relocs.items.len != 0) .relro else .rodata) else if (empty and x.section == null) .bss else .data,
+        if (x.thread_local) (if (empty and m.format != .coff) .tbss else .tdata) else if (x.is_const) (if (data.relocs.items.len != 0) .relro else .rodata) else if (empty and (x.section == null or (m.isKernel() and std.mem.startsWith(u8, x.section.?, ".bss")))) .bss else .data,
         m.o.data_sections,
         x.link,
     );
@@ -1208,7 +1239,7 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
         .thread_local = thread_local and m.hasThreads(),
         .alignment = qt.alignof(m.comp),
         .section = null,
-        .is_const = m.isConst(qt),
+        .is_const = m.inRodata(qt),
     };
     for (m.attrs(node)) |ref| switch (m.tree.attr_map.get(ref).args) {
         .section => |x| s.section = try m.arena.dupe(u8, x),
@@ -1249,7 +1280,7 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ base, 65535 - priority });
             },
         }
-        if (m.arch == .avr) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
+        if (m.arch == .avr or m.arch.isBpf()) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
         try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
 }

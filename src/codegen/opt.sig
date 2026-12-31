@@ -547,7 +547,7 @@ pub const Inliner = struct {
             .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
             .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
-            .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
+            .bpfel, .bpfeb => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
             .sparc64 => Sparc.summarize(pt, func_index, air, liveness, x),
@@ -2064,7 +2064,7 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
-                if (cg.arch == .bpf) b.known = nav;
+                if (cg.arch == .bpf) b.known = nav; // `Bpf.system`
                 // Called as something it is not: only the table of functions takes that, and
                 // compares the types when the program runs.
                 if (cg.arch == .wasm and ip.getNav(nav).resolved.?.type != fn_ty.toIntern()) break :known;

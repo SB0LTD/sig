@@ -55,6 +55,7 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
     if (l.m.format == .coff) if (try msvc.call(l, name, c.args, c.qt)) |v| return v;
+    if (l.m.isKernel() and c.args.len == 3 and (eql(u8, name, "memcmp") or eql(u8, name, "bcmp"))) return .{ .v = try compared(l, node, c.args) };
     return simple(l, name, c.args);
 }
 
@@ -64,21 +65,88 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
     const copy = eql(u8, name, "memcpy") or eql(u8, name, "memmove");
     if (!copy and !eql(u8, name, "memset")) return null;
     const n = l.intConst(args[2]) orelse return null;
-    if (n < 0 or n > 64 or !l.isPure(args[2])) return null;
+    const kernel = l.m.isKernel();
+    if (n < 0 or n > @as(i64, if (kernel) Lower.most_in_place else 64) or !l.isPure(args[2])) return null;
     if (!args[0].qt(l.tree).isPointer(l.comp)) return null;
+    const to_loose = looseOf(l, args[0]);
     if (copy) {
         if (!args[1].qt(l.tree).isPointer(l.comp)) return null;
+        const from_loose = looseOf(l, args[1]);
+        // More than this is not read before the first byte is written.
+        const least: i64 = @min(@as(u8, if (to_loose == 0) 8 else to_loose), @as(u8, if (from_loose == 0) 8 else from_loose));
+        if (eql(u8, name, "memmove") and l.m.o.strict_align and n > @min(64, 20 * least)) return null;
         const d = (try l.expr(args[0])).v;
         const s = (try l.expr(args[1])).v;
         // Everything is read before anything is written, so the two may overlap.
-        // Of the places it is known only what `char` needs.
-        try l.copy(.{ .p = d, .loose = 1 }, .{ .p = s, .loose = 1 }, @intCast(n));
+        // Of the places it is mostly known only what `char` needs.
+        try l.copy(.{ .p = d, .loose = to_loose }, .{ .p = s, .loose = from_loose }, @intCast(n));
         return .{ .v = d };
     }
-    if ((l.intConst(args[1]) orelse return null) != 0 or !l.isPure(args[1])) return null;
+    const byte = l.intConst(args[1]) orelse return null;
+    if ((byte != 0 and !kernel) or !l.isPure(args[1])) return null;
     const d = (try l.expr(args[0])).v;
-    try l.clear(.{ .p = d, .loose = 1 }, @intCast(n));
+    const to: Ref = .{ .p = d, .loose = to_loose };
+    if (byte & 0xff == 0) {
+        try l.clear(to, @intCast(n));
+        return .{ .v = d };
+    }
+    var off: i64 = 0;
+    while (off < n) {
+        const w: u32 = if (n - off >= 8) 8 else if (n - off >= 4) 4 else if (n - off >= 2) 2 else 1;
+        try l.store(.int(w), Lower.at(to, off), try l.con(.int(w), (byte & 0xff) *% 0x0101_0101_0101_0101), false);
+        off += w;
+    }
     return .{ .v = d };
+}
+/// What the place behind an argument of type `void *` is a multiple of: for BPF, where nothing else
+/// may be loaded, the type without the conversion says it.
+fn looseOf(l: *Lower, node0: Node.Index) u8 {
+    if (!l.m.arch.isBpf()) return 1;
+    var node = node0;
+    while (true) {
+        if (node.qt(l.tree).get(l.comp, .pointer)) |p| {
+            if (!p.child.is(l.comp, .void) and !p.child.is(l.comp, .func) and p.child.sizeofOrNull(l.comp) != null) {
+                const n = p.child.alignof(l.comp);
+                if (n >= 8) return 0;
+                if (n > 1) return @intCast(n);
+            }
+        }
+        node = switch (node.get(l.tree)) {
+            .paren_expr => |x| x.operand,
+            .cast => |x| if (x.operand.qt(l.tree).isPointer(l.comp)) x.operand else return 1,
+            else => return 1,
+        };
+    }
+}
+/// The kernel has no `memcmp` either: words from the last to the first one, each of which decides if
+/// it differs.
+fn compared(l: *Lower, node: Node.Index, args: []const Node.Index) Error!V {
+    const n = l.intConst(args[2]) orelse return l.no(node, "for the kernel, memcmp with a size that is not constant");
+    if (n < 0 or n > 256) return l.no(node, "for the kernel, memcmp of more than 256 bytes");
+    const a: Ref = .{ .p = (try l.expr(args[0])).v, .loose = looseOf(l, args[0]) };
+    const b: Ref = .{ .p = (try l.expr(args[1])).v, .loose = looseOf(l, args[1]) };
+    var r = try l.con(.i32, 0);
+    var end = n;
+    while (end > 0) {
+        const w: u32 = if (@mod(end, 8) == 0) 8 else if (@mod(end, 4) == 0) 4 else if (@mod(end, 2) == 0) 2 else 1;
+        end -= w;
+        const t: Ty = if (w == 8) .i64 else .i32;
+        var x = try l.load(.int(w), Lower.at(a, end), false);
+        var y = try l.load(.int(w), Lower.at(b, end), false);
+        if (w < 4) {
+            x = try l.conv(.zext, t, .int(w), x);
+            y = try l.conv(.zext, t, .int(w), y);
+        }
+        const same = try l.cmp(.eq, t, x, y);
+        // The first byte counts most.
+        if (w > 1 and !l.isBig()) {
+            x = try l.un(.bswap, t, x);
+            y = try l.un(.bswap, t, y);
+        }
+        const other = try l.sel(.i32, try l.cmp(.ult, t, x, y), try l.con(.i32, -1), try l.con(.i32, 1));
+        r = try l.sel(.i32, same, r, other);
+    }
+    return r;
 }
 
 /// The library's function `to` with the first `count` arguments of the builtin `name`.
@@ -210,6 +278,7 @@ fn memberOf(l: *Lower, r: Room, qt: QualType, index: u32) ?Room {
 }
 
 fn breakpoint(l: *Lower) Error!Value {
+    if (l.m.arch.isBpf()) return l.m.fail(l.g.tok, "this processor has no breakpoints", .{});
     _ = try l.blob(machine.breakpoint(l.m.arch), &.{}, .{});
     return .none;
 }
@@ -306,6 +375,12 @@ fn stem(name: []const u8, comptime base: []const u8) bool {
 fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!?Value {
     const args = x.args;
     const qt = x.qt;
+    if (l.m.arch.isBpf()) {
+        // The loader would put another number there.
+        if (starts(u8, name, "preserve_") or eql(u8, name, "btf_type_id"))
+            return l.m.fail(node.tok(l.tree), "'__builtin_{s}': relocations of fields and types for other kernels (CO-RE) are not supported without Clang", .{name});
+        if (is(name, &.{ "memcmp", "bcmp" }) and l.m.isKernel()) return .{ .v = try compared(l, node, args) };
+    }
     if (is(name, &.{ "expect", "expect_with_probability", "unpredictable" })) {
         const v = try l.expr(args[0]);
         try effects(l, args[1..]);
@@ -355,8 +430,9 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const level = l.intConst(args[0]) orelse return l.no(node, "a level that is not constant");
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
+        if (ret and l.m.arch.isBpf()) return l.no(node, "a return address on this processor");
         if (ret and level == 0) return .{ .v = try unsigned(l, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 })) };
-        if (level != 0 and (l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "the frame of a caller on this processor");
+        if (level != 0 and (l.m.arch.isBpf() or l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
@@ -369,7 +445,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
         return .{ .v = if (ret) try unsigned(l, try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false)) else p };
     }
-    if (eql(u8, name, "dwarf_cfa") and (l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "this builtin on this processor");
+    if (eql(u8, name, "dwarf_cfa") and (l.m.arch == .avr or l.m.arch.isBpf() or machine.isWasm(l.m.arch))) return l.no(node, "this builtin on this processor");
     if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch.isSparc()) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
@@ -378,7 +454,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return try number(l, qt, if (l.m.arch == .x86) 2 * n else machine.first(l.m.arch) + n);
     }
     if (eql(u8, name, "__clear_cache")) {
-        if (!machine.isX86(l.m.arch) and !machine.isWasm(l.m.arch)) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
+        if (!machine.isX86(l.m.arch) and !machine.isWasm(l.m.arch) and !l.m.arch.isBpf()) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
         try effects(l, args);
         return .none;
     }

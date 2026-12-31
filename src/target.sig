@@ -1088,11 +1088,11 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
+            .stage2_llvm, .stage2_arm, .stage2_bpf, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
+            .stage2_llvm, .stage2_arm, .stage2_bpf, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {

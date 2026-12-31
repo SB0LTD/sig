@@ -43,6 +43,8 @@ test {
     _ = @import("listing.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
+    _ = @import("cfront/Btf.sig");
+    _ = @import("link/bpf.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them

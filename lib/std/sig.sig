@@ -2118,7 +2118,7 @@ pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBa
         .aarch64, .aarch64be => .stage2_aarch64,
         .arm, .armeb, .thumb, .thumbeb => .stage2_arm,
         .avr => .stage2_avr,
-        .bpfel => .stage2_bpf,
+        .bpfel, .bpfeb => .stage2_bpf,
         .loongarch32, .loongarch64 => .stage2_loongarch,
         .m68k => .stage2_m68k,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,

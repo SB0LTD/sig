@@ -39,7 +39,7 @@ pub fn stackAlign(a: Arch) u32 {
     return switch (a) {
         .avr => 1,
         .m68k => 4,
-        .sparc => 8,
+        .sparc, .bpfel, .bpfeb => 8,
         else => 16,
     };
 }
@@ -85,6 +85,7 @@ pub fn first(a: Arch) u8 {
         .s390x => 2,
         .sparc64, .sparc => 8,
         .avr => 24,
+        .bpfel, .bpfeb => 1,
         else => 0,
     };
 }
@@ -102,6 +103,8 @@ pub fn framePointer(a: Arch) u8 {
         .sparc64, .sparc => 30,
         .m68k => 14,
         .avr => 28,
+        // It only reads that one, which nobody has to save.
+        .bpfel, .bpfeb => 10,
         // No register; this is none of the others.
         .wasm32, .wasm64 => 31,
         else => unreachable, // `missing` in cfront.sig refused it
@@ -113,6 +116,8 @@ pub fn base(a: Arch) ?u8 {
     return switch (a) {
         // The backends of the last ones find the variables without it.
         .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => null,
+        // Its frames do not grow.
+        .bpfel, .bpfeb => null,
         .x86 => 6,
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
@@ -144,6 +149,7 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .sparc64, .sparc => .{ .gp = 0xbf3e, .sse = 0xffff },
         .m68k => .{ .gp = 0x0303, .sse = 0x03 },
         .avr => .{ .gp = opt.avr.call_clobber, .sse = 0 },
+        .bpfel, .bpfeb => .{ .gp = opt.bpf.clobbers, .sse = 0 },
         .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
@@ -165,6 +171,8 @@ pub fn saved(a: Arch) Clobbers {
         .m68k => .{ .gp = 0x3cfc, .sse = 0xfc },
         // Without Y, the frame pointer.
         .avr => .{ .gp = opt.avr.call_saved & 0x0fff_ffff, .sse = 0 },
+        // The call itself does it.
+        .bpfel, .bpfeb => .{ .gp = 0, .sse = 0 },
         .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
@@ -192,6 +200,8 @@ pub fn setStack(a: Arch) []const u8 {
         .avr => avr_set,
         // From the operand stack.
         .wasm32, .wasm64 => "\tglobal.set __stack_pointer\n",
+        // Refused before: see `Lower.stackPointer`.
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -210,6 +220,7 @@ pub fn getStack(a: Arch) []const u8 {
         .m68k => "\tmove.l %sp, %d0\n",
         .avr => "\tin r24, 0x3d\n\tin r25, 0x3e\n",
         .wasm32, .wasm64 => "\tglobal.get __stack_pointer\n",
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -217,7 +228,7 @@ pub fn getStack(a: Arch) []const u8 {
 /// this text: what follows is the function's end.
 pub fn endStack(a: Arch) []const u8 {
     return switch (a) {
-        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => "",
+        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64, .bpfel, .bpfeb => "",
         .x86 => "\tmovl %esi, %esp\n",
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
@@ -277,6 +288,7 @@ pub fn allocate(a: Arch, probe: bool) []const u8 {
         // The size is on the operand stack already: its negative, and the stack pointer added.
         .wasm32 => "\ti32.const -1\n\ti32.xor\n\ti32.const 1\n\ti32.add\n\tglobal.get __stack_pointer\n\ti32.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
         .wasm64 => "\ti64.const -1\n\ti64.xor\n\ti64.const 1\n\ti64.add\n\tglobal.get __stack_pointer\n\ti64.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -296,6 +308,8 @@ pub fn breakpoint(a: Arch) []const u8 {
         .avr => "\tbreak\n",
         // What comes behind it is not reached, so it may want anything from the operand stack.
         .wasm32, .wasm64 => "\tunreachable\n",
+        // None; see `breakpoint` in builtins.sig.
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -443,6 +457,10 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
         },
         // One thread, no convention for more.
         .avr => return error.Unsupported,
+        .bpfel, .bpfeb => {
+            m.why = "thread-local variables";
+            return error.Unsupported;
+        },
         else => unreachable, // `missing` in cfront.sig refused it
     }
 }
