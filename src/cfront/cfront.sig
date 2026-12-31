@@ -2348,6 +2348,19 @@ test "builtins that are no functions" {
     try testEverywhere("int c(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx2\") + __builtin_cpu_is(\"amd\"); }", &.{ "x86_64-linux-musl", "x86-linux-musl" }, "-Wall");
 }
 
+test "arrays of unknown length beside a variable with a great alignment" {
+    try testEverywhere(
+        \\void g(void *, int *);
+        \\#define alloca __builtin_alloca
+        \\int f(int n) { int a[n + 2]; _Alignas(32) int q[8]; g(a, q); return a[n] + q[0]; }
+        \\int h(int n) { _Alignas(128) char q[100]; int *a = alloca(n); g(a, (int *)q); for (int i = 0; i < n; i++) { _Alignas(64) int w[16]; g(w, a); n -= w[1]; } return q[n]; }
+    , &all_elf, "-Wall");
+    try testEverywhere(
+        \\void g(void *, int *);
+        \\int f(int n) { int a[n + 2]; _Alignas(32) int q[8]; g(a, q); return a[n] + q[0]; }
+    , &.{ "x86_64-windows-gnu", "aarch64-windows-gnu", "aarch64-macos", "x86_64-macos" }, "-g");
+}
+
 test "values that wait far from the frame pointer" {
     // More of them than there are registers, and the frame has a part whose size nobody knows.
     try testEverywhere(
