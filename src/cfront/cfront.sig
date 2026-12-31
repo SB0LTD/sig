@@ -3093,9 +3093,8 @@ test "C with arm_neon.h on 32-bit ARM: every function, and programs" {
             defer c.deinit();
             addNeon(&c.target, v8);
             _ = try testCompile(&c, recipes_test.program32, .c, args);
-            // The two thousand functions take their time, so not with every combination: each instruction
-            // set and each calling convention with ARMv8, and ARMv7 once.
-            if (!(if (v8) level == (k + 1) % 2 else k == 0 and level == 0)) continue;
+            // In short: each instruction set and each calling convention with ARMv8, and ARMv7 once.
+            if (!recipes_test.every_combination and !(if (v8) level == (k + 1) % 2 else k == 0 and level == 0)) continue;
             const text = try Io.Dir.cwd().readFileAlloc(testing.io, "lib/include/arm_neon.h", c.arena.allocator(), .unlimited);
             const made = try recipes_test.calls32(c.arena.allocator(), text, v8);
             try testing.expectEqual(@as(usize, if (v8) 2163 else 2087), made.count);

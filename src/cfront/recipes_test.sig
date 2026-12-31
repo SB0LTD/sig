@@ -2,6 +2,10 @@
 
 const std = @import("std");
 
+/// 32-bit ARM: every function with every instruction set, calling convention, level and version of the
+/// processor. False: each of these at least once, in a third of the time.
+pub const every_combination = true;
+
 pub const Made = struct { source: []const u8, count: usize };
 
 /// `text`: of `arm_neon.h`, `arm_fp16.h` or `wasm_simd128.h`: a line `__neon(result, name, (arguments),

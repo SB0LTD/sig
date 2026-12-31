@@ -1499,8 +1499,8 @@ test "C++ with arm_neon.h on 32-bit ARM: every function, and programs" {
     const made = try recipes_test.calls32(arena.allocator(), text, true);
     const program = try std.mem.concat(arena.allocator(), u8, &.{ "#define _Static_assert static_assert\n#define _Alignof alignof\n", recipes_test.program32 });
     for ([_][]const u8{ "arm-linux-gnueabihf", "thumb-linux-musleabihf", "arm-linux-musleabi" }, 0..) |triple, k| for ([_][]const u8{ "-O0", "-O2" }, 0..) |level, n| {
-        // The two thousand functions once for each instruction set and calling convention.
-        if (n == (k + 1) % 2) _ = try testText(arena.allocator(), made.source, triple, &.{ "-isystem", "lib/include", level });
+        // In short: once for each instruction set and calling convention.
+        if (recipes_test.every_combination or n == (k + 1) % 2) _ = try testText(arena.allocator(), made.source, triple, &.{ "-isystem", "lib/include", level });
         _ = try testText(arena.allocator(), program, triple, &.{ "-isystem", "lib/include", level });
         const parts = try testText(arena.allocator(), program, triple, &.{ "-isystem", "lib/include", "-S", level });
         try expectParts(parts, &.{"operators17__simd128_int32_t"});
