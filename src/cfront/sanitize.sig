@@ -147,6 +147,8 @@ fn announce(m: *Module, section: []const u8, function: []const u8) Module.Error!
     try m.alignTo(if (m.arch == .x86_64) 16 else 4);
     if (!macho) try m.print("\t.hidden {s}\n\t.hidden {s}\n", .{ a, b });
     try m.print("{s}:\n", .{label});
+    // Whoever goes through the list jumps to it. ARM64: `bti c`.
+    if (m.o.branches.landing) try m.print("\t{s}\n", .{if (m.arch == .x86_64) "endbr64" else "hint #34"});
     switch (m.arch) {
         .x86_64 => try m.print("\tleaq {s}(%rip), %rdi\n\tleaq {s}(%rip), %rsi\n\tjmp {s}{s}\n", .{ a, b, to, if (macho) "" else "@PLT" }),
         .aarch64 => if (macho)
