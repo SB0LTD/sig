@@ -2094,6 +2094,16 @@ test "inline assembly, on every processor" {
         .{ "m68k-linux-musl", "double f(double a) { double r; __asm__(\"fsqrt.x %1,%0\" : \"=f\"(r) : \"f\"(a)); return r; }\n" },
         // As in musl. Six registers and one more operand: that is on the stack.
         .{ "x86-linux-musl", "int f(int n, int a, int b, int c, int d, int e, int g) { int r; __asm__ __volatile__(\"pushl %7 ; push %%ebp ; mov 4(%%esp),%%ebp ; int $128 ; pop %%ebp ; add $4,%%esp\" : \"=a\"(r) : \"a\"(n), \"b\"(a), \"c\"(b), \"d\"(c), \"S\"(d), \"D\"(e), \"g\"(g) : \"memory\"); return r; }\n" },
+        // The frame pointer for the sixth argument, and registers of MMX.
+        .{ "x86-linux-gnu", "int f(int n, int a, int b, int c, int d, int e, int g) { int r; register int p __asm__(\"ebp\") = g; __asm__ __volatile__(\"int $128\" : \"=a\"(r) : \"a\"(n), \"b\"(a), \"c\"(b), \"d\"(c), \"S\"(d), \"D\"(e), \"r\"(p) : \"memory\"); return r; }\n" },
+        .{ "x86-linux-gnu", "int f(int a) { __asm__ __volatile__(\"xorl %%ebp, %%ebp\" : \"+a\"(a) : : \"ebp\"); return a; }\n" },
+        .{ "x86-linux-gnu", "typedef int v __attribute__((vector_size(8))); void f(v *a, v *b) { v x = *a; __asm__(\"paddd %1, %0\" : \"+y\"(x) : \"y\"(*b) : \"mm0\"); __asm__(\"emms\" : : : \"mm0\", \"mm1\"); *a = x; }\n" },
+        .{ "x86_64-linux-gnu", "typedef int v __attribute__((vector_size(8))); void f(v *a, v *b) { v x = *a; __asm__(\"paddd %1, %0\" : \"+y\"(x) : \"y\"(*b)); *a = x; }\n" },
+        .{ "x86_64-linux-gnu", "typedef _Complex float c __attribute__((__mode__(__TC__))); typedef float q __attribute__((mode(TF))); q f(c *a) { __asm__(\"xchgq %%rbp, %0; xchgq %%rbp, %0\" : \"+r\"(a) : : \"rbp\"); return __real__ *a + __imag__ *a; }\n" },
+        .{ "arm-linux-gnueabihf", "int f(int n, int a) { register int r7 __asm__(\"r7\") = n; register int r0 __asm__(\"r0\") = a; __asm__ __volatile__(\"svc 0\" : \"+r\"(r0) : \"r\"(r7) : \"r11\", \"memory\"); return r0; }\n" },
+        .{ "thumb-linux-gnueabihf", "int f(int n, int a) { register int r7 __asm__(\"r7\") = n; register int r0 __asm__(\"r0\") = a; __asm__ __volatile__(\"svc 0\" : \"+r\"(r0) : \"r\"(r7) : \"memory\"); return r0; }\n" },
+        .{ "riscv64-linux-gnu", "long f(long a) { register long s0 __asm__(\"s0\") = a; __asm__ __volatile__(\"addi s0, s0, 1\" : \"+r\"(s0)); return s0; }\n" },
+        .{ "aarch64-linux-gnu", "long f(long a) { __asm__ __volatile__(\"mov x29, %0; add %0, x29, 1\" : \"+r\"(a) : : \"x29\"); return a; }\n" },
         .{ "x86-linux-musl", "double f(double x, double y) { unsigned short s; do __asm__(\"fprem1; fnstsw %%ax\" : \"+t\"(x), \"=a\"(s) : \"u\"(y)); while (s & 0x400); return x; }\n" },
         .{ "x86-linux-musl", "long long f(long double x) { long long r; __asm__(\"fistpll %0\" : \"=m\"(r) : \"t\"(x) : \"st\"); return r; }\n" },
         .{ "x86-linux-musl", "void f(int *p, long long old, long long new) { __asm__ __volatile__(\"lock; cmpxchg8b (%2)\" : \"+A\"(old) : \"b\"((int)new), \"r\"(p), \"c\"((int)(new >> 32)) : \"memory\", \"cc\"); }\n" },
