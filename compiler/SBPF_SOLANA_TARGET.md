@@ -66,9 +66,8 @@ sig build-lib -dynamic \
 - `-dynamic` — Solana programs are shared objects (`ET_DYN`). The Solana target
   is the only BPF target for which `canDynamicLink` is true.
 - `-O ReleaseSmall` — on-chain size/compute discipline.
-- The self-hosted ELF linker (`src/link/Elf2.sig`) is forced on and the vendored
-  LLD is bypassed for `os == .solana` (LLD rejects `EM_BPF`). `-fnew-linker` is
-  implied; passing it explicitly is harmless.
+- The self-hosted ELF linker (`src/link/Elf2.sig`) links every program
+  for `os == .solana`. `-fnew-linker` is implied; passing it explicitly is harmless.
 - No `-lc`, no `--libc`, no `-L`: on-chain code is freestanding.
 - `compiler_rt` is part of the program, but only the functions that are called
   (see §4); `-fno-compiler-rt` leaves it out altogether.
@@ -295,11 +294,7 @@ Compiler/toolchain:
 - `lib/std/elf.sig` — `R_BPF` relocation enum (FEAT-003).
 - `src/target.sig` — `canDynamicLink` true for BPF iff `os == .solana`
   (FEAT-002).
-- `src/Compilation/Config.sig` — force self-hosted linker, ban LLD for solana
-  (FEAT-002).
 - `src/Compilation.sig` — `want_compiler_rt` default false for solana (FEAT-002).
-- `src/codegen/llvm.sig` — static-syscall `call imm` lowering + murmur3-32
-  (FEAT-004).
 - `src/link/Elf2.sig` — accept `EM_BPF`, `R_SBF_*` apply + `lddw` split, the
   static relocation-free DSO emission path (`emit_got_plt` gating, `have_dynamic`
   false for BPF, `e_entry → entrypoint`, no GOT/PLT/TLS/dyn sections), and the
@@ -311,30 +306,7 @@ Compiler/toolchain:
   from zpm's `src/opt/bpf.sig`.
 - `src/link/bpf.sig` — the files of versions 0 to 2.
 
-Out of scope: the on-chain zpm library; the vendored LLVM; `src/link/Lld.sig`
-(bypassed for sBPF).
-
-## 10. Windows `-Denable-llvm` build-system fixes (separable concern)
-
-Producing the LLVM-linked compiler on Windows required three fixes to the
-`sig_build` runner (`tools/sig_build/main.sig`). These are **pre-existing-defect
-fixes in the build system, independent of the sBPF feature**, kept minimal and
-noted here for separate review:
-
-1. `Step_Registry.addDep` is now idempotent. A duplicate `sig → config` edge
-   (added once in `build.sig` and again by `addLlvmLinkStep` under
-   `-Denable-llvm`) left Kahn's in-degree stuck above zero and was misreported as
-   a `dependency cycle`.
-2. The registered subprocess compile step (`externalCompileStepFn`) now wires the
-   ZigLLVM C++ wrapper sources (`-cflags … -- src/zig_llvm*.cpp …`) and the
-   LLVM/Clang/LLD/system libraries, so a `-Denable-llvm` build links a working
-   `sig.exe` instead of failing with undefined `ZigLLVM*`/`LLVMInitialize*`.
-3. `appendLlvmLinkerArgs` adds the Windows system libraries LLVM Support needs
-   (`ole32`, `uuid`, `advapi32`, `shell32`, `oleaut32`, `psapi`) alongside
-   `ntdll`/`ws2_32`/`version`.
-
-On this host the vendored LLVM 23 closure is selected with
-`-Dllvm-prefix=…\.build\llvm-23-windows` (no `llvm-config` needed).
+Out of scope: the on-chain zpm library.
 
 ## Version bump
 
@@ -346,7 +318,7 @@ and released, bump the **patch** version (e.g. `0.6.0 → 0.6.1`).
 C files for `sbf-solana-solana` go through the compiler's own front end (`src/cfront`) in every
 version, for example:
 
-    sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 -fno-llvm program.c
+    sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 program.c
 
 Functions of the system are plain declarations (`extern void sol_log_(const char *, uint64_t);`).
 Structs follow Clang's convention for BPF: up to 16 bytes in one or two registers, larger ones and

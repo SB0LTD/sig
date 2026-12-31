@@ -35,7 +35,7 @@ pub const Types = struct {
         return if (x.name == none or x.flags.anonymous) "" else t.m.u.text(x.name);
     }
     pub fn sizeOf(t: *Types, ty: Type) Error!u64 {
-        const size = cxx.debug.sizeOf(t.m, ty) catch |e| return if (e == error.NoSpace) error.NoSpace else 0;
+        const size = cxx.debug.Debug.sizeOf(t.m, ty) catch |e| return if (e == error.NoSpace) error.NoSpace else 0;
         return size orelse 0;
     }
 

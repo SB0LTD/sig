@@ -4,26 +4,6 @@ export fn entry() align(64) void {}
 
 #sig build-obj {
 --name test -fno-emit-bin
--target nvptx-cuda
--Mroot=test.sig
-#}
-#update
-#check errors {
-test.sig:1:25: error: target does not support function alignment greater than 1
-#}
-
-#sig build-obj {
---name test -fno-emit-bin
--target nvptx64-cuda
--Mroot=test.sig
-#}
-#update
-#check errors {
-test.sig:1:25: error: target does not support function alignment greater than 1
-#}
-
-#sig build-obj {
---name test -fno-emit-bin
 -target spirv32-opengl -fno-llvm
 -Mroot=test.sig
 #}

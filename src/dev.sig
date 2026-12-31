@@ -26,52 +26,48 @@ pub const Env = enum {
     sema,
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target aarch64-linux --listen=-`
+    /// - `zig build-* -fincremental -target aarch64-linux --listen=-`
     /// - native `zig build-exe -target aarch64-sb0` (SB0X/SB0K containers)
-    /// - `zig build-exe -fno-llvm -fno-lld` for ARM64 Windows and macOS
+    /// - `zig build-exe` for ARM64 Windows and macOS
     @"aarch64-linux",
 
     /// - `zig build-* -ofmt=c`
     cbe,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -target sbf-solana-solana`
+    /// - `zig build-* -target sbf-solana-solana`
     @"bpf-solana",
 
     /// - sema
-    /// - `zig build-* -fincremental -fllvm -flld --listen=-`
-    llvm,
-
-    /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target loongarch(32/64)-linux --listen=-`
+    /// - `zig build-* -fincremental -target loongarch(32/64)-linux --listen=-`
     @"loongarch-linux",
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target powerpc(64)(le)-linux --listen=-`
+    /// - `zig build-* -fincremental -target powerpc(64)(le)-linux --listen=-`
     @"powerpc-linux",
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target riscv64-linux`
+    /// - `zig build-* -target riscv64-linux`
     @"riscv64-linux",
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target spirv(32/64)-* --listen=-`
+    /// - `zig build-* -target spirv(32/64)-* --listen=-`
     spirv,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target spork8-* --listen=-`
+    /// - `zig build-* -target spork8-* --listen=-`
     spork8,
 
     /// - sema
-    /// - `zig build-* -fno-llvm -fno-lld -target wasm32-* --listen=-`
+    /// - `zig build-* -target wasm32-* --listen=-`
     wasm,
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target x86_64-linux --listen=-`
+    /// - `zig build-* -fincremental -target x86_64-linux --listen=-`
     @"x86_64-linux",
 
     /// - sema
-    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target x86_64-windows --listen=-`
+    /// - `zig build-* -fincremental -target x86_64-windows --listen=-`
     @"x86_64-windows",
 
     pub inline fn supports(comptime dev_env: Env, comptime feature: Feature) bool {
@@ -94,7 +90,6 @@ pub const Env = enum {
                 .test_command,
                 .run_command,
                 .ar_command,
-                .clang_command,
                 .fmt_command,
                 .stdio_listen,
                 .build_import_lib,
@@ -105,7 +100,6 @@ pub const Env = enum {
                 .sema,
                 .legalize,
                 .c_compiler,
-                .llvm_backend,
                 .c_backend,
                 .wasm_backend,
                 .arm_backend,
@@ -123,8 +117,6 @@ pub const Env = enum {
                 .loongarch_backend,
                 .bpf_backend,
                 .spork8_backend,
-                .lld_linker,
-                .llvm_linker,
                 .coff_linker,
                 .elf_linker,
                 .elf2_linker,
@@ -150,7 +142,6 @@ pub const Env = enum {
                 .detect_cpu_command,
                 .changelist_command,
                 .dump_zir_command,
-                .llvm_ints_command,
                 .docs_emit,
                 // Avoid dragging networking into zig2.c because it adds dependencies on some
                 // linker symbols that are annoying to satisfy while bootstrapping.
@@ -159,7 +150,6 @@ pub const Env = enum {
                 => false,
             },
             .c_source => switch (feature) {
-                .clang_command,
                 .cc_command,
                 .translate_c_command,
                 .c_compiler,
@@ -207,15 +197,6 @@ pub const Env = enum {
                 .legalize,
                 .c_backend,
                 .c_linker,
-                => true,
-                else => Env.sema.supports(feature),
-            },
-            .llvm => switch (feature) {
-                .stdio_listen,
-                .incremental,
-                .legalize,
-                .llvm_backend,
-                .lld_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -317,7 +298,6 @@ pub const Feature = enum {
     test_command,
     run_command,
     ar_command,
-    clang_command,
     cc_command,
     translate_c_command,
     fmt_command,
@@ -332,7 +312,6 @@ pub const Feature = enum {
     detect_cpu_command,
     changelist_command,
     dump_zir_command,
-    llvm_ints_command,
 
     docs_emit,
     stdio_listen,
@@ -348,7 +327,6 @@ pub const Feature = enum {
 
     c_compiler,
 
-    llvm_backend,
     c_backend,
     wasm_backend,
     arm_backend,
@@ -367,8 +345,6 @@ pub const Feature = enum {
     bpf_backend,
     spork8_backend,
 
-    lld_linker,
-    llvm_linker,
     coff_linker,
     elf_linker,
     elf2_linker,

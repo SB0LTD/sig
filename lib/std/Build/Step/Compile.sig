@@ -737,12 +737,12 @@ pub fn getEmittedAsm(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_asm);
 }
 
-/// Returns the path to the generated LLVM IR.
+/// LLVM is not part of Sig: a build that asks for this fails with an error of the compiler.
 pub fn getEmittedLlvmIr(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_llvm_ir);
 }
 
-/// Returns the path to the generated LLVM BC.
+/// LLVM is not part of Sig: a build that asks for this fails with an error of the compiler.
 pub fn getEmittedLlvmBc(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_llvm_bc);
 }

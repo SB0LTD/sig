@@ -41,7 +41,7 @@ pub fn addCases(ctx: *LinkContext) void {
             "-s",
             "--symbols",
             "--filter=name ~ \"foo\"",
-        }, .{ .use_llvm = true });
+        }, .{});
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -87,7 +87,7 @@ pub fn addCases(ctx: *LinkContext) void {
             "-s",
             "--symbols",
             "--filter=name ~ \"threadlocal\" or name ~ \"tls\"",
-        }, .{ .use_llvm = true });
+        }, .{});
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -252,7 +252,7 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
 
-        if (!ctx.use_llvm) {
+        {
             const exe_reloc_err = case.addExecutable(.{
                 .name = "test-reloc-err",
                 .sig_source_bytes =
@@ -511,7 +511,7 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     };
 
-    if (!ctx.use_lld) if (ctx.includeTest("definition-file")) |case| {
+    if (ctx.includeTest("definition-file")) |case| {
         const files = ctx.b.addWriteFiles();
         const lib = case.addLibrary(.dynamic, .{
             .name = "lib",
@@ -564,10 +564,10 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
-    // LLD does not take the option from an object file.
-    if (!ctx.use_lld) if (ctx.includeTest("delay-load")) |case| {
+    // An object file has the option.
+    if (ctx.includeTest("delay-load")) |case| {
         const lib = case.addLibrary(.dynamic, .{
             .name = "lib",
             .sig_source_bytes =
@@ -633,10 +633,10 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
     // Equal functions are one in a program without debug information.
-    if (!ctx.use_lld) if (ctx.includeTest("identical-functions")) |case| {
+    if (ctx.includeTest("identical-functions")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
             .strip = true,
@@ -669,7 +669,7 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    };
+    }
 
     if (ctx.includeTest("uefi")) |case| {
         const image = case.addExecutable(.{
@@ -788,9 +788,6 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("explicit-extern-lib-name")) |case| {
-        // TODO: Lld.sig does not look at explicit inputs to resolve explicit extern lib names
-        if (ctx.use_llvm) return;
-
         const lib1 = case.addLibrary(.dynamic, .{
             .name = "lib1",
             .sig_source_bytes =

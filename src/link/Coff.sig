@@ -6297,8 +6297,7 @@ pub fn flush(
 fn finishImage(coff: *Coff, image: *Image) link.Error!void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
-    // The object file of LLVM is one of the inputs.
-    const has_code = comp.zcu != null and !comp.config.use_llvm;
+    const has_code = comp.zcu != null;
     if (has_code) for (coff.globals.keys(), coff.globals.values()) |name, global| switch (global.lib_name) {
         .any, .lib_c => {},
         .explicit => |lib_name| {
@@ -6315,10 +6314,9 @@ fn finishImage(coff: *Coff, image: *Image) link.Error!void {
     try image.finish(&coff.base, &coff.options, object);
 }
 
-/// Whether this file has an object with the Sig code. That of LLVM is one of the inputs.
+/// Whether this file has an object with the Sig code.
 fn hasOwnObject(coff: *const Coff) bool {
-    const comp = coff.base.comp;
-    return comp.zcu != null and !comp.config.use_llvm;
+    return coff.base.comp.zcu != null;
 }
 
 /// Whether there is more for an object file than the Sig code, or a static library around it.

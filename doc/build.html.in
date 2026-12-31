@@ -1593,8 +1593,6 @@ has the benefit of preventing the Sig-cache directory from growing with each upd
 <li>WebAssembly backend</li>
 <li>C backend (but then you presumably will still have to wait for a C compiler to produce an object file, and
 then a separate linking step)</li>
-<li>LLVM backend (but then you presumably still have to wait for LLVM to convert the bitcode file to an object
-file, and then a separate linking step)</li>
 </ul>
 <p>Incremental compilation is not yet available for:</p>
 <ul>

@@ -26,7 +26,7 @@ const Zcu = @import("../Zcu.sig");
 pub fn writes(comp: *const Compilation) bool {
     const target = comp.getTarget();
     return target.cpu.arch.isBpf() and target.os.tag != .solana and
-        comp.config.output_mode == .Obj and comp.config.have_zcu and !comp.config.use_llvm;
+        comp.config.output_mode == .Obj and comp.config.have_zcu;
 }
 
 /// What code generation leaves for the end.

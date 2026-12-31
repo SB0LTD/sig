@@ -1,4 +1,4 @@
-//! Static libraries, written with zpm's archive library (module `sig_archive`) instead of LLVM.
+//! Static libraries, written with zpm's archive library (module `sig_archive`).
 
 const std = @import("std");
 const Io = std.Io;

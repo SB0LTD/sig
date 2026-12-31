@@ -41,7 +41,6 @@ compile_runner() {
     -target aarch64-sb0 \
     -mcpu=baseline \
     -ofmt=raw \
-    -fno-llvm \
     -fno-compiler-rt \
     -OReleaseFast \
     -fno-stack-check \
@@ -136,8 +135,6 @@ boot_runner "$TMP/runner.sb0" 'SB0-RUNNER-PASS' \
 "$SIG" build-exe "$ROOT/ci/sb0_runner_request.sig" \
   -target x86_64-linux-musl \
   -OReleaseFast \
-  -fno-llvm \
-  -fno-lld \
   -fno-stack-protector \
   -fstrip \
   --Sig-lib-dir "$ROOT/lib" \
@@ -148,8 +145,6 @@ boot_runner "$TMP/runner.sb0" 'SB0-RUNNER-PASS' \
 "$SIG" build-exe "$ROOT/ci/sb0_runner_client.sig" \
   -target x86_64-linux-musl \
   -OReleaseFast \
-  -fno-llvm \
-  -fno-lld \
   -fno-stack-protector \
   -fstrip \
   --Sig-lib-dir "$ROOT/lib" \

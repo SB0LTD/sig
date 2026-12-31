@@ -1,8 +1,3 @@
-pub const have_llvm: bool = false;
-pub const llvm_has_m68k: bool = false;
-pub const llvm_has_csky: bool = false;
-pub const llvm_has_arc: bool = false;
-pub const llvm_has_xtensa: bool = false;
 pub const log_level: @import("std").log.Level = .err;
 pub const enable_debug_extensions: bool = false;
 pub const enable_link_snapshots: bool = false;

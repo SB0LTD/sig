@@ -9,6 +9,7 @@ never writes to master and never starts a release.
 | `fetch_upstream.sh` | Asks Codeberg for upstream's newest commits and gets the newest one that GitHub has, with its history, from there |
 | `review_branch.sh` | Goes on with the review branch, or starts again from master when master is as far |
 | `integrate.py` | Merges the waiting commits, in Sig's names |
+| `deleted_paths.txt` | The upstream files that Sig deleted on purpose |
 | `manifest.json` | The last upstream commit that is in this tree |
 | `test_integrate.py` | Tests of both, on made-up histories |
 
@@ -25,6 +26,15 @@ another branch.
 
 Whether the bootstrap compiler has to be rebuilt, and when to release, is decided
 after the merge.
+
+## Files that Sig deleted
+
+LLVM, Clang, LLD and the CMake build are gone from Sig, and upstream keeps
+changing them. A path in `deleted_paths.txt` stays deleted: changes to it and new
+files below it are left out, and the run prints `stays deleted: <path>`. When you
+delete an upstream file for good, add it there in the same commit. A file that
+upstream moves out of such a path stops the sync: a person decides whether Sig
+needs it.
 
 ## Settling a conflict
 

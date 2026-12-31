@@ -65,7 +65,7 @@ pub fn unpack(self: *Archive, macho_file: *MachO, path: Path, handle_index: File
             const amt = try handle.readPositionalAll(io, magic[0..@min(magic.len, hdr_size)], pos);
             if (amt < magic.len) continue;
             if (mem.eql(u8, &magic, "BC\xc0\xde") or mem.eql(u8, &magic, "\xde\xc0\x17\x0b")) {
-                return diags.failParse(path, "member '{s}' is LLVM bitcode, which needs link time optimization by LLVM", .{name});
+                return diags.failParse(path, "member '{s}' is LLVM bitcode, which only LLVM reads", .{name});
             }
             if (mem.readInt(u32, &magic, .little) != macho.MH_MAGIC_64) continue;
         }

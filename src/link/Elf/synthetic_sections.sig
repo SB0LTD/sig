@@ -828,7 +828,7 @@ pub const PltSection = struct {
 
     const x86_64 = struct {
         fn write(plt: PltSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
-            dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+            dev.check(.x86_64_backend);
             const shdrs = elf_file.sections.items(.shdr);
             const plt_addr = shdrs[elf_file.section_indexes.plt.?].addr;
             const got_plt_addr = shdrs[elf_file.section_indexes.got_plt.?].addr;
@@ -864,7 +864,7 @@ pub const PltSection = struct {
 
     const aarch64 = struct {
         fn write(plt: PltSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
-            dev.checkAny(&.{ .llvm_backend, .aarch64_backend });
+            dev.check(.aarch64_backend);
             {
                 const shdrs = elf_file.sections.items(.shdr);
                 const plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.plt.?].addr);
@@ -1043,7 +1043,7 @@ pub const PltGotSection = struct {
 
     const x86_64 = struct {
         pub fn write(plt_got: PltGotSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
-            dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+            dev.check(.x86_64_backend);
             for (plt_got.symbols.items) |ref| {
                 const sym = elf_file.symbol(ref).?;
                 const target_addr = sym.gotAddress(elf_file);
@@ -1062,7 +1062,7 @@ pub const PltGotSection = struct {
 
     const aarch64 = struct {
         fn write(plt_got: PltGotSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
-            dev.checkAny(&.{ .llvm_backend, .aarch64_backend });
+            dev.check(.aarch64_backend);
             for (plt_got.symbols.items) |ref| {
                 const sym = elf_file.symbol(ref).?;
                 const target_addr = sym.gotAddress(elf_file);

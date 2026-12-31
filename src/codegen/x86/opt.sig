@@ -1,4 +1,4 @@
-//! 32-bit x86 without LLVM, in every mode of optimization: zpm's optimizer (`sig_opt`) makes the
+//! 32-bit x86, in every mode of optimization: zpm's optimizer (`sig_opt`) makes the
 //! machine code. The translation to its form is ../opt.sig; here is what depends on the
 //! processor and its systems: calling conventions, how symbols are reached, inline assembly.
 //! There is no other way of generating code for this processor, so what cannot be translated is

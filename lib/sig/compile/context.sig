@@ -61,7 +61,7 @@ pub const Compilation_Context = struct {
 
     // ── C/C++ Sources ──
 
-    /// C/C++ source files to compile via internal Clang
+    /// C/C++ source files to compile
     cpp_sources: [types.MAX_CPP_SOURCES]Cpp_Source = undefined,
     cpp_source_count: usize = 0,
 
@@ -89,7 +89,7 @@ pub const Compilation_Context = struct {
     lib_search_paths: [types.MAX_LIB_SEARCH_DIRS]Path_Entry = undefined,
     lib_search_path_count: usize = 0,
 
-    /// Static library names to link (e.g., `LLVMCore`, `clangAST`)
+    /// Static library names to link
     static_libs: [types.MAX_LLVM_LIBS]Name_Entry = undefined,
     static_lib_count: usize = 0,
 
@@ -235,7 +235,7 @@ pub const Compilation_Context = struct {
         self.lib_search_path_count += 1;
     }
 
-    /// Add a static library name to link (e.g., `LLVMCore`, `clangAST`).
+    /// Add a static library name to link.
     /// Returns `error.CapacityExceeded` if the static library list is full.
     /// Returns `error.BufferTooSmall` if the name exceeds `NAME_BUF_SIZE`.
     pub fn addStaticLib(self: *Compilation_Context, name: []const u8) error{ CapacityExceeded, BufferTooSmall }!void {

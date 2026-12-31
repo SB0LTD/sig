@@ -177,7 +177,6 @@ pub fn createEmpty(
     assert(target.ofmt == .macho);
 
     const gpa = comp.gpa;
-    const use_llvm = comp.config.use_llvm;
     const opt_zcu = comp.zcu;
     const optimize_mode = comp.root_mod.optimize_mode;
     const output_mode = comp.config.output_mode;
@@ -244,25 +243,23 @@ pub fn createEmpty(
     try self.strtab.append(gpa, 0);
 
     if (opt_zcu) |zcu| {
-        if (!use_llvm) {
-            const index: File.Index = @intCast(try self.files.addOne(gpa));
-            self.files.set(index, .{ .zig_object = .{
-                .index = index,
-                .basename = try arena.print("{s}.o", .{
-                    fs.path.stem(zcu.main_mod.root_src_path),
-                }),
-            } });
-            self.zig_object = index;
-            const zo = self.getZigObject().?;
-            try zo.init(self);
+        const index: File.Index = @intCast(try self.files.addOne(gpa));
+        self.files.set(index, .{ .zig_object = .{
+            .index = index,
+            .basename = try arena.print("{s}.o", .{
+                fs.path.stem(zcu.main_mod.root_src_path),
+            }),
+        } });
+        self.zig_object = index;
+        const zo = self.getZigObject().?;
+        try zo.init(self);
 
-            try self.initMetadata(.{
-                .emit = emit,
-                .zo = zo,
-                .symbol_count_hint = options.symbol_count_hint,
-                .program_code_size_hint = options.program_code_size_hint,
-            });
-        }
+        try self.initMetadata(.{
+            .emit = emit,
+            .zo = zo,
+            .symbol_count_hint = options.symbol_count_hint,
+            .program_code_size_hint = options.program_code_size_hint,
+        });
     }
 
     return self;
@@ -719,13 +716,6 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
 
     const directory = self.base.emit.root_dir;
     const full_out_path = try directory.join(arena, &[_][]const u8{self.base.emit.sub_path});
-    const zcu_obj_path: ?[]const u8 = p: {
-        const zcu = comp.zcu orelse break :p null;
-        const basename = zcu.llvm_object_basename orelse break :p null;
-        const p = try comp.resolveEmitPathFlush(arena, .temp, basename);
-        break :p try p.toString(arena);
-    };
-
     var argv: std.ArrayList([]const u8) = .empty;
 
     try argv.append(arena, "sig");
@@ -752,9 +742,6 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
             try argv.append(arena, try c_object.status.success.object_path.toString(arena));
         }
 
-        if (zcu_obj_path) |p| {
-            try argv.append(arena, p);
-        }
     } else {
         if (!self.base.isStatic()) {
             try argv.append(arena, "-dynamic");
@@ -847,9 +834,6 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
             try argv.append(arena, try c_object.status.success.object_path.toString(arena));
         }
 
-        if (zcu_obj_path) |p| {
-            try argv.append(arena, p);
-        }
 
         if (comp.config.any_sanitize_thread) {
             const path = try comp.tsan_lib.?.full_object_path.toString(arena);
@@ -3744,7 +3728,6 @@ pub fn closeDebugInfo(self: *MachO) bool {
 pub fn reopenDebugInfo(self: *MachO) !void {
     assert(self.d_sym.?.file == null);
 
-    assert(!self.base.comp.config.use_llvm);
     assert(self.base.comp.config.debug_format == .dwarf);
 
     const comp = self.base.comp;

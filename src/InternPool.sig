@@ -6005,10 +6005,6 @@ pub const Alignment = enum(u6) {
         if (n == @backingInt(Alignment.none)) return 0;
         return n + 1;
     }
-
-    pub fn toLlvm(a: Alignment) std.sig.llvm.Builder.Alignment {
-        return @fromBackingInt(@intCast(@backingInt(a)));
-    }
 };
 
 /// Used for non-sentineled arrays that have length fitting in u32, as well as

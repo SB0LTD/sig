@@ -9012,7 +9012,7 @@ fn checkMergeAllowed(sema: *Sema, block: *Block, src: LazySrcLoc, peer_ty: Type)
             try sema.errNote(runtime_src, msg, "runtime control flow here", .{});
         }
 
-        const backend = std.sig.compilerBackend(target, zcu.comp.config.use_llvm);
+        const backend = std.sig.compilerBackend(target);
         try sema.errNote(src, msg, "pointers with address space {q} cannot be returned from a branch on target \"{s}-{s}\" by compiler backend {q}", .{
             @tagName(as),
             @tagName(target.cpu.arch),

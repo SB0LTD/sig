@@ -7282,7 +7282,7 @@ fn create(
     }
     if (machine == .BPF and comp.config.incremental) return comp.link_diags.fail("BPF: files cannot be updated incrementally", .{});
     if (machine == .MIPS and target.abi.isN32()) {
-        return comp.link_diags.fail("MIPS: the ABI N32 is not supported without LLD", .{});
+        return comp.link_diags.fail("MIPS: the ABI N32 is not supported", .{});
     }
     if (machine == .MIPS and comp.config.incremental and
         (@"type" != .EXEC or comp.config.link_mode == .dynamic))
@@ -7691,7 +7691,7 @@ fn initHeaders(
     const have_debug_frame = machine.onlyDebugFrame() or !comp.config.any_unwind_tables;
     const have_self_hosted_debug_info = described and switch (comp.config.debug_format) {
         .strip => false,
-        .dwarf => comp.zcu != null and !comp.config.use_llvm,
+        .dwarf => comp.zcu != null,
         .code_view, .nsdi => unreachable,
     };
     const addr_align: Alignment = switch (class) {
@@ -13244,9 +13244,7 @@ fn prelinkInner(elf: *Elf) Error!void {
         .@"64" => .@"8",
     };
 
-    if (comp.zcu) |_| self_hosted_codegen: {
-        if (comp.config.use_llvm) break :self_hosted_codegen;
-
+    if (comp.zcu) |_| {
         if (elf.archive == null) {
             // Self-hosted codegen is logically emitting a relocatable which is then immediately
             // being linked into the output file, so add that fictional Zig object file input.
@@ -18020,10 +18018,10 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     defer flush_prog_node.end();
 
     // Of a Solana program only what it uses is kept: `bpfImage` says what is missing there.
-    const bpf_image = elf.ehdrMachine() == .BPF and !comp.config.use_llvm;
+    const bpf_image = elf.ehdrMachine() == .BPF;
     // The same goes for a program for AVR: `finalizeAvr`.
     const avr_image = elf.ehdrMachine() == .AVR and elf.ehdrType() != .REL;
-    if (comp.zcu != null and !comp.config.use_llvm and !bpf_image) try elf.addPromises(finish.promisesOfSigCode(comp));
+    if (comp.zcu != null and !bpf_image) try elf.addPromises(finish.promisesOfSigCode(comp));
     if (elf.ehdrType() != .REL) {
         // What only our own code needs from static libraries.
         elf.after_prelink = true;
@@ -18144,12 +18142,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         inline else => |ehdr| elf.targetStore(&ehdr.entry, @intCast(entry_addr)),
     }
 
-    // Capture the sBPF/Solana layout inputs (section vaddrs/sizes + entrypoint)
-    // while the file is still mapped; the SIMD-0189 rewrite below runs after the
-    // generic flush and reads the section bytes out of the mapped nodes.
     const bpf_kernel = link.bpf_kernel.writes(comp);
     const bpf_solana = elf.ehdrMachine() == .BPF and !bpf_kernel;
-    const bpf_entry_vaddr: u64 = if (bpf_solana) entry_addr else 0;
 
     var build_id_offset: ?u64 = if (elf.base.build_id == .none or script_image != null) null else offset: {
         break :offset switch (elf.shdrPtr(elf.build_id_shndx)) {
@@ -18175,8 +18169,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // flushed is relocation-free and correct in content, but its multi-segment,
     // page-aligned layout is rejected by the loader's strict header parser. Rewrite
     // the output into the SIMD-0189 shape (BPF only; no other target is touched).
-    if (bpf_solana and (comp.config.use_llvm or elf.ehdrType() != .REL)) {
-        elf.finalizeBpfSolanaObject(bpf_entry_vaddr) catch |err| switch (err) {
+    if (bpf_solana and elf.ehdrType() != .REL) {
+        elf.finalizeBpfSolanaObject() catch |err| switch (err) {
             error.AlreadyReported => |e| return e,
             else => |e| return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{e}),
         };
@@ -18217,11 +18211,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 ///   phdr[1] = PT_LOAD PF_X  vaddr 0x1_0000_0000 (bytecode), e_entry inside it
 ///   p_offset chained from 176 (= 64 + 2*56), each segment 8-byte aligned
 ///
-/// Section headers are ignored by the loader, so none are emitted. Internal calls are
-/// PC-relative, so moving `.text` to the fixed sBPF code VA does not require fixups;
-/// `e_entry` is recomputed relative to the bytecode segment base. BPF-only: never
+/// Section headers are ignored by the loader, so none are emitted. BPF-only: never
 /// invoked for any other machine.
-fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
+fn finalizeBpfSolanaObject(elf: *Elf) !void {
     const comp = elf.base.comp;
     const gpa = comp.gpa;
     const Ehdr = std.elf.Elf64.Ehdr;
@@ -18246,86 +18238,25 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         }
     }.f;
 
-    // Without LLVM both segments are made function by function, already at their addresses.
+    // Both segments are made function by function, already at their addresses.
     const version = link.bpf.solanaVersion(comp.getTarget()) orelse 3;
-    var own: ?BpfImage = if (comp.config.use_llvm) null else try elf.bpfImage(version);
-    defer if (own) |*x| x.deinit(gpa);
-    if (own) |x| if (version != 3) {
-        const file = try link.bpf.program(gpa, .{ .version = version, .text = x.text, .rodata = x.rodata, .entry = x.entry, .syscalls = x.syscalls.items }, x.rodata_at);
+    var image = try elf.bpfImage(version);
+    defer image.deinit(gpa);
+    if (version != 3) {
+        const file = try link.bpf.program(gpa, .{ .version = version, .text = image.text, .rodata = image.rodata, .entry = image.entry, .syscalls = image.syscalls.items }, image.rodata_at);
         defer gpa.free(file);
         return elf.bpfReplaceFile(file);
-    };
-
-    // Read the generic layout's section geometry while still mapped.
-    const rodata_vaddr = Section.Index.rodata.vaddr(elf);
-    const rodata_size: u64 = if (own) |x| x.rodata.len else Section.Index.rodata.size(elf);
-    const text_vaddr = Section.Index.text.vaddr(elf);
-
-    // Copy the section bytes out before we rebuild the file.
-    const rodata_copy = if (own) |x| x.rodata else try gpa.dupe(
-        u8,
-        Section.Index.rodata.node(elf).slice(&elf.mf)[0..@intCast(rodata_size)],
-    );
-    defer if (own == null) gpa.free(rodata_copy);
-    const text_copy = if (own) |x| x.text else try gpa.dupe(
-        u8,
-        Section.Index.text.node(elf).slice(&elf.mf)[0..@intCast(Section.Index.text.size(elf))],
-    );
-    defer if (own == null) gpa.free(text_copy);
-
-    // Rebase absolute rodata pointers to the loader's rodata VA (0).
-    //
-    // The generic linker placed `.rodata` at `rodata_vaddr` and resolved every
-    // absolute rodata reference (a `lddw rN, <abs>` immediate) against it via an
-    // `R_SBF_64_64` relocation (the `.sbf_lddw` special action). But SIMD-0189
-    // maps the read-only-data segment at VA 0, so those immediates must be made
-    // rodata-relative. Rather than scan `.text` for a 0x18 opcode byte and guess
-    // which slots are address-carrying `lddw`s — which can mis-handle a non-lddw
-    // qword whose first byte happens to be 0x18, or a genuine `lddw` loading a
-    // numeric constant that coincidentally falls in the rodata VA window — drive
-    // the rebase from the recorded `.sbf_lddw` relocation sites. Those relocations
-    // identify EXACTLY the `lddw` slots the linker resolved against `.rodata`, so
-    // there is no heuristic and no false positive. (See `bpfRebaseRodataLddwAt`.)
-    //
-    // An `lddw` is a 16-byte instruction pair: opcode 0x18 in the first slot, the
-    // low 32 bits of the immediate in bytes [4..8) and the high 32 bits in the
-    // following slot's bytes [12..16); the second slot's opcode byte is the 0x00
-    // pseudo marker (FEAT-001 PC2). Each matched reloc site is asserted to have
-    // this shape before it is rewritten, so a reloc offset that does not land on a
-    // real `lddw` pair is a hard linker-internal error rather than silent
-    // corruption.
-    if (own == null and rodata_size > 0) {
-        for (elf.relocs.items) |*reloc| {
-            // Only `.sbf_lddw` (R_SBF_64_64) relocations carry an rodata pointer in
-            // an lddw pair. Everything else (ABS64 data, 64_32 call targets) is
-            // either not in `.text` or not an address slot.
-            if (reloc.bits.deleted) continue;
-            if (reloc.bits.type.target != .special) continue;
-            if (reloc.bits.type.action.special != .sbf_lddw) continue;
-
-            // Map the reloc's destination vaddr to an offset within the copied
-            // `.text` bytes. A `.sbf_lddw` reloc that resolved against `.rodata`
-            // points at an lddw in `.text`; skip any that fall outside it.
-            const dest_vaddr = elf.getNodeVAddr(reloc.node) + reloc.offset;
-            if (dest_vaddr < text_vaddr) continue;
-            const off = dest_vaddr - text_vaddr;
-            if (off + 16 > text_copy.len) continue;
-
-            try bpfRebaseRodataLddwAt(text_copy, @intCast(off), rodata_vaddr, rodata_size);
-        }
     }
 
-    // The generic linker over-allocates the `.text` node (block-aligned), so its
-    // reported size includes trailing zero padding. The Solana bytecode verifier
-    // walks the ENTIRE PF_X segment as instructions and rejects a zero opcode
+    // The Solana bytecode verifier walks the ENTIRE PF_X segment as instructions and rejects a zero opcode
     // (0x00 is not a valid eBPF opcode), so the bytecode segment must cover only
     // the real instruction stream. Trim trailing all-zero 8-byte instruction
     // slots: a valid final instruction (exit/jump/alu) is never all-zero, so any
     // trailing zero qword is padding. (rodata is data, not instructions — do NOT
     // trim it; its trailing zeros are legitimate and its filesz may be 0.)
-    var text_used: u64 = text_copy.len;
+    var text_used: u64 = image.text.len;
     while (text_used >= 8) {
-        const w = text_copy[@intCast(text_used - 8)..][0..8];
+        const w = image.text[@intCast(text_used - 8)..][0..8];
         if (!std.mem.allEqual(u8, w, 0)) break; // last real instruction found
 
         text_used -= 8;
@@ -18338,13 +18269,13 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     // (0x05); either is a valid last instruction. (A non-empty `.text` with no
     // recognized terminator means the trim ate into real code.)
     if (text_used >= 8) {
-        const last_op = text_copy[@intCast(text_used - 8)];
+        const last_op = image.text[@intCast(text_used - 8)];
         if (last_op != 0x95 and last_op != 0x05)
             return error.SbpfTextMissingTerminator;
     }
 
     // Lay out the new file: ehdr | phdr[0] | phdr[1] | rodata (pad8) | text (pad8).
-    const rodata_filesz = align8(rodata_size);
+    const rodata_filesz = align8(image.rodata.len);
     const text_filesz = align8(text_used);
     const rodata_off = content_start;
     const text_off = rodata_off + rodata_filesz;
@@ -18366,10 +18297,8 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         .type = .DYN,
         .machine = .BPF,
         .version = 1,
-        // e_entry must fall within the bytecode segment: the generic layout put
-        // `entrypoint` at `entry_vaddr` within `.text` (base `text_vaddr`);
-        // relocate it onto the SIMD-0189 code VA base.
-        .entry = text_vaddr_base + (if (own) |x| x.entry else entry_vaddr - text_vaddr),
+        // e_entry must fall within the bytecode segment.
+        .entry = text_vaddr_base + image.entry,
         .phoff = phoff,
         .shoff = 0,
         .flags = .{ .int = 0x3 }, // sBPFv3 (FEAT-001 PC3)
@@ -18410,11 +18339,9 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     @memcpy(buf[@intCast(phoff)..][0..phdr_bytes.len], phdr_bytes);
 
     // ── Section payloads ────────────────────────────────────────────────────
-    @memcpy(buf[@intCast(rodata_off)..][0..rodata_copy.len], rodata_copy);
-    @memcpy(buf[@intCast(text_off)..][0..@intCast(text_used)], text_copy[0..@intCast(text_used)]);
+    @memcpy(buf[@intCast(rodata_off)..][0..image.rodata.len], image.rodata);
+    @memcpy(buf[@intCast(text_off)..][0..@intCast(text_used)], image.text[0..@intCast(text_used)]);
 
-    // The section bytes are already copied to the heap above. (This is the final flush of the
-    // link.)
     // Overwrite the output file with the SIMD-0189 image and truncate to length.
     try elf.bpfReplaceFile(buf);
 }
@@ -22384,37 +22311,6 @@ fn bpfLddwSplit(val: u64, dest_slice: []u8, target_endian: std.lang.Endian) void
     std.mem.writeInt(u32, dest_slice[12..16], hi, target_endian);
 }
 
-/// SIMD-0189 rodata-pointer rebase for a SINGLE recorded `.sbf_lddw` relocation
-/// site. `text` is the full bytecode buffer and `i` is the byte offset of the
-/// `lddw` first slot (derived from the relocation's destination vaddr, never from
-/// a scan). The generic linker already resolved the slot to the absolute rodata
-/// address `imm`; if that address is inside `[rodata_vaddr, rodata_vaddr+size)`,
-/// it is rewritten to be rodata-relative (loader maps rodata at VA 0). If the
-/// resolved immediate is NOT in the rodata window the site is left untouched (the
-/// reloc targeted another section). A reloc offset that does not land on a real
-/// `lddw` pair (first opcode 0x18, second-slot opcode 0x00 pseudo marker) is a
-/// linker-internal invariant break and is reported rather than silently rewritten.
-/// Kept at file scope so the rebase decision can be unit-tested without linker
-/// state (the review's "non-address 0x18-leading slot / constant-in-window" cases).
-fn bpfRebaseRodataLddwAt(text: []u8, i: usize, rodata_vaddr: u64, rodata_size: u64) !void {
-    const lo: u64 = std.mem.readInt(u32, text[i + 4 ..][0..4], .little);
-    const hi: u64 = std.mem.readInt(u32, text[i + 12 ..][0..4], .little);
-    const imm = (hi << 32) | lo;
-    // Only addresses that fall in the rodata window are rebased; a lddw loading a
-    // numeric constant that happens to equal a rodata VA is NOT reachable here
-    // because the caller only visits recorded R_SBF_64_64 rodata-reloc sites, but
-    // the window check keeps the helper correct in isolation too.
-    if (imm < rodata_vaddr or imm >= rodata_vaddr + rodata_size) return;
-
-    // Structural guard: the site must be a real lddw pair.
-    if (text[i] != 0x18 or text[i + 8] != 0x00)
-        return error.SbpfRodataRelocNotLddw;
-
-    const rebased = imm - rodata_vaddr; // rodata base is 0 for the loader
-    std.mem.writeInt(u32, text[i + 4 ..][0..4], @truncate(rebased), .little);
-    std.mem.writeInt(u32, text[i + 12 ..][0..4], @truncate(rebased >> 32), .little);
-}
-
 /// 32 bits of data, which only tables for debuggers have.
 const bpf_abs32 = link.bpf.abs32;
 
@@ -22475,58 +22371,6 @@ test "sBPF calls count instructions from the next one" {
     try testing.expectEqual(@as(i32, 99), try bpfCallImm(base + 800, base));
     try testing.expectError(error.RelocationMisaligned, bpfCallImm(base + 4, base));
     try testing.expectError(error.RelocationOverflow, bpfCallImm(base + (1 << 36), base));
-}
-
-test "sBPF rodata lddw rebase only touches real lddw pairs in the rodata window" {
-    const testing = std.testing;
-    const rodata_vaddr: u64 = 0x1_0000; // generic layout rodata base
-    const rodata_size: u64 = 0x40;
-
-    // Slot 0: a genuine lddw loading a rodata address (0x1_0010). Must rebase to
-    //         0x10 (rodata-relative, loader maps rodata at VA 0).
-    // Slot 1: a lddw whose immediate (0x5000) is OUTSIDE the rodata window — a
-    //         numeric constant. Must be left exactly as-is.
-    var text = [_]u8{0} ** 32;
-    // lddw r1, 0x1_0010  -> 18 01 00 00 10 00 01 00 | 00 00 00 00 00 00 00 00
-    text[0] = 0x18;
-    text[1] = 0x01;
-    bpfLddwSplit(0x1_0010, text[0..16], .little);
-    // lddw r2, 0x5000 (constant, out of window) -> 18 02 ...
-    text[16] = 0x18;
-    text[17] = 0x02;
-    bpfLddwSplit(0x5000, text[16..32], .little);
-
-    // Rebase each recorded site; both offsets come from reloc metadata, not a scan.
-    try bpfRebaseRodataLddwAt(&text, 0, rodata_vaddr, rodata_size);
-    try bpfRebaseRodataLddwAt(&text, 16, rodata_vaddr, rodata_size); // no-op (out of window)
-
-    // Slot 0 rebased to 0x10.
-    try testing.expectEqual(@as(u32, 0x10), std.mem.readInt(u32, text[4..8], .little));
-    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, text[12..16], .little));
-    // Slot 1 untouched (still 0x5000, opcode/reg bytes intact).
-    try testing.expectEqual(@as(u8, 0x18), text[16]);
-    try testing.expectEqual(@as(u32, 0x5000), std.mem.readInt(u32, text[20..24], .little));
-}
-
-test "sBPF rodata lddw rebase rejects a reloc site that is not an lddw pair" {
-    const testing = std.testing;
-    const rodata_vaddr: u64 = 0x1_0000;
-    const rodata_size: u64 = 0x40;
-
-    // A non-lddw 8-byte slot whose first byte is coincidentally 0x18, immediately
-    // followed by a slot whose immediate lands in the rodata window. Reading the
-    // "immediate" out of bytes [4..8)/[12..16) yields a value in-window, so the
-    // old opcode-scan heuristic would have corrupted it. Driving from reloc
-    // metadata means this offset is only ever visited if a reloc claims it is an
-    // lddw; if it is not actually one (second-slot opcode != 0x00), the hardened
-    // guard reports it instead of silently rewriting.
-    var text = [_]u8{0} ** 16;
-    text[0] = 0x18; // 0x18-leading but NOT an lddw...
-    text[8] = 0x95; // ...second slot opcode is `exit`, not the 0x00 pseudo marker.
-    std.mem.writeInt(u32, text[4..8], 0x0010, .little); // "imm low" inside window
-    std.mem.writeInt(u32, text[12..16], 0x0001, .little); // "imm high" -> 0x1_0010
-
-    try testing.expectError(error.SbpfRodataRelocNotLddw, bpfRebaseRodataLddwAt(&text, 0, rodata_vaddr, rodata_size));
 }
 
 test "R_BPF relocation enum carries the PC2-measured sBPF values" {

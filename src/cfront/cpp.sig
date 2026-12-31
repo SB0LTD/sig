@@ -1,4 +1,4 @@
-//! C++ without Clang: zpm's front end (module `sig_cxx`) reads the file and makes functions of the
+//! C++: zpm's front end (module `sig_cxx`) reads the file and makes functions of the
 //! optimizer, the printers of C write them, zpm's assembler makes the object. cfront.sig has read
 //! the options that C has too; this file reads those about headers, macros and the language.
 //!
@@ -139,16 +139,16 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (eql(u8, arg, "-P")) {
             s.marks = false;
         } else if (eql(u8, arg, "-C")) {
-            if (job.language == .assembly_with_cpp) return job.fail("'-C' is not supported for assembly without Clang", .{});
+            if (job.language == .assembly_with_cpp) return job.fail("'-C' is not supported for assembly", .{});
             s.comments = x.emit == .preprocessed;
         } else if (eql(u8, arg, "-CC")) {
-            return job.fail("'-CC' is not supported without Clang: -C keeps the comments that are not in macros", .{});
+            return job.fail("'-CC' is not supported: -C keeps the comments that are not in macros", .{});
         } else if (eql(u8, arg, "-pthread")) {
             if (job.target.os.tag != .windows) try s.text.appendSlice(arena, "#define _REENTRANT 1\n");
         } else if (cfront.anyStart(arg, &.{ "-iprefix", "-iwithprefix" })) {
-            return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
+            return job.fail("'{s}' is not supported for C++", .{arg});
         } else if (value(args, &i, "-iframeworkwithsysroot")) |dir| {
-            return job.fail("'-iframeworkwithsysroot {s}' is not supported without Clang", .{dir});
+            return job.fail("'-iframeworkwithsysroot {s}' is not supported", .{dir});
         } else if (value(args, &i, "-iframework")) |dir| {
             try frameworks.append(arena, .{ .path = dir, .system = true, .framework = true });
         } else if (value(args, &i, "-isysroot")) |_| {
@@ -177,8 +177,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
-            if (eql(u8, name, "digraphs") or eql(u8, name, "dollars-in-identifiers")) return job.fail("'{s}' is not supported without Clang", .{arg});
-            if (eql(u8, name, "char8_t") and s.o.c and s.o.standard >= 23) return job.fail("'{s}' is not supported for C23 without Clang", .{arg});
+            if (eql(u8, name, "digraphs") or eql(u8, name, "dollars-in-identifiers")) return job.fail("'{s}' is not supported", .{arg});
+            if (eql(u8, name, "char8_t") and s.o.c and s.o.standard >= 23) return job.fail("'{s}' is not supported for C23", .{arg});
             try switch_(&s, name, false);
         } else if (cut(u8, arg, "-f")) |name| {
             if (cut(u8, name, "macro-prefix-map=") orelse cut(u8, name, "file-prefix-map=")) |v| {
@@ -189,7 +189,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             } else if (cut(u8, name, "fp-eval-method=")) |v| {
                 if (!eql(u8, v, "source")) return job.fail("'{s}' is not supported: every type is calculated as it is", .{arg});
             } else if (eql(u8, name, "char8_t") and s.o.c and s.o.standard < 23) {
-                return job.fail("'-fchar8_t' is not supported for C before C23 without Clang", .{});
+                return job.fail("'-fchar8_t' is not supported for C before C23", .{});
             } else if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
             } else if (cut(u8, name, "ms-compatibility-version=") orelse cut(u8, name, "msc-version=")) |v| {
@@ -211,7 +211,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             };
         }
     }
-    if (job.language == .assembly_with_cpp and (s.dump == .definitions or s.dump == .names)) return job.fail("-dD and -dN are not supported for assembly without Clang", .{});
+    if (job.language == .assembly_with_cpp and (s.dump == .definitions or s.dump == .names)) return job.fail("-dD and -dN are not supported for assembly", .{});
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, frameworks.items);
     try s.dirs.appendSlice(arena, after.items);
@@ -548,7 +548,7 @@ fn hasLocks(cpu: *const std.Target.Cpu) bool {
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
-    var target = cpp_target.of(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
+    var target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
         .c => "C with blocks or -fc-front=zpm",
         .assembly_with_cpp => "assembly with -fc-front=zpm",
@@ -572,8 +572,8 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var part: u64 = 1;
     while (part <= 16) {
         const size: usize = @intCast((part << 31) / 8);
-        const mem = try job.gpa.alignedAlloc(u8, .@"16", size);
-        defer job.gpa.free(mem);
+        const mem = try Reserved.take(job.gpa, size);
+        defer Reserved.free(job.gpa, mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
             error.NoSpace => {
                 if (@import("builtin").mode == .debug and part == 16) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
@@ -599,6 +599,36 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     return job.fail("'{s}' is too large for the C++ compiler", .{source});
 }
 
+/// Memory of which a file needs only a part, but nobody knows which. Windows counts all of it as used
+/// unless it is reserved and then committed piece by piece; with a file for every processor that is more
+/// than a computer has. Other systems do that by themselves.
+const Reserved = struct {
+    const on = @import("builtin").os.tag == .windows;
+    const windows = std.os.windows;
+
+    fn take(gpa: Allocator, size: usize) error{OutOfMemory}![]align(16) u8 {
+        if (!on) return gpa.alignedAlloc(u8, .@"16", size);
+        var at: ?*anyopaque = null;
+        var n: windows.SIZE_T = size;
+        if (windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), 0, &n, .{ .RESERVE = true }, .{ .READWRITE = true }) != .SUCCESS) return error.OutOfMemory;
+        const p: [*]align(16) u8 = @ptrCast(@alignCast(at.?));
+        return p[0..size];
+    }
+    fn free(gpa: Allocator, mem: []align(16) u8) void {
+        if (!on) return gpa.free(mem);
+        var at: ?*anyopaque = mem.ptr;
+        var n: windows.SIZE_T = 0;
+        _ = windows.ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), &n, .{ .RELEASE = true });
+    }
+    const commit: ?cxx.base.Commit = if (on) commitPages else null;
+    fn commitPages(mem: []u8) bool {
+        if (mem.len == 0) return true;
+        var at: ?*anyopaque = mem.ptr;
+        var n: windows.SIZE_T = mem.len;
+        return windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), 0, &n, .{ .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS;
+    }
+};
+
 /// `caps` with `part` eighths of every number.
 fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
     var r = caps;
@@ -612,7 +642,7 @@ fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
 const Input = struct { source: []const u8, target: cxx.target.Target, predefined: []const u8, files: *Files, part: u64 };
 
 fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
-    var a: cxx.base.Arena = .{ .mem = mem };
+    var a: cxx.base.Arena = .{ .mem = mem, .commit = Reserved.commit };
     var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
     var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
     const assembly = job.language == .assembly_with_cpp;
@@ -833,10 +863,11 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .wasm = if (machine.isWasm(c.arch)) .{ .threads = c.hasThreads(), .sign = Backend.sign, .typeNumber = Backend.typeNumber } else null,
         };
     };
-    const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
+    // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
+    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
     defer job.gpa.free(mem);
-    const inlining = if (o.optimize) try job.gpa.alignedAlloc(u8, .@"16", 64 << 20) else mem[0..0];
-    defer if (o.optimize) job.gpa.free(inlining);
+    const inlining = if (o.optimize) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
+    defer if (o.optimize) Reserved.free(job.gpa, inlining);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -897,6 +928,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .out = &c.out.writer,
         .mem = mem,
         .inlining = inlining,
+        .commit = Reserved.commit,
         .lto = .{
             .packages = job.packages,
             .archived = job.archived,
@@ -1889,7 +1921,7 @@ test "C++ of 32 bits and more as objects" {
     }
 }
 
-test "C++ that needs Clang" {
+test "C++ that is not supported" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     // `long double` as two of `double`.

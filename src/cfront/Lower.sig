@@ -116,6 +116,8 @@ pops: u32 = 0,
 regs: u8 = 0,
 /// This function is only for its callers, and the calls in it that are to be replaced.
 inlined: bool = false,
+/// The function is only made for `Inline.keep`, and never runs as it is.
+keeping: bool = false,
 inlines: std.ArrayList(inlining.Site) = .empty,
 inlined_size: usize = 0,
 trap_block: B = none,
@@ -353,6 +355,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool, ke
         .ret_qt = fn_ty.return_type,
         .body = node.body.?,
         .volatile_locals = callsTwice(m, g),
+        .keeping = keeping,
         .ehabi = if (!machine.isArm32(m.arch)) .none else if (m.o.unwind_asked) .tables else .ends,
         .san = ubsan.options(m, g),
     };
@@ -1404,7 +1407,11 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                 try l.store(l.ptr, try l.slotRef(slot), v, false);
                 break :blk .{ .pointer = slot };
             },
-            .stack => .{ .caller = l.stackArguments(variadic) + @as(Loc, @bitCast(pass.parts[0].loc)).n + if (l.isBig()) cabi.State.inset(l.abi, t) else 0 },
+            .stack => blk: {
+                const off = @as(Loc, @bitCast(pass.parts[0].loc)).n;
+                if (l.keeping) if (try l.numberOnStack(qt, t, off)) |slot| break :blk .{ .slot = slot };
+                break :blk .{ .caller = l.stackArguments(variadic) + off + if (l.isBig()) cabi.State.inset(l.abi, t) else 0 };
+            },
             .parts => blk: {
                 const slot = l.marked(try l.newSlot(@max(16, t.size + 7), @max(8, @min(128, qt.alignof(l.comp)))), qt);
                 for (pass.slice()) |part| {
@@ -1445,6 +1452,22 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
     }
     if (variadic) try l.saveRegisters(&s);
     for (fn_ty.params) |p| try l.measure(p.qt);
+}
+/// A copy has no arguments on the stack: what `call` would store there takes the place of the parameter.
+/// null: this one is not a single number for `call`.
+fn numberOnStack(l: *Lower, qt: QualType, t: cabi.Type, off: u32) Error!?u32 {
+    const ty: Ty = switch (l.repOf(qt)) {
+        .int => |x| x.ty,
+        .flt => |x| x,
+        else => return null,
+    };
+    // As wide as `call` makes it.
+    const size: u32 = if (!ty.isInt() or ty.size() > 4 or l.m.arch == .avr or l.abi == .apple_arm64) ty.size() else if (machine.extends(l.m.arch)) 8 else 4;
+    const back = if (l.isBig() and size < l.word()) cabi.State.inset(l.abi, t) else 0;
+    const slot = l.marked(try l.newSlot(8, @max(8, @min(128, qt.alignof(l.comp)))), qt);
+    const v = try l.add(.{ .op = .param, .ty = ty, .aux = Loc.stack(off + back) });
+    try l.store(ty, try l.slotRef(slot), v, l.volatile_locals);
+    return slot;
 }
 /// The optimizer stores and loads every number on the stack as a whole word: its place is that of the
 /// word.

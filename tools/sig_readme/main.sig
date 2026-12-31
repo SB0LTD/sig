@@ -114,7 +114,7 @@ fn writeReleaseHighlights(w: *std.Io.Writer) std.Io.Writer.Error!void {
         \\## 0.4.1 — Self-Hosted SB0 Linking
         \\
         \\Sig gained a pure-Sig, self-hosted linker for the native SB0 target.
-        \\Compiling `aarch64-sb0` with `-ofmt=raw -fno-llvm` emits a complete SB0X
+        \\Compiling `aarch64-sb0` with `-ofmt=raw` emits a complete SB0X
         \\image directly — no LLD, no ELF/PE intermediate.
         \\
         \\## 0.4.0 — Sovereign
@@ -130,16 +130,15 @@ fn writeReleaseHighlights(w: *std.Io.Writer) std.Io.Writer.Error!void {
         \\
         \\| Platform | Backend | Download |
         \\|---|---|---|
-        \\| x86_64-linux | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
-        \\| aarch64-linux | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
-        \\| aarch64-macos | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
-        \\| x86_64-windows | Full LLVM 23.1.8 | [zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
+        \\| x86_64-linux | Sig's own | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
+        \\| aarch64-linux | Sig's own | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
+        \\| aarch64-macos | Sig's own | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
+        \\| x86_64-windows | Sig's own | [zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
         \\| aarch64-sb0 | Native allocator-free SB0K runner | [sb0k](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-sb0-runner.sb0k) |
         \\
-        \\The final release is produced by Sig itself. CMake and upstream Zig are absent
-        \\from the bootstrap and release stages: an immutable native Sig stage0 creates
-        \\the four verified bootstraps, and those bootstraps compile the final
-        \\LLVM-backed Sig executables with immutable LLVM closures.
+        \\The release is produced by Sig itself: a released Sig builds the compiler,
+        \\which builds itself twice and then the compilers of the other platforms.
+        \\LLVM, CMake and upstream Zig take no part.
         \\
         \\---
         \\
@@ -225,7 +224,7 @@ fn writeSyncStatus(w: *std.Io.Writer, manifest: SyncManifest) std.Io.Writer.Erro
         }
         try w.writeAll(" |\n");
         try w.writeAll("| **Upstream** | [codeberg.org/ziglang/zig](https://codeberg.org/ziglang/zig) |\n");
-        try w.writeAll("| **Base version** | Sig 0.17.0-dev · LLVM 23.1.8 |\n");
+        try w.writeAll("| **Base version** | Sig 0.17.0-dev |\n");
         try w.writeAll("| **Sync frequency** | Every commit (< 1 min latency) |\n\n");
     } else {
         try w.writeAll("No sync data available.\n\n");
@@ -267,15 +266,11 @@ fn writeHowItsBuilt(w: *std.Io.Writer) std.Io.Writer.Error!void {
         \\## How it's built
         \\
         \\```
-        \\build-llvm                 →  build-bootstrap              →  release
-        \\7 immutable LLVM closures    4 verified host bootstraps      4 LLVM-backed toolchains
+        \\released Sig  →  generation 1  →  generation 2  =  generation 3  →  4 toolchains
         \\```
         \\
-        \\Each stage publishes an exact manifest, SHA-256 set, source commit, producer,
-        \\and workflow run. Drafts become visible only after every required artifact and
-        \\target-specific execution probe succeeds. Bootstrap and final compilers also
-        \\run the canonical 224-test native compiler graph with an explicit fixed stack
-        \\budget, then cross-compile and validate an AArch64 object.
+        \\Generations 2 and 3 have to be the same bytes. A release is published only after
+        \\the tests of every platform's archive.
         \\
         \\
     );

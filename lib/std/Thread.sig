@@ -559,7 +559,7 @@ const WindowsThreadImpl = struct {
         // (~1mb). Its also fine if the limit here is incorrect as stack size is only a hint.
         const stack_size = @max(64 * 1024, std.math.lossyCast(u32, config.stack_size));
 
-        // Intended to be equivalent to a kernel32.CreateThread call with no flags set.
+        // Intended to be equivalent to a kernel32.CreateThread call with STACK_SIZE_PARAM_IS_A_RESERVATION.
         // However, CreateThread is just a wrapper around CreateRemoteThreadEx,
         // so that's the more relevant function in this context.
         //
@@ -598,8 +598,9 @@ const WindowsThreadImpl = struct {
                 instance,
                 .{ .CREATE_SUSPENDED = true },
                 0,
-                @fromBackingInt(@intCast(stack_size)),
+                // Committed as it grows: a large stack that is hardly used costs nothing.
                 .default,
+                @fromBackingInt(@intCast(stack_size)),
                 &attr_list,
             )) {
                 .SUCCESS => {},

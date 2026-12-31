@@ -1,4 +1,4 @@
-//! BPF without LLVM: programs for Solana (sBPF versions 0 to 3) and objects for Linux' eBPF (v1 to
+//! BPF: programs for Solana (sBPF versions 0 to 3) and objects for Linux' eBPF (v1 to
 //! v4, either order of bytes). All code comes from zpm's optimizer (`sig_opt`), in every build
 //! mode; there is no second way of generating it. What it cannot translate is an error, never wrong
 //! code.
@@ -157,7 +157,7 @@ pub fn generate(
     const opt = @import("bpf/opt.sig");
     if (try opt.generate(pt, func_index, air, liveness.*.?)) |mir| return mir;
     const why = opt.reason();
-    if (mod == zcu.root_mod) return zcu.codegenFail(nav, "not supported for BPF without LLVM: {s}", .{why});
+    if (mod == zcu.root_mod) return zcu.codegenFail(nav, "not supported for BPF: {s}", .{why});
     // The standard library and compiler_rt have functions that no program for this processor
     // calls. It is an error where one is: this one calls a function that does not exist, whose
     // name says why. The linker leaves out what is not called.

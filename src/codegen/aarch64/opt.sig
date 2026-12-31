@@ -1,4 +1,4 @@
-//! Release builds without LLVM: the machine code of zpm's optimizer (`sig_opt`) becomes `Mir`, so
+//! Release builds: the machine code of zpm's optimizer (`sig_opt`) becomes `Mir`, so
 //! linking and relocations work as they do for all code. The translation to the optimizer's form
 //! is ../opt.sig.
 

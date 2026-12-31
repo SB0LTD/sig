@@ -18,8 +18,6 @@ const ModuleTestTarget = struct {
     optimize_mode: std.builtin.Optimize = .debug,
     link_libc: ?bool = null,
     single_threaded: ?bool = null,
-    use_llvm: ?bool = null,
-    use_lld: ?bool = null,
     new_linker: ?bool = null,
     pic: ?bool = null,
     strip: ?bool = null,
@@ -32,8 +30,8 @@ const ModuleTestTarget = struct {
     legalize_all: bool = false,
 
     // This is intended for targets that, for any reason, shouldn't be run as part of a normal test
-    // invocation. This could be because of a slow backend, requiring a newer LLVM version, being
-    // too niche, etc.
+    // invocation. This could be because of a slow backend, being too niche,
+    // etc.
     extra_target: bool = false,
 
     /// Required for SPIR-V targets.
@@ -223,8 +221,6 @@ const module_test_targets = blk: {
         //        .os_tag = .linux,
         //        .abi = .none,
         //    },
-        //    .use_llvm = false,
-        //    .use_lld = false,
         //    .optimize_mode = .fast,
         //    .strip = true,
         //    .skip_modules = &.{"std"}, // TODO get these passing
@@ -236,8 +232,6 @@ const module_test_targets = blk: {
         //        .os_tag = .linux,
         //        .abi = .none,
         //    },
-        //    .use_llvm = false,
-        //    .use_lld = false,
         //    .optimize_mode = .fast,
         //    .strip = true,
         //    .skip_modules = &.{"std"}, // TODO get these passing
@@ -2528,8 +2522,6 @@ const module_test_targets = blk: {
         //        .arch_os_abi = "riscv64-linux-none",
         //        .cpu_features = "baseline+v+zbb",
         //    }) catch unreachable,
-        //    .use_llvm = false,
-        //    .use_lld = false,
         //},
         .{
             .target = .{
@@ -2823,15 +2815,6 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .x86_64,
                 .os_tag = .linux,
-                .abi = .none,
-            },
-            .use_llvm = true,
-            .use_lld = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
                 .abi = .x32,
             },
         },
@@ -2852,16 +2835,6 @@ const module_test_targets = blk: {
             .linkage = .dynamic,
             .link_libc = true,
             .extra_target = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .musl,
-            },
-            .link_libc = true,
-            .use_llvm = true,
-            .use_lld = false,
         },
         .{
             .target = .{
@@ -2948,8 +2921,6 @@ const module_test_targets = blk: {
         //        .os_tag = .macos,
         //        .abi = .none,
         //    },
-        //    .use_llvm = false,
-        //    .use_lld = false,
         //    .optimize_mode = .fast,
         //    .strip = true,
         //},
@@ -2968,7 +2939,6 @@ const module_test_targets = blk: {
                 .os_tag = .macos,
                 .abi = .none,
             },
-            .use_llvm = false,
         },
         .{
             .target = .{
@@ -3262,8 +3232,6 @@ const module_test_targets = blk: {
                 .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
             }) catch unreachable,
             .spirv_driver = .anv,
-            .use_llvm = false,
-            .use_lld = false,
             .skip_modules = &.{ "compiler-rt", "libc", "std" },
         },
         .{
@@ -3272,8 +3240,6 @@ const module_test_targets = blk: {
                 .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
             }) catch unreachable,
             .spirv_driver = .lavapipe,
-            .use_llvm = false,
-            .use_lld = false,
             .skip_modules = &.{ "compiler-rt", "libc", "std" },
         },
         .{
@@ -3282,8 +3248,6 @@ const module_test_targets = blk: {
                 .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
             }) catch unreachable,
             .spirv_driver = .nvidia,
-            .use_llvm = false,
-            .use_lld = false,
             .skip_modules = &.{ "compiler-rt", "libc", "std" },
         },
         .{
@@ -3292,8 +3256,6 @@ const module_test_targets = blk: {
                 .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
             }) catch unreachable,
             .spirv_driver = .radv,
-            .use_llvm = false,
-            .use_lld = false,
             .skip_modules = &.{ "compiler-rt", "libc", "std" },
         },
 
@@ -3306,8 +3268,6 @@ const module_test_targets = blk: {
                 .os_tag = .wasi,
                 .abi = .none,
             },
-            .use_llvm = false,
-            .use_lld = false,
         },
         .{
             .target = .{
@@ -3316,8 +3276,6 @@ const module_test_targets = blk: {
                 .os_tag = .wasi,
                 .abi = .none,
             },
-            .use_llvm = false,
-            .use_lld = false,
         },
         .{
             .target = .{
@@ -3326,8 +3284,6 @@ const module_test_targets = blk: {
                 .os_tag = .wasi,
                 .abi = .none,
             },
-            .use_llvm = false,
-            .use_lld = false,
         },
         .{
             .target = .{
@@ -3416,8 +3372,6 @@ const module_test_targets = blk: {
                 .os_tag = .windows,
                 .abi = .msvc,
             },
-            .use_llvm = false,
-            .use_lld = false,
             // https://codeberg.org/ziglang/zig/issues/35537
             .skip_modules = &.{"behavior"},
         },
@@ -3442,8 +3396,6 @@ const module_test_targets = blk: {
                 .os_tag = .windows,
                 .abi = .gnu,
             },
-            .use_llvm = false,
-            .use_lld = false,
             // https://codeberg.org/ziglang/zig/issues/35537
             .skip_modules = &.{"behavior"},
         },
@@ -3474,7 +3426,6 @@ const module_test_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = true,
             .legalize_all = true,
         },
         .{
@@ -3483,7 +3434,6 @@ const module_test_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = true,
             .legalize_all = true,
         },
     };
@@ -3491,8 +3441,6 @@ const module_test_targets = blk: {
 
 const CAbiTarget = struct {
     target: std.Target.Query = .{},
-    use_llvm: ?bool = null,
-    use_lld: ?bool = null,
     pic: ?bool = null,
     strip: ?bool = null,
     c_defines: []const []const u8 = &.{},
@@ -3503,9 +3451,7 @@ const c_abi_targets = blk: {
     break :blk [_]CAbiTarget{
         // Native Targets
 
-        .{
-            .use_llvm = true,
-        },
+        .{},
 
         // Linux Targets
 
@@ -3799,7 +3745,6 @@ const c_abi_targets = blk: {
                 .os_tag = .linux,
                 .abi = .musl,
             },
-            .use_llvm = false,
         },
         .{
             .target = .{
@@ -3808,7 +3753,6 @@ const c_abi_targets = blk: {
                 .os_tag = .linux,
                 .abi = .musl,
             },
-            .use_llvm = false,
             .strip = true,
         },
         .{
@@ -3818,16 +3762,7 @@ const c_abi_targets = blk: {
                 .os_tag = .linux,
                 .abi = .musl,
             },
-            .use_llvm = false,
             .pic = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .musl,
-            },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -3845,7 +3780,6 @@ const c_abi_targets = blk: {
                 .os_tag = .windows,
                 .abi = .gnu,
             },
-            .use_llvm = true,
         },
 
         .{
@@ -3862,7 +3796,6 @@ const c_abi_targets = blk: {
                 .os_tag = .windows,
                 .abi = .gnu,
             },
-            .use_llvm = false,
         },
         .{
             .target = .{
@@ -3871,7 +3804,6 @@ const c_abi_targets = blk: {
                 .os_tag = .windows,
                 .abi = .gnu,
             },
-            .use_llvm = false,
         },
         .{
             .target = .{
@@ -3880,15 +3812,6 @@ const c_abi_targets = blk: {
                 .os_tag = .windows,
                 .abi = .gnu,
             },
-            .use_llvm = false,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-                .abi = .gnu,
-            },
-            .use_llvm = true,
         },
     };
 };
@@ -3897,8 +3820,6 @@ const LinkTarget = struct {
     target: std.Target.Query = .{},
     optimize_mode: std.builtin.Optimize = .debug,
     link_libc: bool = false,
-    use_llvm: bool = false,
-    use_lld: bool = false,
     use_new_linker: bool = false,
 };
 
@@ -3925,25 +3846,6 @@ const link_targets = blk: {
             .target = .{
                 .cpu_arch = .x86_64,
                 .os_tag = .windows,
-                .abi = .gnu,
-            },
-            .use_llvm = true,
-            .use_lld = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-                .abi = .gnu,
-            },
-            .link_libc = true,
-            .use_llvm = true,
-            .use_lld = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
                 .abi = .msvc,
             },
         },
@@ -3954,25 +3856,6 @@ const link_targets = blk: {
                 .abi = .msvc,
             },
             .link_libc = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-                .abi = .msvc,
-            },
-            .use_llvm = true,
-            .use_lld = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-                .abi = .msvc,
-            },
-            .link_libc = true,
-            .use_llvm = true,
-            .use_lld = true,
         },
 
         // Linux
@@ -3982,7 +3865,6 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = false,
             .use_new_linker = true,
         },
         .{
@@ -3992,7 +3874,6 @@ const link_targets = blk: {
                 .abi = .musl,
             },
             .link_libc = true,
-            .use_llvm = false,
             .use_new_linker = true,
         },
         .{
@@ -4002,26 +3883,16 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-            .use_llvm = false,
             .use_new_linker = true,
         },
 
-        // Linux, with the linker that replaces LLD
+        // Linux, with the linker for all ELF targets (src/link/Elf.sig)
         .{
             .target = .{
                 .cpu_arch = .x86_64,
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = false,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .none,
-            },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4030,7 +3901,6 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4038,7 +3908,6 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4047,7 +3916,6 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4055,7 +3923,6 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4064,7 +3931,6 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4072,7 +3938,6 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4081,7 +3946,6 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4089,7 +3953,6 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .eabihf,
             },
-            .use_llvm = true,
         },
         .{
             .target = .{
@@ -4098,7 +3961,6 @@ const link_targets = blk: {
                 .abi = .gnueabihf,
             },
             .link_libc = true,
-            .use_llvm = true,
         },
     };
 };
@@ -4422,7 +4284,6 @@ pub const ModuleTestOptions = struct {
     skip_windows: bool,
     skip_darwin: bool,
     skip_linux: bool,
-    skip_llvm: bool,
     skip_cbe: bool,
     skip_libc: bool,
     max_rss: u64 = 0,
@@ -4451,7 +4312,6 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
             .legalize => break :only_legalize true,
             .fuzz => |optimize| .{
                 .optimize_mode = optimize,
-                .use_llvm = true,
             },
         };
         const resolved_target = b.resolveTargetQuery(test_target.target);
@@ -4503,8 +4363,6 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
         if (options.skip_darwin and target.os.tag.isDarwin()) continue;
         if (options.skip_linux and target.os.tag == .linux) continue;
 
-        const would_use_llvm = wouldUseLlvm(test_target.use_llvm, test_target.target, test_target.optimize_mode);
-        if (options.skip_llvm and would_use_llvm) continue;
         if (options.skip_cbe and target.ofmt == .c) continue;
 
         const triple_txt = b.allocator.print("{f}", .{std.fmt.alt(&resolved_target.query, .printZigTriple)}) catch @panic("OOM");
@@ -4570,8 +4428,6 @@ fn addOneModuleTest(
         }),
         .max_rss = options.max_rss,
         .filters = options.test_filters,
-        .use_llvm = test_target.use_llvm,
-        .use_lld = test_target.use_lld,
         .sig_lib_dir = b.path("lib"),
     });
     these_tests.linkage = test_target.linkage;
@@ -4587,19 +4443,8 @@ fn addOneModuleTest(
     if (test_target.data_sections) |ds| these_tests.data_sections = ds;
     these_tests.legalize_all = test_target.legalize_all;
     const single_threaded_suffix = if (test_target.single_threaded == true) "-single" else "";
-    const backend_suffix = if (test_target.use_llvm == true)
-        "-llvm"
-    else if (target.ofmt == .c)
-        "-cbe"
-    else if (test_target.use_llvm == false)
-        "-selfhosted"
-    else
-        "";
-    const linker_suffix: []const u8 = s: {
-        if (test_target.new_linker == true) break :s "-new-linker";
-        if (test_target.use_lld == false) break :s "-no-lld";
-        break :s "";
-    };
+    const backend_suffix = if (target.ofmt == .c) "-cbe" else "";
+    const linker_suffix: []const u8 = if (test_target.new_linker == true) "-new-linker" else "";
     const linkage_name = if (test_target.linkage) |linkage| switch (linkage) {
         inline else => |t| "-" ++ @tagName(t),
     } else "";
@@ -4764,40 +4609,6 @@ fn addOneModuleTest(
     }
 }
 
-pub fn wouldUseLlvm(use_llvm: ?bool, query: std.Target.Query, optimize: Optimize) bool {
-    if (comptime builtin.cpu.arch.endian() == .big) return true; // https://github.com/ziglang/zig/issues/25961
-    if (use_llvm) |x| return x;
-    if (query.ofmt == .c) return false;
-    switch (optimize) {
-        .debug => {},
-        else => return true,
-    }
-    const cpu_arch = query.cpu_arch orelse builtin.cpu.arch;
-    const os_tag = query.os_tag orelse builtin.os.tag;
-    const ofmt: std.Target.ObjectFormat = query.ofmt orelse .default(os_tag, cpu_arch);
-    switch (cpu_arch) {
-        .x86_64 => {
-            if (std.Target.ptrBitWidth_arch_abi(cpu_arch, query.abi orelse .none) != 64) return true;
-            if (os_tag == .illumos) return true;
-            switch (os_tag) {
-                .dragonfly,
-                .freebsd,
-                .netbsd,
-                .openbsd,
-                => return true,
-                else => {},
-            }
-            return switch (ofmt) {
-                .elf => return false,
-                .macho => return true, // https://codeberg.org/ziglang/zig/issues/35267
-                else => return true,
-            };
-        },
-        .spirv32, .spirv64 => return false,
-        else => return true,
-    }
-}
-
 const CAbiTestOptions = struct {
     test_target_filters: []const []const u8,
     optimize_modes: []const Optimize,
@@ -4809,7 +4620,6 @@ const CAbiTestOptions = struct {
     skip_windows: bool,
     skip_darwin: bool,
     skip_linux: bool,
-    skip_llvm: bool,
     skip_cbe: bool,
     max_rss: u64 = 0,
 };
@@ -4841,8 +4651,6 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
         }
 
         for (options.optimize_modes) |optimize_mode| {
-            const would_use_llvm = wouldUseLlvm(c_abi_target.use_llvm, c_abi_target.target, optimize_mode);
-            if (options.skip_llvm and would_use_llvm) continue;
             if (options.skip_cbe and target.ofmt == .c) continue;
 
             const test_mod = b.createModule(.{
@@ -4860,24 +4668,14 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
             for (c_abi_target.c_defines) |define| test_mod.addCMacro(define, "1");
 
             const test_step = b.addTest(.{
-                .name = b.fmt("test-c-abi-{s}-{s}-{s}{s}{s}{s}", .{
+                .name = b.fmt("test-c-abi-{s}-{s}-{s}{s}{s}", .{
                     triple_txt,
                     target.cpu.model.name,
                     @tagName(optimize_mode),
-                    if (c_abi_target.use_llvm == true)
-                        "-llvm"
-                    else if (target.ofmt == .c)
-                        "-cbe"
-                    else if (c_abi_target.use_llvm == false)
-                        "-selfhosted"
-                    else
-                        "",
-                    if (c_abi_target.use_lld == false) "-no-lld" else "",
+                    if (target.ofmt == .c) "-cbe" else "",
                     if (c_abi_target.pic == true) "-pic" else "",
                 }),
                 .root_module = test_mod,
-                .use_llvm = c_abi_target.use_llvm,
-                .use_lld = c_abi_target.use_lld,
                 .max_rss = options.max_rss,
                 .sig_lib_dir = b.path("lib"),
             });
@@ -4910,7 +4708,6 @@ const LinkTestOptions = struct {
     skip_windows: bool,
     skip_darwin: bool,
     skip_linux: bool,
-    skip_llvm: bool,
     skip_libc: bool,
     max_rss: u64,
 };
@@ -4955,8 +4752,6 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
 
         for (options.optimize_modes) |optimize_mode| {
             if (link_target.optimize_mode != optimize_mode) continue;
-            const would_use_llvm = wouldUseLlvm(link_target.use_llvm, link_target.target, optimize_mode);
-            if (options.skip_llvm and would_use_llvm) continue;
 
             const opt_update_step = if (update_snapshots) update: {
                 const update_step = Step.UpdateSourceFiles.create(b);
@@ -4970,16 +4765,12 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
                 .optimize = optimize_mode,
                 .target = resolved_target,
 
-                .target_desc = b.allocator.print("{f}-{t}{s}{s}{s}{s}", .{
+                .target_desc = b.allocator.print("{f}-{t}{s}{s}", .{
                     std.fmt.alt(target, .printZigTriple),
                     optimize_mode,
-                    if (link_target.use_llvm) "-llvm" else "",
-                    if (link_target.use_lld) "-lld" else "",
                     if (link_target.use_new_linker) "-new-linker" else "",
                     if (link_target.link_libc) "-libc" else "",
                 }) catch @panic("OOM"),
-                .use_llvm = link_target.use_llvm,
-                .use_lld = link_target.use_lld,
                 .use_new_linker = link_target.use_new_linker,
                 .link_libc = link_target.link_libc,
                 .test_filters = options.test_filters,
@@ -5009,12 +4800,7 @@ pub const RunnerOptions = struct {
     skip_windows: bool,
     skip_darwin: bool,
     skip_linux: bool,
-    skip_llvm: bool,
     skip_cbe: bool,
-    llvm_has_m68k: bool,
-    llvm_has_csky: bool,
-    llvm_has_arc: bool,
-    llvm_has_xtensa: bool,
     gdb: ?[]const u8,
     lldb: ?[]const u8,
     spirv_val: ?[]const u8,
@@ -5097,16 +4883,6 @@ pub fn addRunnerTests(
                     if (options.skip_darwin and target.os.tag.isDarwin()) break :skip true;
                     if (options.skip_linux and target.os.tag == .linux) break :skip true;
 
-                    if (test_target.backend == .llvm) {
-                        if (options.skip_llvm) break :skip true;
-                        switch (target.cpu.arch) {
-                            else => {},
-                            .m68k => if (!options.llvm_has_m68k) break :skip true,
-                            .csky => if (!options.llvm_has_csky) break :skip true,
-                            .arc => if (!options.llvm_has_arc) break :skip true,
-                            .xtensa => if (!options.llvm_has_xtensa) break :skip true,
-                        }
-                    }
                     if (test_target.backend == .cbe) {
                         if (options.skip_cbe) break :skip true;
                     }

@@ -9,9 +9,6 @@ export fn foo() void {
     const s: S = undefined;
     _ = s;
 }
-
-// This test case explicitly runs on the LLVM backend as well as self-hosted, as
-// the original bug leading to this test occurred only with the LLVM backend.
 #}
 #update
 #check errors {

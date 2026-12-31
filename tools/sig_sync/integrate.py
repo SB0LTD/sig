@@ -16,6 +16,9 @@ A merge that is clean is committed with upstream's author and message. A real
 conflict is never guessed at: the tool stops before that commit, with every
 earlier commit in place, and reports the files (exit code 4).
 
+Files that Sig deleted on purpose are listed in deleted_paths.txt and stay
+deleted, whatever upstream does to them.
+
   integrate.py [--upstream REF] [--limit N] [--report FILE] [--open | --survey]
 
 It commits on the current branch, needs a clean checkout and records its
@@ -30,6 +33,7 @@ be complete (fetch_upstream.sh).
 """
 import argparse
 import collections
+import fnmatch
 import json
 import os
 import re
@@ -40,13 +44,14 @@ import time
 
 MANIFEST = "tools/sig_sync/manifest.json"
 README = "README.md"
+DELETED = "tools/sig_sync/deleted_paths.txt"
 
 # Never merged: build.sig replaces upstream's build file, and the README is Sig's.
 SKIP = {"build.zig", "README.md"}
 # On a real conflict Sig's version stays.
 OWNED = {
     "CHANGELOG.md", "build.sig", "build_wasm.sig", ".gitignore",
-    "bootstrap.ps1", "CMakeLists.txt", "stage1/config.sig.in",
+    "bootstrap.ps1", "stage1/config.sig.in",
     "stage1/zig1.wasm",  # generated from Sig's own source (regen-zig1-wasm.yaml)
 }
 OWNED_DIRS = (
@@ -198,8 +203,19 @@ def owned(path):
     return path in OWNED or path.startswith(OWNED_DIRS)
 
 
-def integrate(commit, tree, blobs, everywhere, tmp, side=None, partial=False):
+def deleted_paths(tree):
+    """The patterns of the paths that Sig deleted on purpose, from the commit
+    that is checked out."""
+    if DELETED not in tree:
+        return []
+    lines = [line.strip() for line in text(git("cat-file", "blob", tree[DELETED][1])).splitlines()]
+    return [line + "*" if line.endswith("/") else line for line in lines if line and not line.startswith("#")]
+
+
+def integrate(commit, tree, blobs, everywhere, tmp, side=None, partial=False, deleted=()):
     """Returns ({path: (mode, blob) or None}, notes, conflicts) for one commit.
+
+    `deleted` are the patterns of deleted_paths().
 
     With `partial`, conflicting files are written too: with markers, or with the
     lines of `side` ("--theirs").
@@ -211,6 +227,9 @@ def integrate(commit, tree, blobs, everywhere, tmp, side=None, partial=False):
 
     def current(path):
         return changes[path] if path in changes else tree.get(path)
+
+    def stays_deleted(path):
+        return current(path) is None and any(fnmatch.fnmatchcase(path, pattern) for pattern in deleted)
 
     def write(path, mode, data):
         blob = text(git("hash-object", "-w", "--stdin", data=data.encode("latin-1"))).strip()
@@ -231,6 +250,19 @@ def integrate(commit, tree, blobs, everywhere, tmp, side=None, partial=False):
             conflicts.append((target, "submodule"))
             continue
         path, before = sig_path(target, tree), sig_path(source, tree)
+        if stays_deleted(path):
+            if status[0] != "R" or stays_deleted(before):
+                notes.append("stays deleted: " + path)
+                continue
+            # Moved to where Sig keeps nothing: gone from where it was, as if deleted.
+            notes.append("stays deleted: %s, moved from %s" % (path, before))
+            status, path = "D", before
+        elif status[0] == "R" and stays_deleted(before):
+            # Upstream uses the code elsewhere now, and Sig may need it there.
+            conflicts.append((path, "moved from %s, which Sig deleted" % before))
+            if partial:
+                changes[path] = (mode, new)
+            continue
         have = current(before if status[0] in "RCMTD" else path)
 
         if status[0] == "A":
@@ -367,9 +399,6 @@ def update_readme(manifest, language):
     ]
     if language:
         rows.append(("Language and `std`", "Zig %s-dev" % language))
-    llvm = re.match(r"llvm-(\d+\.\d+\.\d+)", manifest.get("llvm_tag", ""))
-    if llvm:
-        rows.append(("LLVM", llvm.group(1)))
     table = "| Upstream Zig | In Sig now |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
 
     def change(text):
@@ -432,12 +461,12 @@ def main():
             mode, _, blob = meta.split(" ")
             tree[path] = (mode, blob)
     head = start = text(git("rev-parse", "HEAD")).strip()
-    blobs, everywhere = Blobs(), Names()
+    blobs, everywhere, deleted = Blobs(), Names(), deleted_paths(tree)
     done, last, stopped, conflicted, files = 0, cursor, [], 0, collections.Counter()
     with tempfile.TemporaryDirectory() as tmp:
         for n, commit in enumerate(chain, 1):
             subject = git("log", "-1", "--format=%s", commit).decode("utf-8", "replace").strip()
-            changes, notes, conflicts = integrate(commit, tree, blobs, everywhere, tmp, "--theirs" if args.survey else None, args.survey)
+            changes, notes, conflicts = integrate(commit, tree, blobs, everywhere, tmp, "--theirs" if args.survey else None, args.survey, deleted)
             print("[%d/%d] %s %s%s" % (n, total, commit[:10], subject, "  CONFLICT" if conflicts else ""), flush=True)
             for note in notes:
                 print("    " + note)
@@ -449,7 +478,7 @@ def main():
                 if not args.survey:
                     stopped = [commit, subject, conflicts]
                     if args.open:
-                        opened, _, _ = integrate(commit, tree, blobs, everywhere, tmp, None, True)
+                        opened, _, _ = integrate(commit, tree, blobs, everywhere, tmp, None, True, deleted)
                     break
             if changes:
                 head = commit_tree(changes, commit, head)

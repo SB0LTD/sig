@@ -1681,7 +1681,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .frame = .{
             .header = if (target.cpu.arch == .x86_64 and target.ofmt == .elf) header: {
-                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                dev.check(.x86_64_backend);
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
                 break :header comptime .{
                     .code_alignment_factor = 1,
@@ -2305,7 +2305,7 @@ pub fn genCie(
             },
             // The return address is on the stack.
             .x86_64, .x86, .m68k => {
-                if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                if (arch == .x86_64) dev.check(.x86_64_backend);
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
                 const sp: u6 = if (arch == .x86) x86.esp else if (arch == .m68k) m68k.sp else Register.rsp.dwarfNum();
                 const ip: u6 = if (arch == .x86) x86.eip else if (arch == .m68k) m68k.pc else Register.rip.dwarfNum();

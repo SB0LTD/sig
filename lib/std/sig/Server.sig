@@ -199,14 +199,8 @@ pub const Message = struct {
     /// Trailing is the same as in `std.Build.abi.time_report.CompileResult`, excluding `step_name`.
     pub const TimeReport = extern struct {
         stats: std.Build.abi.time_report.CompileResult.Stats align(4),
-        llvm_pass_timings_len: u32,
         files_len: u32,
         decls_len: u32,
-        flags: Flags,
-        pub const Flags = bitpack struct(u32) {
-            use_llvm: bool,
-            unused: u31 = 0,
-        };
     };
 
     /// Trailing:
@@ -239,12 +233,10 @@ pub const Message = struct {
             link_libc: bool,
             link_libcpp: bool,
             link_libunwind: bool,
-            use_llvm: bool,
-            use_lld: bool,
             use_new_linker: bool,
             pic: bool,
             pie: bool,
-            unused: u7 = 0,
+            unused: u9 = 0,
         };
     };
 };

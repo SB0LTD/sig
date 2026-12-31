@@ -120,14 +120,14 @@ const DebugFrame = struct {
                 uleb128Bytes(1) + 1,
         } + switch (target.cpu.arch) {
             .x86_64 => len: {
-                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                dev.check(.x86_64_backend);
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
                 break :len uleb128Bytes(1) + sleb128Bytes(-8) + uleb128Bytes(Register.rip.dwarfNum()) +
                     1 + uleb128Bytes(Register.rsp.dwarfNum()) + sleb128Bytes(-1) +
                     1 + uleb128Bytes(1);
             },
             .riscv32, .riscv64 => len: {
-                dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                dev.check(.riscv64_backend);
                 break :len uleb128Bytes(1) + sleb128Bytes(dwarf.debug_frame.header.data_alignment_factor) +
                     uleb128Bytes(dwarf.debug_frame.header.return_address_register) +
                     1 + uleb128Bytes(riscv_sp) + uleb128Bytes(0);
@@ -4824,7 +4824,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
             .debug_frame => unreachable,
             .eh_frame => switch (target.cpu.arch) {
                 .x86_64 => {
-                    dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                    dev.check(.x86_64_backend);
                     const Register = @import("../codegen/x86_64/bits.sig").Register;
                     for (dwarf.debug_frame.section.units.items) |*unit| {
                         header_aw.clearRetainingCapacity();
@@ -4856,7 +4856,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                     }
                 },
                 .riscv32, .riscv64 => {
-                    dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                    dev.check(.riscv64_backend);
                     const header = &dwarf.debug_frame.header;
                     for (dwarf.debug_frame.section.units.items) |*unit| {
                         header_aw.clearRetainingCapacity();

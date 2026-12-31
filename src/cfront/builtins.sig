@@ -399,7 +399,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     if (l.m.arch.isBpf()) {
         // The loader would put another number there.
         if (starts(u8, name, "preserve_") or eql(u8, name, "btf_type_id"))
-            return l.m.fail(node.tok(l.tree), "'__builtin_{s}': relocations of fields and types for other kernels (CO-RE) are not supported without Clang", .{name});
+            return l.m.fail(node.tok(l.tree), "'__builtin_{s}': relocations of fields and types for other kernels (CO-RE) are not supported", .{name});
         if (is(name, &.{ "memcmp", "bcmp" }) and l.m.isKernel()) return .{ .v = try compared(l, node, args) };
     }
     if (is(name, &.{ "expect", "expect_with_probability", "unpredictable" })) {

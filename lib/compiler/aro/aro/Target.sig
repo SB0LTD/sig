@@ -1235,7 +1235,7 @@ pub fn get64BitArchVariant(target: *const Target) ?Target {
     return copy;
 }
 
-/// Adapted from Sig's src/codegen/llvm.sig
+/// The names of LLVM's triples, see src/triple.sig.
 pub fn toLLVMTriple(target: *const Target, buf: []u8) []const u8 {
     // 64 bytes is assumed to be large enough to hold any target triple; increase if necessary
     std.debug.assert(buf.len >= 64);

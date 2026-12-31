@@ -101,13 +101,7 @@ fn generateBuildOptionsToBuffer(
     version: []const u8,
     buf: *[BUILD_OPTIONS_BUF_SIZE]u8,
 ) ![]const u8 {
-    const have_llvm = build_ctx.options.getValue("enable-llvm") != null or
-        build_ctx.options.getValue("static-llvm") != null;
     const skip_non_native = optBool(&build_ctx.options, "skip-non-native", false);
-    const llvm_has_m68k = if (have_llvm) optBool(&build_ctx.options, "llvm-has-m68k", false) else false;
-    const llvm_has_csky = if (have_llvm) optBool(&build_ctx.options, "llvm-has-csky", false) else false;
-    const llvm_has_arc = if (have_llvm) optBool(&build_ctx.options, "llvm-has-arc", false) else false;
-    const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
     const log_level = logLevel(build_ctx.options.getValue("log"));
@@ -146,11 +140,6 @@ fn generateBuildOptionsToBuffer(
     const result = std.fmt.bufPrint(buf,
         \\pub const mem_leak_frames: u32 = {d};
         \\pub const skip_non_native: bool = {s};
-        \\pub const have_llvm: bool = {s};
-        \\pub const llvm_has_m68k: bool = {s};
-        \\pub const llvm_has_csky: bool = {s};
-        \\pub const llvm_has_arc: bool = {s};
-        \\pub const llvm_has_xtensa: bool = {s};
         \\pub const debug_gpa: bool = {s};
         \\pub const version: [:0]const u8 = "{s}";
         \\pub const sig_version: [:0]const u8 = "{s}";
@@ -199,11 +188,6 @@ fn generateBuildOptionsToBuffer(
     , .{
         mem_leak_frames,
         boolStr(skip_non_native),
-        boolStr(have_llvm),
-        boolStr(llvm_has_m68k),
-        boolStr(llvm_has_csky),
-        boolStr(llvm_has_arc),
-        boolStr(llvm_has_xtensa),
         boolStr(debug_gpa),
         version,
         sig_version_str,
@@ -305,7 +289,6 @@ test "generateBuildOptions: default release config" {
     const output = try generateBuildOptionsToBuffer(&ctx, "0.16.0", &buf);
 
     // All boolean flags should be false by default
-    try testing.expect(std.mem.indexOf(u8, output, "pub const have_llvm: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const skip_non_native: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const debug_gpa: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy: bool = false;") != null);
@@ -330,7 +313,6 @@ test "generateBuildOptions: default release config" {
 
 test "generateBuildOptions: debug config with all flags enabled" {
     var ctx = makeCtx(.Debug);
-    try ctx.options.put("enable-llvm", "true");
     try ctx.options.put("skip-non-native", "true");
     try ctx.options.put("debug-allocator", "true");
     try ctx.options.put("debug-extensions", "true");
@@ -340,10 +322,6 @@ test "generateBuildOptions: debug config with all flags enabled" {
     try ctx.options.put("tracy-callstack", "true");
     try ctx.options.put("tracy-allocation", "true");
     try ctx.options.put("value-tracing", "true");
-    try ctx.options.put("llvm-has-m68k", "true");
-    try ctx.options.put("llvm-has-csky", "true");
-    try ctx.options.put("llvm-has-arc", "true");
-    try ctx.options.put("llvm-has-xtensa", "true");
     try ctx.options.put("dev", "sema");
     try ctx.options.put("io-mode", "evented");
     try ctx.options.put("value-interpret-mode", "by_name");
@@ -351,7 +329,6 @@ test "generateBuildOptions: debug config with all flags enabled" {
     var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
     const output = try generateBuildOptionsToBuffer(&ctx, "0.16.0-dev.3083+e4e2b7da1", &buf);
 
-    try testing.expect(std.mem.indexOf(u8, output, "pub const have_llvm: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const skip_non_native: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const debug_gpa: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_debug_extensions: bool = true;") != null);
@@ -361,10 +338,6 @@ test "generateBuildOptions: debug config with all flags enabled" {
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy_callstack: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy_allocation: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const value_tracing: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_m68k: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_csky: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_arc: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_xtensa: bool = true;") != null);
 
     // mem_leak_frames = 4 for Debug + debug-gpa
     try testing.expect(std.mem.indexOf(u8, output, "pub const mem_leak_frames: u32 = 4;") != null);
@@ -373,26 +346,6 @@ test "generateBuildOptions: debug config with all flags enabled" {
     try testing.expect(std.mem.indexOf(u8, output, "pub const dev: @\"src.dev.Env\" = .sema;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const io_mode: @\"build.IoMode\" = .evented;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const value_interpret_mode: @\"build.ValueInterpretMode\" = .by_name;") != null);
-}
-
-test "generateBuildOptions: have_llvm=false forces all llvm_has_* to false" {
-    var ctx = makeCtx(.ReleaseFast);
-    // Explicitly set llvm sub-flags to true, but do NOT set enable-llvm
-    try ctx.options.put("llvm-has-m68k", "true");
-    try ctx.options.put("llvm-has-csky", "true");
-    try ctx.options.put("llvm-has-arc", "true");
-    try ctx.options.put("llvm-has-xtensa", "true");
-
-    var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
-    const output = try generateBuildOptionsToBuffer(&ctx, "0.16.0", &buf);
-
-    // have_llvm should be false (no enable-llvm or static-llvm set)
-    try testing.expect(std.mem.indexOf(u8, output, "pub const have_llvm: bool = false;") != null);
-    // All llvm_has_* must be false regardless of -D flags
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_m68k: bool = false;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_csky: bool = false;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_arc: bool = false;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const llvm_has_xtensa: bool = false;") != null);
 }
 
 test "generateBuildOptions: version string with pre-release and build metadata" {
@@ -426,7 +379,6 @@ test "generateBuildOptions: output matches real options.sig format" {
 
     // Verify key lines match the real cached options.sig
     try testing.expect(std.mem.indexOf(u8, output, "pub const mem_leak_frames: u32 = 0;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const have_llvm: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const debug_gpa: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const version: [:0]const u8 = \"0.16.0-dev.3083+e4e2b7da1\";") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const sig_version: [:0]const u8 = \"0.0.3-dev\";") != null);

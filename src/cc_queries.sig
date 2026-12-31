@@ -1,4 +1,4 @@
-//! `sig cc` and `sig c++` without a source file, in a compiler without Clang: the questions that
+//! `sig cc` and `sig c++` without a source file: the questions that
 //! configure scripts, CMake, Meson and makefiles ask (`-dumpmachine`, `-print-file-name=`, `-v`),
 //! `--help`, and what to say when there is nothing to compile.
 
@@ -25,7 +25,7 @@ const Query = struct {
 
 /// `args`: `sig`, `cc`, and what the user wrote. The exit status.
 pub fn main(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Map, args: []const []const u8) Allocator.Error!u8 {
-    if (args.len > 1 and mem.startsWith(u8, args[1], "-cc1")) std.process.fatal("'{s}' is a part of Clang, and this compiler was built without it", .{args[1]});
+    if (args.len > 1 and mem.startsWith(u8, args[1], "-cc1")) std.process.fatal("'{s}' is a part of Clang, which is no longer part of Sig", .{args[1]});
     const rest = args[@min(2, args.len)..];
     var q: Query = .{ .arena = arena, .io = io, .lib_dir = try libDir(arena, io, environ_map), .target = undefined, .triple = undefined };
     try findTarget(&q, rest);
@@ -81,7 +81,7 @@ pub fn main(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Ma
             try q.print("Available CPUs for this target:\n\n", .{});
             for (q.target.cpu.arch.allCpuModels()) |model| if (model.llvm_name) |n| try q.print("\t{s}\n", .{n});
         } else if (mem.startsWith(u8, name, "print-") or mem.eql(u8, name, "dumpspecs") or mem.eql(u8, name, "dumpfullversion")) {
-            std.process.fatal("'{s}' is not supported without Clang", .{arg});
+            std.process.fatal("'{s}' is not supported", .{arg});
         } else continue;
         answered = true;
     }
@@ -134,7 +134,7 @@ fn findTarget(q: *Query, args: []const []const u8) Allocator.Error!void {
             return;
         };
     }
-    q.triple = std.sig.llvm.Builder.tripleForTarget(q.arena, &q.target) catch return error.OutOfMemory;
+    q.triple = @import("triple.sig").tripleForTarget(q.arena, &q.target) catch return error.OutOfMemory;
 }
 
 const help =

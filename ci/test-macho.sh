@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The linker for macOS with programs built without LLVM: every output is read back by
+# The linker for macOS with programs: every output is read back by
 # test/link/macho/check.sig, which knows what dyld demands, and runs on a Mac.
 #   test-macho.sh build SIG DEST   on any machine; the programs go to DEST/aarch64 and DEST/x86_64
 #   test-macho.sh run DIR          on a Mac with that processor (or with Rosetta for x86_64)
@@ -67,7 +67,7 @@ for arch in aarch64 x86_64; do
     make() {
       local file="$1" log="$DEST/$arch-$1.log"
       shift
-      "$SIG" "$@" -target "$arch-macos" "-O$mode" -fno-llvm -fno-lld --Sig-lib-dir lib \
+      "$SIG" "$@" -target "$arch-macos" "-O$mode" --Sig-lib-dir lib \
         --cache-dir "$DEST/cache" "-femit-bin=$OUT/$file" >"$log" 2>&1 || {
         echo "$arch $file does not compile:" >&2
         tail -30 "$log" >&2
