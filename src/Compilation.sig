@@ -1351,6 +1351,8 @@ pub const ClangPreprocessorMode = enum {
     pch,
     /// `--version`
     version,
+    /// `-fsyntax-only`: no output at all.
+    check,
 };
 
 pub const SystemLib = link.SystemLib;
@@ -5492,13 +5494,15 @@ fn compileWithoutClang(
         .target = &mod.resolved_target.result,
         .lib_dir = comp.dirs.sig_lib.path orelse "",
         .language = switch (ext) {
-            .c => .c,
+            // A header is read alone for errors and as a precompiled one.
+            .c, .h => .c,
             .assembly => .assembly,
             .assembly_with_cpp => .assembly_with_cpp,
-            .cpp => .cpp,
+            .cpp, .hpp => .cpp,
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
         .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+        .named = try comp.nameOfOutput(arena, c_object.src.src_path),
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -5510,8 +5514,10 @@ fn compileWithoutClang(
             std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
         }
         if (failed) std.process.exit(1);
+        // Nothing was made, and that was the wish.
+        for (args) |arg| if (mem.eql(u8, arg, "-###")) std.process.exit(0);
         switch (comp.clang_preprocessor_mode) {
-            .stdout, .version => std.process.exit(0),
+            .stdout, .version, .check => std.process.exit(0),
             else => return,
         }
     }
@@ -5539,6 +5545,21 @@ fn compileWithoutClang(
         break :make made;
     };
     return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+}
+
+/// What the user of `sig cc` calls the object of a source, for rules of make (`-MMD` alone): the
+/// compiler itself writes to the cache. Null: the name of the source says it.
+fn nameOfOutput(comp: *const Compilation, arena: Allocator, source: []const u8) Allocator.Error!?[]const u8 {
+    if (!comp.clang_passthrough_mode) return null;
+    if (comp.emit_asm) |path| return path;
+    const lf = comp.bin_file orelse return null;
+    const whole = try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path});
+    if (comp.config.output_mode == .Obj) return whole;
+    const base = whole[0 .. whole.len - fs.path.extension(whole).len];
+    if (mem.eql(u8, fs.path.basename(base), "a")) return null;
+    if (comp.c_source_files.len == 1) return whole;
+    // One program of several files: a rule for each.
+    return try arena.print("{s}-{s}.o", .{ base, fs.path.stem(source) });
 }
 
 fn updateCObject(
@@ -5678,6 +5699,8 @@ fn updateCObject(
                 .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
                 .stdout => argv.appendAssumeCapacity("-E"),
                 .version => argv.appendAssumeCapacity("--version"),
+                // The option is there already.
+                .check => {},
             }
 
             if (comp.emit_asm != null) {
@@ -5729,6 +5752,8 @@ fn updateCObject(
             .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
             .stdout => argv.appendAssumeCapacity("-E"),
             .version => argv.appendAssumeCapacity("--version"),
+            // The option is there already.
+            .check => {},
         }
         if (out_diag_path) |diag_file_path| {
             argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
@@ -5776,7 +5801,7 @@ fn updateCObject(
                             std.process.exit(code);
                         }
                         switch (comp.clang_preprocessor_mode) {
-                            .stdout, .version => std.process.exit(0),
+                            .stdout, .version, .check => std.process.exit(0),
                             else => {},
                         }
                     },
@@ -5818,7 +5843,7 @@ fn updateCObject(
                 }
             }
             if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
-                .stdout, .version => std.process.exit(0),
+                .stdout, .version, .check => std.process.exit(0),
                 else => {},
             };
         }

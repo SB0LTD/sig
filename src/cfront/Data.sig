@@ -87,6 +87,8 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
         .array_filler_expr => return,
         .array_init_expr => |x| {
             const elem = x.container_qt.childType(comp);
+            // One bit for each.
+            if (x.container_qt.is(comp, .vector) and elem.is(comp, .bool)) return d.no(node);
             const size = elem.sizeof(comp);
             var at = off;
             for (x.items) |i| {

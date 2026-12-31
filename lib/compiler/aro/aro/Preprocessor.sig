@@ -1798,7 +1798,11 @@ fn handleBuiltinMacro(
                 .has_feature => features.hasFeature(pp.comp, ident_str),
                 .has_extension => features.hasExtension(pp.comp, ident_str),
 
-                .has_builtin => Builtins.fromName(pp.comp, ident_str) != null or
+                // Not those of Microsoft's compiler: only the headers of MinGW ask, which have
+                // bodies for them if the answer is no.
+                .has_builtin => if (Builtins.fromName(pp.comp, ident_str)) |found|
+                    found.language != .all_ms_languages
+                else
                     ((pp.comp.langopts.emulate == .no or pp.comp.langopts.emulate == .clang) and
                         Macro.Builtin.has_builtin_special_cases.has(ident_str)),
 

@@ -44,6 +44,7 @@ const Repr = struct {
         vector,
         vector_neon,
         vector_neon_poly,
+        vector_ext,
         @"struct",
         struct_incomplete,
         @"union",
@@ -60,7 +61,7 @@ const Repr = struct {
     const FuncAttrs = bitpack struct(u32) {
         kind: Type.Func.Kind,
         cc: Type.Func.CallingConvention,
-        _: u26 = 0,
+        _: u25 = 0,
     };
 
     const PointerAttrs = bitpack struct(u32) {
@@ -390,6 +391,11 @@ pub const QualType = bitpack struct(u32) {
                 .len = repr.data[1],
                 .kind = .neon_poly,
             } },
+            .vector_ext => .{ .vector = .{
+                .elem = @bitCast(repr.data[0]),
+                .len = repr.data[1],
+                .kind = .ext,
+            } },
             .@"struct", .@"union" => {
                 const layout_size = 5;
                 comptime std.debug.assert(@sizeOf(Type.Record.Layout) == @sizeOf(u32) * layout_size);
@@ -595,8 +601,7 @@ pub const QualType = bitpack struct(u32) {
             },
             .atomic => |atomic| atomic.sizeofOrNull(comp),
             .vector => |vector| {
-                const elem_size = vector.elem.sizeofOrNull(comp) orelse return null;
-                return elem_size * vector.len;
+                return vector.size(comp);
             },
             .array => |array| {
                 const len = switch (array.len) {
@@ -778,7 +783,7 @@ pub const QualType = bitpack struct(u32) {
             .func => comp.target.defaultFunctionAlignment(),
 
             .array => |array| return array.elem.alignof(comp),
-            .vector => |vector| continue :loop vector.elem.base(comp).type,
+            .vector => |vector| return vector.alignment(comp),
 
             .@"struct", .@"union" => |record| {
                 const layout = record.layout orelse return 0;
@@ -1504,6 +1509,7 @@ pub const QualType = bitpack struct(u32) {
                     },
                     .neon => try w.print("__attribute__((neon_vector_type({d}))) ", .{vector.len}),
                     .neon_poly => try w.print("__attribute__((neon_polyvector_type({d}))) ", .{vector.len}),
+                    .ext => try w.print("__attribute__((ext_vector_type({d}))) ", .{vector.len}),
                 }
                 _ = try vector.elem.printPrologue(comp, desugar, w);
             },
@@ -1652,6 +1658,7 @@ pub const QualType = bitpack struct(u32) {
                     .generic => "vector",
                     .neon => "neon_vector",
                     .neon_poly => "neon_polyvector",
+                    .ext => "ext_vector",
                 };
                 try w.print("{s}({d}, ", .{ kind, vector.len });
                 try vector.elem.dump(comp, w);
@@ -1841,7 +1848,7 @@ pub const Type = union(enum) {
             node: Node.OptIndex,
         };
 
-        pub const CallingConvention = enum(u4) {
+        pub const CallingConvention = enum(u5) {
             default,
             cdecl,
             aarch64_sve_pcs,
@@ -1851,6 +1858,10 @@ pub const Type = union(enum) {
             fastcall,
             ms_abi,
             regcall,
+            /// x86: the first words of integers in eax, edx, ecx.
+            regparm1,
+            regparm2,
+            regparm3,
             riscv_vector_cc,
             riscv_vls_cc,
             stdcall,
@@ -1937,7 +1948,40 @@ pub const Type = union(enum) {
             generic,
             neon,
             neon_poly,
+            /// Clang's, with numbers that become all elements, and one bit for each `bool`.
+            ext,
         };
+
+        /// Always a power of 2: a vector of three has room for a fourth.
+        pub fn size(v: Vector, comp: *const Compilation) ?u64 {
+            const bytes = if (v.elem.is(comp, .bool))
+                (@as(u64, v.len) + 7) / 8
+            else
+                (v.elem.sizeofOrNull(comp) orelse return null) * v.len;
+            if (bytes == 0) return 0;
+            return std.math.ceilPowerOfTwo(u64, bytes) catch null;
+        }
+        /// A vector is aligned to its size, up to what the ABI of the processor has.
+        pub fn alignment(v: Vector, comp: *const Compilation) u32 {
+            const bytes: u32 = @intCast(@min(v.size(comp) orelse 1, 1 << 28));
+            const target = &comp.target;
+            const most: u32 = switch (target.cpu.arch) {
+                .aarch64, .aarch64_be => 16,
+                .arm, .armeb, .thumb, .thumbeb => 8,
+                .s390x => if (target.cpu.has(.s390x, .vector)) 8 else 1 << 28,
+                .x86, .x86_64 => if (!target.os.tag.isDarwin())
+                    1 << 28
+                else if (target.cpu.has(.x86, .avx512f))
+                    64
+                else if (target.cpu.has(.x86, .avx))
+                    32
+                else
+                    16,
+                .avr => 1,
+                else => 1 << 28,
+            };
+            return @max(1, @min(bytes, most));
+        }
 
         pub fn eql(a: Vector, b: Vector, comp: *const Compilation, check_kind: bool) bool {
             if (a.len != b.len) return false;
@@ -2284,6 +2328,7 @@ pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void
                 .generic => .vector,
                 .neon => .vector_neon,
                 .neon_poly => .vector_neon_poly,
+                .ext => .vector_ext,
             };
             repr.data[0] = @bitCast(vector.elem);
             repr.data[1] = vector.len;
@@ -2387,7 +2432,7 @@ pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void
 pub fn initNamedTypes(ts: *TypeStore, comp: *Compilation) !void {
     const os = comp.target.os.tag;
     const arch = comp.target.cpu.arch;
-    ts.wchar = switch (os) {
+    ts.wchar = if (comp.langopts.short_wchar) .ushort else switch (os) {
         .openbsd, .netbsd => .int,
         .ps4, .ps5 => .ushort,
         .uefi => .ushort,

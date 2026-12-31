@@ -41,6 +41,8 @@ pub const Options = struct {
     debug_lines: bool = false,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
+    /// -ftrapv: only where a signed result does not fit.
+    trap_overflow: bool = false,
     wrapv: bool = false,
     builtins: bool = true,
     strict_align: bool = false,
@@ -56,6 +58,8 @@ pub const Options = struct {
     /// -fstack-clash-protection, -fstack-check: large frames and `alloca` touch every page in turn.
     probe: bool = false,
     branches: @import("branches.sig").Branches = .{},
+    /// No register for floats or vectors may be used: kernels.
+    general_only: bool = false,
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -188,6 +192,15 @@ pub const Global = struct {
     /// Never gets a stack protector.
     unprotected: bool = false,
     interrupt: bool = false,
+    /// RISC-V: it ends with `sret`.
+    supervisor: bool = false,
+    /// AVR: an interrupt calls it, and others wait for its end.
+    signal: bool = false,
+    force_align: bool = false,
+    /// macOS: the program starts without it, if nothing here defines it.
+    weak_import: bool = false,
+    /// Names with versions: `name@@VERSION`.
+    versions: std.ArrayList([]const u8) = .empty,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     /// WebAssembly: names outside of the module.
@@ -266,6 +279,8 @@ constants: std.StringHashMapUnmanaged(u32) = .empty,
 /// String literals and static variables inside functions: a function may be compiled twice.
 strings: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
 statics: std.AutoHashMapUnmanaged(Node.Index, *Static) = .empty,
+/// macOS: functions for the start of the program.
+starts: std.ArrayList(Start) = .empty,
 statics_queue: std.ArrayList(*Static) = .empty,
 /// Numbers of `.file`.
 files: std.array_hash_map.Auto(aro.Source.Id, void) = .empty,
@@ -625,6 +640,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
         const a = m.tree.attr_map.get(ref);
         switch (a.args) {
             .weak => g.weak = true,
+            .weak_import => g.weak_import = true,
             .selectany => g.selectany = true,
             .used, .retain => g.used = true,
             .visibility => |v| g.visibility = v,
@@ -660,8 +676,20 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .naked => g.naked = true,
             .no_stack_protector => g.unprotected = true,
             .interrupt, .interrupt_handler => {
-                if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
+            },
+            .interrupt_supervisor => {
+                g.interrupt = true;
+                g.supervisor = true;
+            },
+            .signal => {
+                if (m.arch != .avr) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
+                g.signal = true;
+            },
+            .force_align_arg_pointer => g.force_align = true,
+            .symver => |s| {
+                if (m.format != .elf or machine.isWasm(m.arch)) return m.fail(g.tok, "versions of names are known on ELF targets only", .{});
+                try g.versions.append(m.arena, try m.arena.dupe(u8, s));
             },
             .internal_linkage => g.static = true,
             else => {},
@@ -731,6 +759,7 @@ pub fn run(m: *Module) Error!void {
         try m.print("{s}:\n", .{c.link});
         try m.writeBytes(c.bytes);
     }
+    try m.startsMac();
     for (m.globals.values()) |g| try m.finish(g);
     if (machine.isWasm(m.arch)) {
         for (m.globals.values()) |g| {
@@ -759,6 +788,7 @@ pub fn stringText(m: *Module, node: Node.Index) Error![]const u8 {
 /// Aliases, and weak or hidden names that are defined elsewhere.
 fn finish(m: *Module, g: *Global) Error!void {
     const name = try m.quoted(g.link);
+    if (g.isDefined()) for (g.versions.items) |x| try m.print("\t.symver {s}, {s}\n", .{ name, x });
     if (g.weakref) |to| {
         if (g.needed) try m.print("\t{s} {s}\n", .{ weakReference(m), try m.quoted(try m.linkName(to)) });
         return;
@@ -773,7 +803,7 @@ fn finish(m: *Module, g: *Global) Error!void {
         return m.print("\t{s} {s}, {s}\n", .{ how, name, try m.quoted(target) });
     }
     if (g.def != null or !g.needed) return;
-    if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
+    if (g.weak or g.weak_import) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
     if (g.visibility) |v| if (m.isShown(v) and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
 }
 /// WebAssembly: what the linker wants to know about functions besides.
@@ -1193,7 +1223,7 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
 // Constructors.
 
 pub fn constructors(m: *Module, g: *const Global) Error!void {
-    inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| {
+    inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| one: {
         const first = which[0] == 'c';
         const wasm_ = machine.isWasm(m.arch);
         const name = if (wasm_ and !first) try m.atExit(g) else try m.quoted(g.link);
@@ -1207,8 +1237,9 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ base, priority, m.sigil(), base });
             },
             .macho => {
-                if (!first) return m.fail(g.tok, "destructor functions are not supported for macOS yet", .{});
-                try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
+                // The linker does not know of priorities: they are in order within the file.
+                try m.starts.append(m.arena, .{ .name = if (first) name else try m.atExitMac(g), .priority = priority });
+                break :one;
             },
             .coff => {
                 const base = if (first) ".ctors" else ".dtors";
@@ -1221,6 +1252,32 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
         if (m.arch == .avr) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
         try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
+}
+
+const Start = struct {
+    name: []const u8,
+    priority: u32,
+    fn before(_: void, a: Start, b: Start) bool {
+        return a.priority < b.priority;
+    }
+};
+fn startsMac(m: *Module) Error!void {
+    if (m.starts.items.len == 0) return;
+    std.mem.sort(Start, m.starts.items, {}, Start.before); // keeps the order of equal ones
+    try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n\t.p2align 3\n", .{});
+    for (m.starts.items) |x| try m.print("\t{s} {s}\n", .{ m.pointerData(), x.name });
+}
+/// The same for macOS, whose loader no longer looks at a list for the end.
+fn atExitMac(m: *Module, g: *const Global) Error![]const u8 {
+    const name = try m.quoted(g.link);
+    const at_start = try m.quoted(try m.fmtText("{s}.at_start", .{g.link}));
+    try m.section("", .text, m.o.function_sections, at_start);
+    switch (m.arch) {
+        .x86_64 => try m.print("\t.p2align 4\n{s}:\n\tleaq {s}(%rip), %rdi\n\txorl %esi, %esi\n\tleaq ___dso_handle(%rip), %rdx\n\tjmp ___cxa_atexit\n", .{ at_start, name }),
+        .aarch64 => try m.print("\t.p2align 2\n{s}:\n\tadrp x0, {s}@PAGE\n\tadd x0, x0, {s}@PAGEOFF\n\tmov x1, #0\n\tadrp x2, ___dso_handle@PAGE\n\tadd x2, x2, ___dso_handle@PAGEOFF\n\tb ___cxa_atexit\n", .{ at_start, name, name }),
+        else => return m.fail(g.tok, "destructor functions are not supported on this processor", .{}),
+    }
+    return at_start;
 }
 
 /// WebAssembly has no list of functions for the end of the program. The function given back is one
