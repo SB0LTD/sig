@@ -973,7 +973,7 @@ fn writeTrace(
         // `addr` is the return address, which is *after* the function call.
         // Subtract 1 to get an address *in* the function call for a better source location.
         try printSourceAtAddress(io, &text_arena, di, t, .{
-            .address = addr -| StackIterator.ra_call_offset,
+            .address = stripInstructionPtrMarkerBits(addr) -| StackIterator.ra_call_offset,
             .resolve_inline_callers = resolve_inline_callers,
         });
     }

@@ -63,6 +63,9 @@ reproduces itself.
   `test-debugger`.
 
 ### Fixed
+- ARM64 Windows: functions with 64 KB and more of variables did not compile in C, nor in Sig with a tail call.
+- ARM64 without the optimizer: an optional of an empty array as the result of a block made the compiler crash.
+- Thumb: error traces name the right line of calls that are in each other.
 - RISC-V with 32 bits and floats of 64 (`ilp32d`): a struct of two `f64`, or of an `f64` and an integer, is
   an argument and a result of C functions in registers, as other compilers have it. It went by address.
 - 32-bit Windows programs have lines and variables for debuggers, and stack traces name the right line.

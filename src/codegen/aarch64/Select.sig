@@ -13105,6 +13105,12 @@ pub const Value = struct {
                 var find_it = src_part_it;
                 while (find_it.next()) |src_part_vi| {
                     const src_part_offset, const src_part_size = src_part_vi.position(isel);
+                    // The payload of an optional may be nothing.
+                    if (src_part_size == 0) {
+                        dst_fields[fields_len] = src_part_vi;
+                        fields_len += 1;
+                        continue;
+                    }
                     var dst_field_it = root.dst_vi.field(root.ty, root.dst_offset + src_part_offset, src_part_size);
                     const dst_field_vi = try dst_field_it.onlyOrNull(isel);
                     if (dst_field_vi == null or !dst_field_vi.?.coversRegion(isel, root.dst_vi, root.dst_offset + src_part_offset, src_part_size))
@@ -13113,7 +13119,8 @@ pub const Value = struct {
                     fields_len += 1;
                 }
                 while (src_part_it.next()) |src_part_vi| {
-                    const src_part_offset, _ = src_part_vi.position(isel);
+                    const src_part_offset, const src_part_size = src_part_vi.position(isel);
+                    if (src_part_size == 0) continue;
                     const dst_field_vi = dst_fields[fields_len - src_part_it.remaining - 1];
                     try dst_field_vi.copyAdvanced(isel, src_part_vi, .{
                         .ty = root.ty,
@@ -13159,6 +13166,11 @@ pub const Value = struct {
                 var find_it = dst_part_it;
                 while (find_it.next()) |dst_part_vi| {
                     const dst_part_offset, const dst_part_size = dst_part_vi.position(isel);
+                    if (dst_part_size == 0) {
+                        src_fields[fields_len] = dst_part_vi;
+                        fields_len += 1;
+                        continue;
+                    }
                     var src_field_it = root.src_vi.field(root.ty, root.src_offset + dst_part_offset, dst_part_size);
                     const src_part_vi = try src_field_it.onlyOrNull(isel);
                     if (src_part_vi == null or !src_part_vi.?.coversRegion(isel, root.src_vi, root.src_offset + dst_part_offset, dst_part_size))
@@ -13167,7 +13179,8 @@ pub const Value = struct {
                     fields_len += 1;
                 }
                 while (dst_part_it.next()) |dst_part_vi| {
-                    const dst_part_offset, _ = dst_part_vi.position(isel);
+                    const dst_part_offset, const dst_part_size = dst_part_vi.position(isel);
+                    if (dst_part_size == 0) continue;
                     const src_part_vi = src_fields[fields_len - dst_part_it.remaining - 1];
                     try dst_part_vi.copyAdvanced(isel, src_part_vi, .{
                         .ty = root.ty,

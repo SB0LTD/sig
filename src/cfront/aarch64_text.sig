@@ -144,7 +144,8 @@ const Text = struct {
                 else => return error.Unsupported,
             },
             .frame => {
-                try t.word(m);
+                // The end of the loop that touches every page.
+                if (m.op == .cbnz) try t.p("\tcbnz x{d}, .-{d}\n", .{ m.a, -4 * m.imm }) else try t.word(m);
                 if (m.op == .sub_imm and m.d == sp and m.a == sp)
                     try t.seh("\t.seh_stackalloc {d}\n", .{m.imm << @intCast(m.shift)})
                 else

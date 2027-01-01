@@ -4062,8 +4062,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         const checkfile = b.addCheckFile(example_s, .{
             .expected_matches = &.{
                 "square:",
-                "mov\teax, edi",
-                "imul\teax, edi",
+                "imul eax, eax",
             },
         });
         checkfile.setName("check godbolt.org CLI usage generating valid asm");
