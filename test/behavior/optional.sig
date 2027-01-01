@@ -666,3 +666,20 @@ test "optional ptr payload alignment" {
     var x: ?u32 = 10;
     try S.doTheTest(&x);
 }
+
+test "optional of an empty array with an alignment, as parameter and result" {
+    const S = struct {
+        noinline fn give(x: bool) ?[0]u64 {
+            return if (x) .{} else null;
+        }
+        noinline fn take(a: ?[0]u64, b: ?[0]u128, c: u32) u32 {
+            return @as(u32, @intFromBool(a != null)) + 2 * @as(u32, @intFromBool(b != null)) + c;
+        }
+    };
+    var t = true;
+    _ = &t;
+    try expect(S.give(t) != null);
+    try expect(S.give(!t) == null);
+    try expect(S.take(if (t) .{} else null, null, 10) == 11);
+    try expect(S.take(null, if (t) .{} else null, 10) == 12);
+}

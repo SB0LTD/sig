@@ -20779,20 +20779,8 @@ fn addIslands(elf: *Elf) Error!void {
     const text_ni = Section.Index.text.node(elf);
     if (elf.inputs.items.len == 0) return;
     var next: u64 = Island.distance(elf);
-    var last_ni: ?MappedFile.Node.Index = null;
-    var child_oni = text_ni.first(&elf.mf);
-    while (child_oni.unwrap()) |child_ni| {
-        child_oni = child_ni.next(&elf.mf);
-        if (child_ni.position(&elf.mf) == .footer) break;
-        // Behind all headers.
-        if (child_oni.unwrap()) |after_ni| if (after_ni.position(&elf.mf) == .header) continue;
-        last_ni = child_ni;
-        const offset, const size = child_ni.location(&elf.mf).resolve(&elf.mf);
-        if (offset + size < next) continue;
-        try elf.addIsland(text_ni, child_ni);
-        next = offset + size + Island.distance(elf);
-    }
-    if (elf.islands.items.len == 0) try elf.addIsland(text_ni, last_ni orelse return);
+    const last_ni = try elf.addIslandsIn(text_ni, 0, &next);
+    if (elf.islands.items.len == 0) try elf.addIsland(text_ni, last_ni orelse return, 0);
 
     // What is added moves the code, so that others can become too far.
     for (0..16) |round| {
@@ -20814,7 +20802,28 @@ fn addIslands(elf: *Elf) Error!void {
         try elf.finishCompact();
     }
 }
-fn addIsland(elf: *Elf, text_ni: MappedFile.Node.Index, after_ni: MappedFile.Node.Index) Error!void {
+/// One island at each `Island.distance`, the first at `next`, in a part of `.text` that starts at
+/// `base`. Returns the last child that one could follow.
+fn addIslandsIn(elf: *Elf, parent_ni: MappedFile.Node.Index, base: u64, next: *u64) Error!?MappedFile.Node.Index {
+    var last_ni: ?MappedFile.Node.Index = null;
+    var child_oni = parent_ni.first(&elf.mf);
+    while (child_oni.unwrap()) |child_ni| {
+        child_oni = child_ni.next(&elf.mf);
+        if (child_ni.position(&elf.mf) == .footer) break;
+        const offset, const size = child_ni.location(&elf.mf).resolve(&elf.mf);
+        const end = base + offset + size;
+        // All that the compiler itself has made is one child.
+        if (end >= next.* and elf.getNode(child_ni) == .compile_unit_range) _ = try elf.addIslandsIn(child_ni, base + offset, next);
+        // Behind all headers.
+        if (child_oni.unwrap()) |after_ni| if (after_ni.position(&elf.mf) == .header) continue;
+        last_ni = child_ni;
+        if (end < next.*) continue;
+        try elf.addIsland(parent_ni, child_ni, base);
+        next.* = end + Island.distance(elf);
+    }
+    return last_ni;
+}
+fn addIsland(elf: *Elf, parent_ni: MappedFile.Node.Index, after_ni: MappedFile.Node.Index, base: u64) Error!void {
     const gpa = elf.base.comp.gpa;
     try elf.islands.ensureUnusedCapacity(gpa, 1);
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
@@ -20822,11 +20831,11 @@ fn addIsland(elf: *Elf, text_ni: MappedFile.Node.Index, after_ni: MappedFile.Nod
     const name = try elf.addInputSectionName(".text.island");
     const offset, const size = after_ni.location(&elf.mf).resolve(&elf.mf);
     const isi: Input.Section.Index = @fromBackingInt(@intCast(elf.input_sections.items.len));
-    const ni = elf.addNodeAssumeCapacity(try text_ni.addEmptyChildAfter(gpa, &elf.mf, after_ni), .{ .input_section = isi });
+    const ni = elf.addNodeAssumeCapacity(try parent_ni.addEmptyChildAfter(gpa, &elf.mf, after_ni), .{ .input_section = isi });
     elf.input_sections.appendAssumeCapacity(.{
         .input = @fromBackingInt(0), // of no meaning
         .file_location = .{ .offset = 0, .size = 0 },
-        .vaddr = Section.Index.text.vaddr(elf) + offset + size,
+        .vaddr = Section.Index.text.vaddr(elf) + base + offset + size,
         .size = 0,
         .compression = .none,
         .node = ni,

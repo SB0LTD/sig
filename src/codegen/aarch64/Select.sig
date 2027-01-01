@@ -16650,7 +16650,14 @@ pub const CallAbiIterator = struct {
             .opt_type => |child_type| if (ty.optionalReprIsPayload(zcu))
                 continue :type_key ip.indexToKey(child_type)
             else switch (ZigType.fromInterned(child_type).abiSize(zcu)) {
-                0 => continue :type_key .{ .simple_type = .bool },
+                // Only the flag, but as long as the alignment of the payload.
+                0 => switch (wip_vi.size(isel)) {
+                    0 => unreachable,
+                    1 => continue :type_key .{ .simple_type = .bool },
+                    2...8 => it.integer(isel, wip_vi),
+                    9...16 => |size| it.integers(isel, wip_vi, .{ 8, size - 8 }),
+                    else => it.indirect(isel, wip_vi),
+                },
                 // The has-value flag byte sits at offset `child_size`. It can be read as
                 // its own register part only when that offset lands on an 8-byte register
                 // boundary (i.e. `child_size` is a multiple of 8): then the value splits
