@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name inline_call
 --dep module -Mroot=root0.zig
 -Mmodule=mod0.zig

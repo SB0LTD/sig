@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.addWriteFiles().add("compiler_rt.sig", ""),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64 }),
         }),
-        .zig_lib_dir = b.path("lib"),
+        .sig_lib_dir = b.path("lib"),
     });
     compiler_rt_lib.bundle_compiler_rt = true;
 
@@ -177,7 +177,7 @@ pub fn build(b: *std.Build) void {
                 .name = std.fs.path.stem(path),
                 .filters = test_filters,
                 .root_module = test_mod,
-                .zig_lib_dir = b.path("lib"),
+                .sig_lib_dir = b.path("lib"),
             });
             test_exe.step.name = b.fmt("{s} {s}", .{ test_exe.step.name, cpu });
             if (!target.result.cpu.has(.x86, .sse2)) {

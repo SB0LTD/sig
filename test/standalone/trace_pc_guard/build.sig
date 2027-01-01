@@ -3,7 +3,7 @@ const std = @import("std");
 /// `-fsanitize-coverage-trace-pc-guard` for Sig code: the program is its own library.
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const target = b.standardTargetOptions(.{});
     switch (target.result.ofmt) {

@@ -43,13 +43,6 @@
         .backend = .selfhosted,
     },
 
-    .{
-        .cpu = .{ .hexagon = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .none = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
 
     .{
         .cpu = .{ .loongarch32 = .{} },
@@ -106,25 +99,11 @@
         .cache_mode = .whole,
         .backend = .selfhosted,
     },
-    .{
-        .cpu = .{ .mips64 = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .n32 = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
 
     .{
         .cpu = .{ .mips64el = .{} },
         .os = .{ .linux = .{} },
         .abi = .{ .none = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
-    .{
-        .cpu = .{ .mips64el = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .n32 = .{} },
         .cache_mode = .whole,
         .backend = .selfhosted,
     },
@@ -136,25 +115,11 @@
         .cache_mode = .whole,
         .backend = .selfhosted,
     },
-    .{
-        .cpu = .{ .mips64r6 = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .n32 = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
 
     .{
         .cpu = .{ .mips64r6el = .{} },
         .os = .{ .linux = .{} },
         .abi = .{ .none = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
-    .{
-        .cpu = .{ .mips64r6el = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .n32 = .{} },
         .cache_mode = .whole,
         .backend = .selfhosted,
     },
@@ -267,13 +232,6 @@
         .cpu = .{ .x86_64 = .{} },
         .os = .{ .linux = .{} },
         .abi = .{ .none = .{} },
-        .cache_mode = .whole,
-        .backend = .selfhosted,
-    },
-    .{
-        .cpu = .{ .x86_64 = .{} },
-        .os = .{ .linux = .{} },
-        .abi = .{ .x32 = .{} },
         .cache_mode = .whole,
         .backend = .selfhosted,
     },

@@ -479,7 +479,6 @@ threadlocal var panic_stage: usize = 0;
 /// default panic handler, we will use a simpler implementation.
 const use_trap_panic = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
-    .stage2_loongarch => builtin.cpu.arch == .loongarch32,
     .stage2_bpf,
     .stage2_spirv,
     => true,

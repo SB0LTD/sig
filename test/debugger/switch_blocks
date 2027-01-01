@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name switch_blocks
 -Mroot=switch_blocks.zig
 #}

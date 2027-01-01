@@ -80,10 +80,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
 pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*const Air.Legalize.Features {
     const zcu = pt.zcu;
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
-    if (zcu.comp.config.legalize_all) {
-        // 32-bit LoongArch computes floats in the library, whatever else is asked for.
-        if (target.cpu.arch != .loongarch32) return &Air.Legalize.all_features_own;
-    }
+    if (zcu.comp.config.legalize_all) return &Air.Legalize.all_features_own;
     switch (std.sig.compilerBackend(target)) {
         else => unreachable,
         // No code is generated, see `Config.resolve`.

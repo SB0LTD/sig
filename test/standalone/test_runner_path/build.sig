@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .root_source_file = b.path("test.sig"),
         }),
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
     test_exe.test_runner = .{
         .path = b.path("test_runner.sig"),

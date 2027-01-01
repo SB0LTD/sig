@@ -19423,7 +19423,7 @@ fn createFileMap(
             .WRITE = protection.write,
             .EXEC = protection.execute,
         };
-        const flags: posix.MAP = switch (native_os) {
+        var flags: posix.MAP = switch (native_os) {
             .linux => .{
                 .TYPE = .SHARED_VALIDATE,
                 .POPULATE = populate,
@@ -19466,7 +19466,14 @@ fn createFileMap(
                 .TXTBSY => return error.FileBusy,
                 .OVERFLOW => return error.Unseekable,
                 .BADF => return errnoBug(err), // Always a race condition.
-                .INVAL => return errnoBug(err), // Invalid parameters to mmap()
+                .INVAL => {
+                    // Kernels before 4.15 and some emulators do not know MAP.SHARED_VALIDATE.
+                    if (native_os == .linux and flags.TYPE == .SHARED_VALIDATE) {
+                        flags.TYPE = .SHARED;
+                        continue;
+                    }
+                    return errnoBug(err); // Invalid parameters to mmap()
+                },
                 .OPNOTSUPP => return errnoBug(err), // Bad flags with MAP.SHARED_VALIDATE on Linux.
                 else => return posix.unexpectedErrno(err),
             }

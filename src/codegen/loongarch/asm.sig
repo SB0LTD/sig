@@ -1,4 +1,4 @@
-//! The text of inline assembly for LoongArch, 64 bits, as machine code. Instructions are those of
+//! The text of inline assembly for LoongArch, 64 bits and 32, as machine code. Instructions are those of
 //! zpm's `loongarch64_asm.sig` and, for the others without operands that need a linker, those of
 //! encoding.sig, under the names of the reference manual; with the assembler's usual short names
 //! for some of them, local labels, and symbols as operands. No vectors.
@@ -114,8 +114,15 @@ pub const Code = struct {
     }
 };
 
-pub fn assemble(gpa: Allocator, text: []const u8, operands: []const Operand) Error!Code {
-    var p: Text = .{ .gpa = gpa, .operands = operands };
+pub const Options = struct {
+    /// Registers of 32 bits: instructions for 64 are refused.
+    la32: bool = false,
+    /// Without the feature 32s, which only processors of 32 bits may lack.
+    reduced: bool = false,
+};
+
+pub fn assemble(gpa: Allocator, text: []const u8, operands: []const Operand, options: Options) Error!Code {
+    var p: Text = .{ .gpa = gpa, .operands = operands, .is = options };
     defer p.items.deinit(gpa);
     defer p.labels.deinit(gpa);
     // The names first: whether one is here decides what a jump to it is.
@@ -154,7 +161,7 @@ const Item = struct {
     fix: ?struct { kind: Kind, ref: Ref } = null,
     /// A jump inside the text.
     to: ?Place = null,
-    /// pcaddu12i and the addi.d after it: the address of a label.
+    /// pcaddu12i and the addition after it: the address of a label.
     near: ?struct { place: Place, half: enum { hi, lo } } = null,
 };
 const Label = struct { name: []const u8, item: u32, at: u32 = 0 };
@@ -162,6 +169,7 @@ const Label = struct { name: []const u8, item: u32, at: u32 = 0 };
 const Text = struct {
     gpa: Allocator,
     operands: []const Operand,
+    is: Options,
     items: std.ArrayList(Item) = .empty,
     /// First the names of the first round, then all labels of the second as they come.
     labels: std.ArrayList(Label) = .empty,
@@ -258,6 +266,12 @@ const Text = struct {
         _ = as.encode(m) catch return no("operands of", @tagName(m.op));
         try p.add(.{ .m = m });
     }
+    /// One that is not in the text: with 32 bits it does the same to a register of these.
+    fn made(p: *Text, m0: M) Error!M {
+        var m = m0;
+        if (p.is.la32) m.op = as.narrow(m.op) orelse return no("with registers of 32 bits there is no", @tagName(m.op));
+        return m;
+    }
     /// An instruction with part of an address in it.
     fn half(p: *Text, m: M, kind: Kind, ref: Ref) Error!void {
         if (ref.here != null) return no("part of the address of a label in", @tagName(m.op));
@@ -284,19 +298,22 @@ const Text = struct {
         if (ref.here) |x| {
             if (ref.off != 0 or how == .thread or how == .thread_table) return no("the address of", "a label");
             try p.add(.{ .m = .{ .op = .pcaddu12i, .d = d }, .near = .{ .place = x, .half = .hi } });
-            return p.add(.{ .m = .{ .op = .addi_d, .d = d, .a = d }, .near = .{ .place = x, .half = .lo } });
+            return p.add(.{ .m = try p.made(.{ .op = .addi_d, .d = d, .a = d }), .near = .{ .place = x, .half = .lo } });
         }
         if ((how == .table or how == .thread_table) and ref.off != 0) return no("an offset in", "la");
-        try p.half(.{ .op = if (how == .thread) .lu12i_w else .pcalau12i, .d = d }, switch (how) {
+        // Three instructions where the one for pages is missing: the lowest 12 bits are its own.
+        const pages = how != .thread and p.is.reduced;
+        try p.half(.{ .op = if (how == .thread) .lu12i_w else if (pages) .pcaddu12i else .pcalau12i, .d = d }, switch (how) {
             .page => .pc_hi,
             .table => .got_hi,
             .thread => .le_hi,
             .thread_table => .ie_hi,
         }, ref);
+        if (pages) for ([_]as.Op{ .srli_w, .slli_w }) |op| try p.inst(.{ .op = op, .d = d, .a = d, .imm = 12 });
         try p.half(.{ .op = switch (how) {
-            .page => .addi_d,
+            .page => if (p.is.la32) .addi_w else .addi_d,
             .thread => .ori,
-            else => .ld_d,
+            else => if (p.is.la32) .ld_w else .ld_d,
         }, .d = d, .a = d }, switch (how) {
             .page => .pc_lo,
             .table => .got_lo,
@@ -328,6 +345,8 @@ const Text = struct {
             if (std.mem.count(u8, name, "_") != @intFromBool(db)) return no("instruction", name);
             break :op op;
         };
+        if (p.is.la32 and as.narrow(op) != op) return no("with registers of 32 bits there is no", name);
+        if (p.is.reduced and !as.inReduced(op) and as.info(op).x == .i and op != .beqz and op != .bnez) return no("only with the feature 32s there is", name);
         const args: Args = .{ .a = a, .name = name };
         const float = as.info(op).x != .i;
         const first: Bank = if (float) .float else .general;
@@ -344,12 +363,12 @@ const Text = struct {
             .r1 => {
                 try args.count(2);
                 m.d = try args.reg(0, switch (op) {
-                    .movfr2gr_s, .movfr2gr_d, .movfcc2gr => .general,
+                    .movfr2gr_s, .movfr2gr_d, .movfrh2gr_s, .movfcc2gr => .general,
                     .movgr2fcc => .flag,
                     else => first,
                 });
                 m.a = try args.reg(1, switch (op) {
-                    .movgr2fr_w, .movgr2fr_d, .movgr2fcc => .general,
+                    .movgr2fr_w, .movgr2fr_d, .movgr2frh_w, .movgr2fcc => .general,
                     .movfcc2gr => .flag,
                     else => first,
                 });
@@ -403,13 +422,13 @@ const Text = struct {
                 }
                 m.imm = try args.imm(2);
             },
-            .bits => {
+            .bits, .bits5 => |f| {
                 try args.count(4);
                 m.d = try args.reg(0, .general);
                 m.a = try args.reg(1, .general);
                 const msb = try args.imm(2);
                 const lsb = try args.imm(3);
-                if (lsb < 0 or msb < lsb or msb > 63) return no("operands of", name);
+                if (lsb < 0 or msb < lsb or msb > @as(i64, if (f == .bits) 63 else 31)) return no("operands of", name);
                 m.imm = lsb | (msb << 6);
             },
             .u20 => {
@@ -462,6 +481,12 @@ const Text = struct {
             .j21 => {
                 try args.count(2);
                 m.a = try args.reg(0, if (op == .bceqz or op == .bcnez) .flag else .general);
+                // The same with the register that is zero, only not as far.
+                if (p.is.reduced and m.a < vec) switch (op) {
+                    .beqz => m.op = .beq,
+                    .bnez => m.op = .bne,
+                    else => {},
+                };
                 return p.jump(m, try args.sym(1));
             },
             .j26 => {
@@ -481,10 +506,11 @@ const Text = struct {
             "fscaleb.", "ftint",     "ibar",       "idle",      "iocsr",    "rdtime",    "revb.4h", "revh.",
             "sc.q",     "screl.",    "llacq.",     "mulw.",     "addu12i.", "addu16i.d", "tlb",     "rotr.",
             "rotri.",   "ldgt.",     "ldle.",      "stgt.",     "stle.",    "fldgt.",    "fldle.",  "fstgt.",
-            "fstle.",   "movfrh2gr", "movgr2frh.", "bstrins.w", "bstrpick.w",
+            "fstle.",
         }) |x| {
             if (std.ascii.startsWithIgnoreCase(name, x)) break;
         } else return no("instruction", name);
+        if (p.is.la32 and !p.fitsSmall(name)) return no("with registers of 32 bits there is no", name);
         var old: Assemble = .{ .source = "" };
         defer old.deinit(p.gpa);
         for (p.operands) |o| switch (o.is) {
@@ -494,6 +520,17 @@ const Text = struct {
         };
         const w = (old.parseLine(whole) catch return no("instruction", whole)) orelse return no("instruction", whole);
         try p.add(.{ .size = 4, .data = w.word });
+    }
+
+    /// Whether a processor of 32 bits has one of `other`.
+    fn fitsSmall(p: *const Text, name: []const u8) bool {
+        // With 32s only.
+        for ([_][]const u8{ "clo.w", "cto.w", "cpucfg" }) |x| if (std.ascii.eqlIgnoreCase(name, x)) return !p.is.reduced;
+        for ([_][]const u8{ "fldgt.", "fldle.", "fstgt.", "fstle.", "tlbclr", "tlbflush" }) |x| if (std.ascii.startsWithIgnoreCase(name, x)) return false;
+        // To an integer of 64 bits.
+        if (std.ascii.startsWithIgnoreCase(name, "ftint") and std.ascii.findIgnoreCase(name, ".l.") != null) return false;
+        for ([_][]const u8{ "f", "ibar", "idle", "rdtimel.", "rdtimeh.", "tlb" }) |x| if (std.ascii.startsWithIgnoreCase(name, x)) return true;
+        return false;
     }
 
     /// Instructions neither table has under its name in the manual.
@@ -513,6 +550,9 @@ const Text = struct {
             code_two,
             code_off,
             alone,
+            /// d; j
+            one,
+            one_from,
         };
         const shape: Shape, const word: u32 = for ([_]struct { []const u8, Shape, u32 }{
             .{ "bitrev.4b", .two, 0x00004800 },       .{ "bitrev.8b", .two, 0x00004c00 },
@@ -524,17 +564,25 @@ const Text = struct {
             .{ "stptr.d", .ptr, 0x27000000 },         .{ "preld", .code_off, 0x2ac00000 },
             .{ "cacop", .code_off, 0x06000000 },      .{ "preldx", .code_two, 0x382c0000 },
             .{ "invtlb", .code_two, 0x06498000 },     .{ "ertn", .alone, 0x06483800 },
+            .{ "rdcntvl.w", .one, 0x00006000 },       .{ "rdcntvh.w", .one, 0x00006400 },
+            .{ "rdcntid.w", .one_from, 0x00006000 },
         }) |x| {
             if (std.mem.eql(u8, name, x[0])) break .{ x[1], x[2] };
         } else return false;
+        if (p.is.la32) for ([_][]const u8{ "bitrev.8b", "bitrev.d", "ldptr.w", "ldptr.d", "stptr.w", "stptr.d", "preldx" }) |x|
+            if (std.mem.eql(u8, name, x)) return no("with registers of 32 bits there is no", name);
+        if (p.is.reduced and std.mem.startsWith(u8, name, "bitrev.")) return no("only with the feature 32s there is", name);
         try args.count(switch (shape) {
             .alone => 0,
+            .one, .one_from => 1,
             .two, .csr, .from_fcsr, .to_fcsr => 2,
             else => 3,
         });
         const g = Bank.general;
         try p.add(.{ .data = word | switch (shape) {
             .alone => @as(u32, 0),
+            .one => try args.reg(0, g),
+            .one_from => @as(u32, try args.reg(0, g)) << 5,
             .two => try args.reg(0, g) | (@as(u32, try args.reg(1, g)) << 5),
             .csr => try args.reg(0, g) | (try args.small(1, 1 << 14) << 10),
             .csr_from => blk: {
@@ -589,6 +637,8 @@ const Text = struct {
             ret,
             call36,
             tail36,
+            call30,
+            tail30,
         };
         const op = std.meta.stringToEnum(Short, name) orelse return false;
         const g = Bank.general;
@@ -605,12 +655,13 @@ const Text = struct {
                 try args.count(2);
                 const d = try args.reg(0, g);
                 var x = try args.imm(1);
+                if (op == .@"li.d" and p.is.la32) return no("with registers of 32 bits there is no", name);
                 if (op == .@"li.w") {
                     if (x < -0x8000_0000 or x > 0xffff_ffff) return no("operands of", name);
                     x = opt.ir.signExtend(x, 32);
                 }
                 var buf: [as.li_max]M = undefined;
-                for (as.li(d, x, &buf)) |m| try p.inst(m);
+                for (as.li(d, x, &buf)) |m| try p.inst(try p.made(m));
             },
             .la, .@"la.global", .@"la.got", .@"la.local", .@"la.pcrel", .@"la.tls.le", .@"la.tls.ie" => {
                 try args.count(2);
@@ -648,11 +699,17 @@ const Text = struct {
                 try args.count(0);
                 try p.inst(.{ .op = .jirl, .a = as.ra });
             },
-            .call36 => {
+            // pcaddu12i and jirl for the assembler; one instruction goes as far as we place code.
+            .call30, .tail30 => {
+                if (!p.is.la32) return no("only with registers of 32 bits there is", name);
+                try args.count(if (op == .call30) 1 else 2);
+                if (op == .tail30) _ = try args.reg(0, g);
+                try p.jump(.{ .op = if (op == .call30) .bl else .b }, try args.sym(a.len - 1));
+            },
+            .call36, .tail36 => if (p.is.la32) return no("with registers of 32 bits there is no", name) else if (op == .call36) {
                 try args.count(1);
                 try p.far(as.ra, as.ra, try args.sym(0));
-            },
-            .tail36 => {
+            } else {
                 try args.count(2);
                 try p.far(as.zero, try args.reg(0, g), try args.sym(1));
             },
@@ -907,8 +964,11 @@ const Input = struct {
 };
 
 fn expectWords(text: []const u8, operands: []const Operand, want: []const u32, fixes: []const Fix) !void {
+    return expectWordsFor(.{}, text, operands, want, fixes);
+}
+fn expectWordsFor(options: Options, text: []const u8, operands: []const Operand, want: []const u32, fixes: []const Fix) !void {
     const gpa = std.testing.allocator;
-    var c = assemble(gpa, text, operands) catch |e| {
+    var c = assemble(gpa, text, operands, options) catch |e| {
         if (e == error.Unsupported) std.debug.print("{s}\n", .{why});
         return e;
     };
@@ -976,5 +1036,42 @@ test "what is not known is refused" {
         "add_d $a0, $a1, $a2",     ".section .data",       "beqz $fa0, 1f\n1:",      "move $a0, %[none]",
         "sym $a0, $a1",            "li.w $a0",             ".balign 16",             "bl $a9",
         "amadd_db_d $a0, $a1, $a2", "ld.d $a0, $a1, %le_lo12(x)", "b.eqz $a0, 1f\n1:",
-    }) |text| try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}));
+    }) |text| try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, .{}));
+}
+test "registers of 32 bits" {
+    const x: Target = .{ .name = "_DYNAMIC" };
+    try expectWordsFor(.{ .la32 = true },
+        \\ la.local $a0, _DYNAMIC
+        \\ la.global $a0, _DYNAMIC
+        \\ call30 _DYNAMIC
+        \\ li.w $a0, 0x12345678
+        \\ bstrpick.w $a0, $a0, 15, 0
+        \\ movgr2frh.w $fa0, $a0
+        \\ movfrh2gr.s $a0, $fa1
+        \\ rdcntvl.w $a0
+        \\ beqz $a0, 1f
+        \\1:
+    , &.{}, &.{
+        0x1a000004, 0x02800084, 0x1a000004, 0x28800084, 0x54000000, 0x142468a4, 0x0399e084,
+        0x006f8084, 0x0114ac80, 0x0114bc24, 0x00006004, 0x40000480,
+    }, &.{
+        .{ .at = 0, .kind = .pc_hi, .target = x },  .{ .at = 4, .kind = .pc_lo, .target = x },
+        .{ .at = 8, .kind = .got_hi, .target = x }, .{ .at = 12, .kind = .got_lo, .target = x },
+        .{ .at = 16, .kind = .b26, .target = x },
+    });
+    try expectWordsFor(.{ .la32 = true, .reduced = true },
+        \\ la.local $a0, _DYNAMIC
+        \\ beqz $a0, 1f
+        \\1:
+    , &.{}, &.{ 0x1c000004, 0x0044b084, 0x0040b084, 0x02800084, 0x58000480 }, &.{
+        .{ .at = 0, .kind = .pc_hi, .target = x }, .{ .at = 12, .kind = .pc_lo, .target = x },
+    });
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "add.d $a0, $a1, $a2",          "ld.d $a0, $a1, 0",            "li.d $a0, 5",       "call36 foo",
+        "amadd_db.w $a0, $a1, $a2",     "ldx.w $a0, $a1, $a2",         "ldptr.w $a0, $a1, 0", "rdtime.d $a0, $a1",
+        "ftintrne.l.d $fa0, $fa1",      "bstrpick.w $a0, $a0, 32, 0",  "pcaddu18i $a0, 0",
+    }) |text| try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, .{ .la32 = true }));
+    for ([_][]const u8{ "ext.w.b $a0, $a0", "maskeqz $a0, $a0, $a1", "pcalau12i $a0, 0", "cpucfg $a0, $a1", "clo.w $a0, $a1", "bitrev.w $a0, $a1" }) |text|
+        try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, .{ .la32 = true, .reduced = true }));
 }

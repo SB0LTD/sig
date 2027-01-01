@@ -784,7 +784,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (knownOption(name)) |ident| {
             // Workaround the fact that in 'Options.td'  -Ofast is listed as 'joined'
             if (std.mem.eql(u8, name, "Ofast")) element.syntax = .flag;
-            element.ze = std.meta.stringToEnum(ClangCliParam.sigEquivalent, ident) orelse fatal("unknown known option: {s}", .{ident});
+            element.ze = std.meta.stringToEnum(ClangCliParam.ZigEquivalent, ident) orelse fatal("unknown known option: {s}", .{ident});
         } else if (pd1 and !pd2 and !pslash and syntax == .flag) {
             if ((std.mem.startsWith(u8, name, "mno-") and
                 llvm_to_zig_cpu_features.contains(name["mno-".len..])) or

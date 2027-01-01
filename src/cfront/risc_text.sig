@@ -327,12 +327,12 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const f = l.f;
     try soft.run(l);
     if (m.arch == .loongarch64) {
-        try opt.loongarch64.select(f, s);
         var conf: opt.loongarch64.Config = .{ .in_order = m.in_order, .frame = soft.keepsFrame(l), .varargs = l.va.on, .probe = m.o.probe };
         conf.f = m.loong.f and !m.o.soft;
         conf.d = m.loong.d and conf.f and !m.o.soft_double;
         // Nobody has asked for them back.
         if (m.abi == .lp64) conf.saved_sse = 0;
+        try opt.loongarch64.select(f, s, conf);
         return body(Loong, l, s, conf);
     }
     const rv32 = m.arch == .riscv32;

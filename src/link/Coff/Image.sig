@@ -277,7 +277,8 @@ pub fn finish(
             .all => .all,
         },
         .force_unresolved = options.allow_shlib_undefined orelse false,
-        .dwarf = comp.config.debug_format == .dwarf,
+        // That of C compiled with `-gdwarf`: nothing else brings such sections along.
+        .dwarf = comp.config.debug_format != .strip,
         .no_default_libs = is_efi or !comp.config.link_libc,
         .include = comp.force_undefined_symbols.keys(),
         .merges = if (is_efi) &.{.{ ".rdata", ".data" }} else &.{},

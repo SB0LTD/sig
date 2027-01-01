@@ -60,6 +60,20 @@ pub const Vars = struct {
             if (args and varargs) try d.genVarArgsDebugInfo();
         }
     }
+
+    /// The same for Windows.
+    pub fn describeCodeView(v: *const Vars, w: *link.File.CodeView.WipFunc) std.mem.Allocator.Error!void {
+        for ([_]bool{ true, false }) |args| for (v.list) |x| {
+            if (x.arg != args) continue;
+            const text = v.names[x.name.at..][0..x.name.len];
+            const name: ?[]const u8 = if (text.len == 0) null else text;
+            switch (x.at) {
+                .known => |value| try w.addConstant(name, value),
+                .place => |n| try w.addVariable(name, x.ty, .{ .memory = .{ .reg = v.reg, .offset = std.math.cast(i32, n) orelse continue } }),
+                .pointer => |n| try w.addVariable(name, x.ty, .{ .pointer = .{ .reg = v.reg, .offset = std.math.cast(i32, n) orelse continue } }),
+            }
+        };
+    }
 };
 
 /// From the optimizer's function `f` when its code is written, and `front.Build.vars`.

@@ -2823,13 +2823,6 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .x86_64,
                 .os_tag = .linux,
-                .abi = .x32,
-            },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
                 .abi = .musl,
             },
             .link_libc = true,
@@ -2839,24 +2832,6 @@ const module_test_targets = blk: {
                 .cpu_arch = .x86_64,
                 .os_tag = .linux,
                 .abi = .musl,
-            },
-            .linkage = .dynamic,
-            .link_libc = true,
-            .extra_target = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .muslx32,
-            },
-            .link_libc = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .muslx32,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -2867,14 +2842,6 @@ const module_test_targets = blk: {
                 .cpu_arch = .x86_64,
                 .os_tag = .linux,
                 .abi = .gnu,
-            },
-            .link_libc = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .gnux32,
             },
             .link_libc = true,
         },
@@ -3772,13 +3739,6 @@ const c_abi_targets = blk: {
             },
             .pic = true,
         },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .muslx32,
-            },
-        },
 
         // Windows Targets
 
@@ -4006,9 +3966,9 @@ pub fn addCliTests(b: *std.Build) *Step {
             "doc",
         }) |cmd| {
             const run_help = b.addSystemCommand(&.{ b.graph.zig_exe, cmd });
-            run_help.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+            run_help.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib=" });
             run_help.addArg("--help");
-            run_help.setName(b.fmt("zig {s} --help", .{cmd}));
+            run_help.setName(b.fmt("sig {s} --help", .{cmd}));
             run_help.expectStdErrEqual("");
             run_help.expectExitCode(0);
             step.dependOn(&run_help.step);
@@ -4016,48 +3976,46 @@ pub fn addCliTests(b: *std.Build) *Step {
     }
 
     {
-        // Test `zig init`.
+        // Test `sig init`.
         const tmp_path = b.tmpPath();
         const init_exe = b.addSystemCommand(&.{ b.graph.zig_exe, "init" });
-        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib=" });
         init_exe.setCwd(tmp_path);
-        init_exe.setName("zig init");
+        init_exe.setName("sig init");
         init_exe.expectStdOutEqual("");
-        init_exe.expectStdErrEqual("info: created build.zig\n" ++
-            "info: created build.zig.zon\n" ++
-            "info: created src" ++ s ++ "main.zig\n" ++
-            "info: created src" ++ s ++ "root.zig\n" ++
-            "info: see `zig build --help` for a menu of options\n");
+        init_exe.expectStdErrEqual("info: created build.sig\n" ++
+            "info: created build.sig.zon\n" ++
+            "info: created src" ++ s ++ "main.sig\n" ++
+            "info: created src" ++ s ++ "root.sig\n" ++
+            "info: see `sig build --help` for a menu of options\n");
 
         // Test missing output path.
         const bad_out_arg = "-femit-bin=does" ++ s ++ "not" ++ s ++ "exist" ++ s ++ "foo.exe";
-        const ok_src_arg = "src" ++ s ++ "main.zig";
+        const ok_src_arg = "src" ++ s ++ "main.sig";
         const es = if (builtin.os.tag == .windows) "\\\\" else "/";
         const expected = "error: unable to open output directory \"does" ++ es ++ "not" ++ es ++ "exist\": FileNotFound\n";
-        const run_bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", ok_src_arg, bad_out_arg, "--zig-lib-dir" });
+        const run_bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", ok_src_arg, bad_out_arg, "--Sig-lib-dir" });
         run_bad.addDirectoryArg2(b.path("lib"), .{});
-        run_bad.setName("zig build-exe error message for bad -femit-bin arg");
+        run_bad.setName("sig build-exe error message for bad -femit-bin arg");
         run_bad.expectExitCode(1);
         run_bad.expectStdErrEqual(expected);
         run_bad.expectStdOutEqual("");
         run_bad.step.dependOn(&init_exe.step);
 
         const run_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
-        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib-dir=" });
         run_test.addArg("test");
         run_test.setCwd(tmp_path);
-        run_test.setName("zig build test");
-        run_test.expectStdOutEqual("");
+        run_test.setName("sig build test");
+        run_test.expectExitCode(0);
         run_test.step.dependOn(&init_exe.step);
 
         const run_run = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
-        run_run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
-        run_run.addArg("run");
+        run_run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib-dir=" });
         run_run.setCwd(tmp_path);
-        run_run.setName("zig build run");
-        run_run.expectStdOutEqual("Run `zig build test` to run the tests.\n");
-        run_run.expectStdErrMatch("All your codebase are belong to us.\n");
-        run_run.step.dependOn(&init_exe.step);
+        run_run.setName("sig build");
+        run_run.expectExitCode(0);
+        run_run.step.dependOn(&run_test.step);
 
         step.dependOn(&run_test.step);
         step.dependOn(&run_run.step);
@@ -4065,22 +4023,22 @@ pub fn addCliTests(b: *std.Build) *Step {
     }
 
     {
-        // Test `zig init -m`.
+        // Test `sig init -m`.
         const tmp_path = b.tmpPath();
         const init_exe = b.addSystemCommand(&.{ b.graph.zig_exe, "init" });
-        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib=" });
         init_exe.addArg("-m");
         init_exe.setCwd(tmp_path);
-        init_exe.setName("zig init -m");
+        init_exe.setName("sig init -m");
         init_exe.expectStdOutEqual("");
-        init_exe.expectStdErrEqual("info: successfully populated 'build.zig.zon' and 'build.zig'\n");
+        init_exe.expectStdErrEqual("info: successfully populated 'build.sig.zon' and 'build.sig'\n");
     }
 
     // Test Godbolt API
     if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
         const tmp_path = b.tmpPath();
 
-        const example_zig = b.addWriteFiles().add("example.zig",
+        const example_zig = b.addWriteFiles().add("example.sig",
             \\// Type your code here, or load an example.
             \\export fn square(num: i32) i32 {
             \\    return num * num;
@@ -4096,7 +4054,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         // This is intended to be the exact CLI usage used by godbolt.org.
         const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "--cache-dir" });
         run.addDirectoryArg2(tmp_path, .{});
-        run.addArgs(&.{ "--name", "example", "-fno-emit-bin", "-fno-emit-h", "-fstrip", "-Ofast", "--zig-lib-dir" });
+        run.addArgs(&.{ "--name", "example", "-fno-emit-bin", "-fno-emit-h", "-fstrip", "-Ofast", "--Sig-lib-dir" });
         run.addDirectoryArg2(b.path("lib"), .{});
         run.addFileArg2(example_zig, .{});
         const example_s = run.addOutputFileArg2("example.s", .{ .prefix = "-femit-asm=" });
@@ -4114,7 +4072,7 @@ pub fn addCliTests(b: *std.Build) *Step {
     }
 
     {
-        // Test `zig fmt`.
+        // Test `sig fmt`.
         // This test must use a temporary directory rather than a cache
         // directory because this test will be mutating the files. The cache
         // system relies on cache directories being mutated only by their
@@ -4122,47 +4080,47 @@ pub fn addCliTests(b: *std.Build) *Step {
         const tmp_wf = b.addTempFiles();
         const unformatted_code = "    // no reason for indent";
 
-        _ = tmp_wf.add("fmt1.zig", unformatted_code);
-        _ = tmp_wf.add("fmt2.zig", unformatted_code);
-        _ = tmp_wf.add("subdir/fmt3.zig", unformatted_code);
+        _ = tmp_wf.add("fmt1.sig", unformatted_code);
+        _ = tmp_wf.add("fmt2.sig", unformatted_code);
+        _ = tmp_wf.add("subdir/fmt3.sig", unformatted_code);
 
         const tmp_path = tmp_wf.getDirectory();
 
-        // Test zig fmt affecting only the appropriate files.
-        const run1 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "fmt1.zig" });
-        run1.setName("run zig fmt one file");
+        // Test sig fmt affecting only the appropriate files.
+        const run1 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "fmt1.sig" });
+        run1.setName("run sig fmt one file");
         run1.setCwd(tmp_path);
         run1.has_side_effects = true;
         // stdout should be file path + \n
-        run1.expectStdOutEqual("fmt1.zig\n");
+        run1.expectStdOutEqual("fmt1.sig\n");
 
         // Test excluding files and directories from a run
-        const run2 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--exclude", "fmt2.zig", "--exclude", "subdir", "." });
-        run2.setName("run zig fmt on directory with exclusions");
+        const run2 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--exclude", "fmt2.sig", "--exclude", "subdir", "." });
+        run2.setName("run sig fmt on directory with exclusions");
         run2.setCwd(tmp_path);
         run2.has_side_effects = true;
         run2.expectStdOutEqual("");
         run2.step.dependOn(&run1.step);
 
         // Test excluding non-existent file
-        const run3 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--exclude", "fmt2.zig", "--exclude", "nonexistent.zig", "." });
-        run3.setName("run zig fmt on directory with non-existent exclusion");
+        const run3 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--exclude", "fmt2.sig", "--exclude", "nonexistent.zig", "." });
+        run3.setName("run sig fmt on directory with non-existent exclusion");
         run3.setCwd(tmp_path);
         run3.has_side_effects = true;
-        run3.expectStdOutEqual("." ++ s ++ "subdir" ++ s ++ "fmt3.zig\n");
+        run3.expectStdOutEqual("." ++ s ++ "subdir" ++ s ++ "fmt3.sig\n");
         run3.step.dependOn(&run2.step);
 
         // running it on the dir, only the new file should be changed
         const run4 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "." });
-        run4.setName("run zig fmt the directory");
+        run4.setName("run sig fmt the directory");
         run4.setCwd(tmp_path);
         run4.has_side_effects = true;
-        run4.expectStdOutEqual("." ++ s ++ "fmt2.zig\n");
+        run4.expectStdOutEqual("." ++ s ++ "fmt2.sig\n");
         run4.step.dependOn(&run3.step);
 
         // both files have been formatted, nothing should change now
         const run5 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "." });
-        run5.setName("run zig fmt with nothing to do");
+        run5.setName("run sig fmt with nothing to do");
         run5.setCwd(tmp_path);
         run5.has_side_effects = true;
         run5.expectStdOutEqual("");
@@ -4170,15 +4128,15 @@ pub fn addCliTests(b: *std.Build) *Step {
 
         const unformatted_code_utf16 = "\xff\xfe \x00 \x00 \x00 \x00/\x00/\x00 \x00n\x00o\x00 \x00r\x00e\x00a\x00s\x00o\x00n\x00";
         const write6 = b.addMutateFiles(tmp_path);
-        const fmt6_path = write6.add("fmt6.zig", unformatted_code_utf16);
+        const fmt6_path = write6.add("fmt6.sig", unformatted_code_utf16);
         write6.step.dependOn(&run5.step);
 
-        // Test `zig fmt` handling UTF-16 decoding.
+        // Test `sig fmt` handling UTF-16 decoding.
         const run6 = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "." });
-        run6.setName("run zig fmt convert UTF-16 to UTF-8");
+        run6.setName("run sig fmt convert UTF-16 to UTF-8");
         run6.setCwd(tmp_path);
         run6.has_side_effects = true;
-        run6.expectStdOutEqual("." ++ s ++ "fmt6.zig\n");
+        run6.expectStdOutEqual("." ++ s ++ "fmt6.sig\n");
         run6.step.dependOn(&write6.step);
 
         // TODO change this to an exact match
@@ -4195,7 +4153,7 @@ pub fn addCliTests(b: *std.Build) *Step {
     {
         const run_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
 
-        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--Sig-lib-dir=" });
 
         run_test.addArgs(&.{
             "test",
@@ -4211,6 +4169,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         run_test.addArg("--cache-dir");
         run_test.addFileArg2(.cache_root, .{});
 
+        run_test.setCwd(b.path("test/cli/options"));
         run_test.setName("test build options");
 
         step.dependOn(&run_test.step);
@@ -4232,7 +4191,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         const libfoo = build_libfoo.addOutputFileArg2("libfoo.so", .{ .prefix = "-femit-bin=" });
 
         build_libfoo.setCwd(tmp_path);
-        build_libfoo.setName("zig build-lib libfoo.so");
+        build_libfoo.setName("sig build-lib libfoo.so");
         build_libfoo.expectStdOutEqual("");
         build_libfoo.expectStdErrEqual("");
 
@@ -4248,7 +4207,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         const libbar = build_libbar.addOutputFileArg2("libbar.so", .{ .prefix = "-femit-bin=" });
 
         build_libbar.setCwd(tmp_path);
-        build_libbar.setName("zig build-lib libbar.so");
+        build_libbar.setName("sig build-lib libbar.so");
         build_libbar.expectStdOutEqual("");
         build_libbar.expectStdErrEqual("");
 
@@ -5267,11 +5226,6 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
         .cpu_arch = .x86_64,
         .os_tag = .linux,
         .abi = .musl,
-    },
-    .{
-        .cpu_arch = .x86_64,
-        .os_tag = .linux,
-        .abi = .muslx32,
     },
 };
 

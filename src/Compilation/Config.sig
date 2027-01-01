@@ -365,6 +365,9 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     // There is no compiler backend available for this target.
     if (options.emit_bin and options.have_zcu and backend == .other) return error.ZigLacksTargetSupport;
+    // Nor one for pointers of 32 bits on x86-64.
+    if (options.emit_bin and options.have_zcu and target.cpu.arch == .x86_64 and target.ptrBitWidth() == 32)
+        return error.ZigLacksTargetSupport;
 
     switch (options.output_mode) {
         .Exe => if (options.any_dyn_libs) {

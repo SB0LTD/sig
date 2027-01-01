@@ -41,7 +41,7 @@ fn add(
         }),
     });
     exe.root_module.addWin32ResourceFile(.{
-        .file = b.path("res/Sig.rc"),
+        .file = b.path("res/zig.rc"),
         .flags = &.{"/c65001"}, // UTF-8 code page
         .include_paths = &.{
             .{ .generated = .{ .index = generated_h_step.generated_directory } },

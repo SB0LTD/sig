@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name if_blocks
 -Mroot=if_blocks.zig
 #}

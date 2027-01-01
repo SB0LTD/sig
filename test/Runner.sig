@@ -353,7 +353,7 @@ pub const ProtocolError = error{
 pub fn runServer(runner: *Runner) ProtocolError!void {
     runner.server.serveStringMessage(
         .zig_version,
-        builtin.zig_version_string,
+        std.sig.version_string,
     ) catch |err| switch (err) {
         error.WriteFailed => return error.ServerWriteFailed,
     };
@@ -3968,10 +3968,10 @@ fn runClient(
             else => try client.in.discardAll(hdr.bytes_len),
             .zig_version => {
                 const actual_version = try client.in.take(hdr.bytes_len);
-                if (!std.mem.eql(u8, builtin.zig_version_string, actual_version)) {
+                if (!std.mem.eql(u8, std.sig.version_string, actual_version)) {
                     try stderr.print(
                         "error: Sig version mismatch compiler test runner vs compiler: {q} vs {q}\n",
-                        .{ builtin.zig_version_string, actual_version },
+                        .{ std.sig.version_string, actual_version },
                     );
                     try stderr.flush();
                     return false;

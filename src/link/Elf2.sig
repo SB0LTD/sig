@@ -10591,7 +10591,10 @@ fn mapInputSection(elf: *Elf, opts: struct {
         return error.StripSection;
     }
 
+    // `-r` keeps what is in its inputs, and the first object of every NetBSD program has the address
+    // of this section.
     if (!elf.base.comp.config.any_unwind_tables and
+        elf.ehdrType() != .REL and elf.base.comp.root_mod.resolved_target.result.os.tag != .netbsd and
         (opts.type == .PROGBITS or opts.type == std.elf.SHT.X86_64_UNWIND) and
         std.mem.eql(u8, opts.name, ".eh_frame"))
     {
@@ -11590,6 +11593,10 @@ fn loadObject(
                         section.shdr.type = .PROGBITS;
                     }
 
+                    // What `-r` writes for a section without contents (see `setSize`). A symbol can be in it.
+                    if (section.shdr.type == .NULL and section.shdr.flags.shf.ALLOC and std.mem.eql(u8, name, ".eh_frame"))
+                        section.shdr.type = .PROGBITS;
+
                     switch (section.shdr.type) {
                         .NULL,
                         .REL,
@@ -11901,6 +11908,7 @@ fn loadObject(
                                 .size = need_align.forward(opts.output_size),
                                 .alignment = need_align,
                                 .moved = true, // see assert at end of `Input.Section.flush`
+                                .enable_next_moved = shndx == elf.shndx.eh_frame, // see `fillFrameGap`
                             };
                             const isi: Input.Section.Index = @fromBackingInt(@intCast(
                                 elf.input_sections.items.len,
@@ -18594,6 +18602,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     while (try elf.idle()) {}
     // What `bpfImage` makes is another file anyway.
     if (elf.mf.compacts and (!bpf_image or elf.ehdrType() == .REL) and !avr_image) try elf.compact();
+    elf.endObjectRanges();
 
     try elf.addIslands();
 
@@ -20742,6 +20751,27 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
     try ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
 }
 
+/// Lets the ranges of code in an object end with their sections, not with the space kept for more:
+/// where the object is linked, other code follows the section at once.
+fn endObjectRanges(elf: *Elf) void {
+    if (elf.ehdrType() != .REL) return;
+    for (elf.debug_rnglists_compile_unit_relocs.items) |ri| {
+        const reloc = ri.ptr(elf);
+        if (reloc.bits.deleted) continue;
+        const end_ni = switch (reloc.target()) {
+            .node => |ni| ni,
+            else => continue,
+        };
+        if (elf.getNode(end_ni) != .zav_range_end) continue;
+        const shndx = elf.getNodeShndx(end_ni);
+        reloc.relaSection(elf).relaSetAddend(
+            elf,
+            reloc.rela_index.unwrap().?,
+            @min(elf.getNodeVAddr(end_ni), shndx.vaddr(elf) + shndx.size(elf)) +% reloc.addend.unsigned,
+        );
+    }
+}
+
 /// Takes the unused space out of a file that is not going to be updated. All sizes have to be known.
 fn compact(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
@@ -21473,6 +21503,33 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
     }
 }
 
+/// Zeros end the table of `.eh_frame`. So what is free behind the records of an input, before the next
+/// ones, becomes part of the last record: there zeros do nothing.
+fn fillFrameGap(elf: *Elf, section: *const Input.Section) void {
+    // `compact` leaves no gaps.
+    if (elf.mf.compacts or elf.ehdrType() == .REL or elf.shndx.eh_frame == .UNDEF) return;
+    if (elf.getNodeShndx(section.node) != elf.shndx.eh_frame) return;
+    const next_ni = section.node.next(&elf.mf).unwrap() orelse return;
+    if (elf.getNode(next_ni) == .eh_frame_footer) return;
+    const offset, _ = section.node.location(&elf.mf).resolve(&elf.mf);
+    const next_offset, _ = next_ni.location(&elf.mf).resolve(&elf.mf);
+    const table = elf.shndx.eh_frame.node(elf).fileLocation(&elf.mf, false);
+    const bytes = elf.mf.memory_map.memory[@intCast(table.offset)..][@intCast(offset)..@intCast(next_offset)];
+    var at: usize = 0;
+    while (at + 4 <= section.size) {
+        const len = std.mem.readInt(u32, bytes[at..][0..4], elf.targetEndian());
+        // The end of a table, or a record that is longer than any compiler makes it.
+        if (len == 0 or len == std.math.maxInt(u32)) return;
+        const end = @as(u64, at) + 4 + len;
+        if (end >= section.size) {
+            @memset(bytes[@intCast(section.size)..], 0);
+            std.mem.writeInt(u32, bytes[at..][0..4], @intCast(bytes.len - at - 4), elf.targetEndian());
+            return;
+        }
+        at = @intCast(end);
+    }
+}
+
 fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) link.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -21517,7 +21574,6 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) link.Error!void {
         .well_known_section,
         .custom_section,
         .merge_section,
-        .input_section,
         .compile_unit_range,
         .zav_range_end,
         .nav,
@@ -21527,6 +21583,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) link.Error!void {
         .debug_abbrev,
         .debug_addr,
         => {},
+        .input_section => |isi| elf.fillFrameGap(isi.ptr(elf)),
         .eh_frame_cie,
         .eh_frame_fde,
         .debug_frame_cie,

@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name optionals
 -Mroot=optionals.zig
 #}

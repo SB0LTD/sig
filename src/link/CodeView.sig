@@ -1148,7 +1148,7 @@ const Builder = struct {
         const zcu = b.zcu.?;
         const ip = &zcu.intern_pool;
         const decl = try b.declOf(nav_index) orelse return;
-        const name = ip.getNav(nav_index).fqn.toSlice(ip);
+        const name = ip.getNav(nav_index).name.toSlice(ip);
         const signature = try b.use(.fromInterned(zcu.funcInfo(func.index).ty));
 
         const start = b.symbols.items.len;
@@ -1363,7 +1363,7 @@ const Builder = struct {
             .id = try b.addId(cv.funcId, .{
                 0,
                 try b.use(.fromInterned(func.ty)),
-                ip.getNav(func.owner_nav).fqn.toSlice(ip),
+                ip.getNav(func.owner_nav).name.toSlice(ip),
             }),
             .file = decl.file,
             .line = decl.line,

@@ -58,7 +58,7 @@ pub fn enabled(mod: *const Module, func: *const InternPool.Key.Func, cc: std.lan
 pub fn supported(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
         .stage2_riscv64 => Zcu.have_optimizer and target.ofmt == .elf and target.ptrBitWidth() == 64,
-        .stage2_loongarch => @import("loongarch.sig").optimizes(target) and target.ofmt == .elf,
+        .stage2_loongarch => @import("loongarch.sig").optimizes(target) and target.ofmt == .elf and target.ptrBitWidth() == 64,
         .stage2_x86_64, .stage2_aarch64 => switch (target.ofmt) {
             .elf, .macho => target.ptrBitWidth() == 64,
             // lib/fuzzer.sig has only been made for the others.

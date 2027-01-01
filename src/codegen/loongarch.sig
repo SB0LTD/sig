@@ -10,10 +10,10 @@ test {
     if (Zcu.have_optimizer) _ = @import("loongarch/asm.sig");
 }
 
-/// In a compiler with the optimizer all code for 64 bits goes through it (loongarch/opt.sig). The
-/// rest of this file serves 32 bits and the bootstrap compiler.
+/// In a compiler with the optimizer all code goes through it (loongarch/opt.sig). The rest of this
+/// file serves the bootstrap compiler.
 pub fn optimizes(target: *const std.Target) bool {
-    return Zcu.have_optimizer and target.cpu.arch == .loongarch64;
+    return Zcu.have_optimizer and target.cpu.arch.isLoongarch();
 }
 
 pub fn legalizeFeatures(target: *const std.Target) ?*const Air.Legalize.Features {

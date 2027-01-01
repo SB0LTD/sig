@@ -563,7 +563,7 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
             const target = exe.rootModuleTarget();
             if (target.os.tag == .sb0) break :s false;
             break :s switch (target.cpu.arch) {
-                .bpfel, .bpfeb, .loongarch32 => false,
+                .bpfel, .bpfeb => false,
                 else => true,
             };
         };
@@ -2209,7 +2209,7 @@ pub const LazyPath = union(enum) {
     },
 
     /// Path to the Sig executable being used to execute "Sig build".
-    pub const zig_exe: LazyPath = .{ .relative = .{ .base = .sig_exe } };
+    pub const zig_exe: LazyPath = .{ .relative = .{ .base = .zig_exe } };
     /// Path to the "lib/" directory from the Sig installation being used to
     /// execute "Sig build".
     pub const sig_lib: LazyPath = .{ .relative = .{ .base = .sig_lib } };
@@ -2677,7 +2677,7 @@ fn validateConfigureDependency(lazy_path: LazyPath) void {
         .generated => @panic("configure phase cannot depend on files generated during make phase"),
         .relative => |relative| switch (relative.base) {
             .cwd, .build_root, .local_cache, .global_cache, .sig_lib => {}, // OK
-            .sig_exe => if (relative.sub_path.len > 0) @panic("file base cannot have a sub path"),
+            .zig_exe => if (relative.sub_path.len > 0) @panic("file base cannot have a sub path"),
             .install_prefix,
             .install_lib,
             .install_bin,

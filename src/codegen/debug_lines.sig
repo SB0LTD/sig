@@ -110,6 +110,18 @@ pub fn describe(lines: []const Line, d: *Dwarf2.WipFunc.Debug, func_index: Inter
     try d.advanceLineAndPc(0, unit * (end - at), true);
 }
 
+/// The same for Windows, where the caller has said where the prologue ends.
+pub fn describeCodeView(lines: []const Line, w: *link.File.CodeView.WipFunc, unit: u32) std.mem.Allocator.Error!void {
+    for (lines) |x| {
+        const at = @as(usize, unit) * x.at;
+        switch (x.what) {
+            .stmt => |to| try w.setLine(at, to.line, to.column, true),
+            .enter => |callee| try w.enterInlineFunc(at, callee),
+            .leave => try w.leaveInlineFunc(at),
+        }
+    }
+}
+
 test Marks {
     const Place = struct { line: u32, column: u32, scope: u32 = 0 };
     const Scope = struct { parent: u32, loc: u32, func: u32 };

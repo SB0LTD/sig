@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
             const file_path = try Dir.path.join(pp_arena, &.{ mingw_libcommon_path, entry.path });
 
             const by_c = pp: {
-                const target_triple = try target.sigTriple(pp_arena);
+                const target_triple = try target.zigTriple(pp_arena);
                 const result = std.process.run(pp_arena, io, .{
                     .argv = &.{
                         compiler,

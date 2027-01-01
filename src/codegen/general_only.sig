@@ -83,7 +83,7 @@ test needed {
         try t.expect(!needed(&query(arch, .none)));
     }
     for ([_]std.Target.Cpu.Arch{ .powerpc, .sparc, .m68k }) |arch| try t.expect(needed(&query(arch, .sf)));
-    for ([_]std.Target.Cpu.Arch{ .riscv64, .riscv32, .loongarch64 }) |arch| {
+    for ([_]std.Target.Cpu.Arch{ .riscv64, .riscv32, .loongarch64, .loongarch32 }) |arch| {
         try t.expectEqual(0, passed(&query(arch, .sf)));
         try t.expectEqual(8, passed(&query(arch, .none)));
         try t.expectEqual(4, passed(&query(arch, .f32)));

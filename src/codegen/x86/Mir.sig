@@ -122,8 +122,13 @@ pub fn emit(
             try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
             try debug_lines.describe(mir.lines, d, func_index, 1, mir.code.len, if (mir.frame) |f| f.body else 0);
         },
+        .code_view => |view| {
+            if (mir.frame) |f| view.setPrologueEnd(f.body);
+            try mir.vars.describeCodeView(view);
+            try debug_lines.describeCodeView(mir.lines, view, 1);
+        },
         // No linker for this processor asks for the older tables.
-        .dwarf, .code_view, .none => {},
+        .dwarf, .none => {},
     }
 }
 

@@ -55,7 +55,7 @@ fn addOne(
         .name = name,
         .root_module = mod,
         .linkage = link_mode,
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
     exe.use_new_linker = true;
     if (pie) exe.pie = true;

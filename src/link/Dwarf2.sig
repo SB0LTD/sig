@@ -1773,11 +1773,11 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = powerpc.r1, .off = 0 } },
                 },
-            } else if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) comptime .{
+            } else if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) .{
                 .code_alignment_factor = 1,
-                .data_alignment_factor = -8,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
                 .return_address_register = loongarch.ra,
-                .initial_instructions = &.{
+                .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = loongarch.sp, .off = 0 } },
                 },
             } else if (target.cpu.arch.isRiscv() and target.ofmt == .elf) .{
@@ -3064,7 +3064,7 @@ fn updateGlobalInner(
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
-        .loongarch64, .riscv64, .arm, .aarch64, .aarch64be,
+        .loongarch32, .loongarch64, .riscv64, .arm, .aarch64, .aarch64be,
         => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;

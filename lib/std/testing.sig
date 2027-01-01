@@ -31,7 +31,6 @@ pub var log_level = std.log.Level.warn;
 // Disable printing in tests for simple backends.
 pub const backend_can_print = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag != .sb0,
-    .stage2_loongarch => builtin.cpu.arch != .loongarch32,
     .stage2_bpf,
     .stage2_spirv,
     => false,

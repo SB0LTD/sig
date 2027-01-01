@@ -34,6 +34,8 @@ const std_test_switches = [_][]const u8{
     "skip-darwin",
     "skip-linux",
     "skip-libc",
+    "skip-wasm",
+    "skip-cbe",
     "link-snapshot-update",
 };
 
@@ -107,6 +109,11 @@ fn runStdBuildTests(step: *sig_build.Step_Context) sig_build.SigError!void {
                 try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "-D" ++ option ++ "={s}", .{filter}) catch
                     return error.BufferTooSmall);
             }
+        }
+    }
+    inline for (.{ "gdb", "lldb" }) |option| {
+        if (ctx.option([]const u8, option, "See build_tests.sig")) |path| {
+            try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "-D" ++ option ++ "={s}", .{path}) catch return error.BufferTooSmall);
         }
     }
     for (std_test_switches) |option| {
@@ -310,4 +317,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // The linker tests of test/link, for example:
     // `sig build test-link -Dtest-filter=version_script,linker_script -Dskip-non-native=true`
     _ = try ctx.addStep("test-link", "Run the linker tests", &runStdBuildTests);
+    for ([_][2][]const u8{
+        .{ "test-standalone", "Run the projects of test/standalone" },
+        .{ "test-cli", "Test the command line interface" },
+        .{ "test-compiler", "Run the cases of test/compiler" },
+        .{ "test-errors", "Run the tests of compile errors" },
+        .{ "test-incremental", "Run the tests of incremental compilation" },
+        .{ "test-safety", "Run the tests of safety checks" },
+        .{ "test-stack-traces", "Run the tests of stack traces" },
+        .{ "test-error-traces", "Run the tests of error return traces" },
+        .{ "test-debugger", "Run the tests with debuggers (-Dgdb=, -Dlldb=)" },
+    }) |x| _ = try ctx.addStep(x[0], x[1], &runStdBuildTests);
 }

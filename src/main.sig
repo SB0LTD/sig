@@ -3692,6 +3692,16 @@ fn buildOutputType(
     const default_asm_basename = try arena.print("{s}.s", .{root_name});
     const emit_asm_resolved = emit_asm.resolve(io, default_asm_basename, output_to_cache);
 
+    // The listing is made from the file with the code: without one, from one that does not stay.
+    const listing_dir: ?[]const u8 = if (emit_bin_resolved == .no and emit_asm_resolved != .no and create_module.resolved_options.have_zcu and target.ofmt != .c and output_to_cache == null)
+        try arena.print("tmp" ++ fs.path.sep_str ++ "{x}-listing", .{randInt(io, u64)})
+    else
+        null;
+    const emit_bin_used: Compilation.CreateOptions.Emit = if (listing_dir) |sub_path| emit: {
+        try dirs.local_cache.handle.createDirPath(io, sub_path);
+        break :emit .{ .yes_path = try fs.path.join(arena, &.{ dirs.local_cache.path orelse ".", sub_path, root_name }) };
+    } else if (emit_bin_resolved == .no and emit_asm_resolved != .no and create_module.resolved_options.have_zcu and target.ofmt != .c) .yes_cache else emit_bin_resolved;
+
     const default_cabir_basename = try arena.print("{s}.cabir", .{root_name});
     const emit_cabir_resolved = emit_cabir.resolve(io, default_cabir_basename, output_to_cache);
 
@@ -3823,7 +3833,7 @@ fn buildOutputType(
         .main_mod = main_mod,
         .root_mod = root_mod,
         .std_mod = std_mod,
-        .emit_bin = emit_bin_resolved,
+        .emit_bin = emit_bin_used,
         .emit_h = emit_h_resolved,
         .emit_asm = emit_asm_resolved,
         .emit_cabir = emit_cabir_resolved,
@@ -4029,6 +4039,11 @@ fn buildOutputType(
             error.CompileErrorsReported => {
                 assert(listen == .none);
                 saveState(comp, incremental);
+                if (listing_dir) |sub_path| {
+                    comp_destroyed = true;
+                    comp.destroy();
+                    dirs.local_cache.handle.deleteTree(io, sub_path) catch {};
+                }
                 process.exit(1);
             },
             else => |e| return e,
@@ -4142,6 +4157,12 @@ fn buildOutputType(
         );
     }
 
+    if (listing_dir) |sub_path| {
+        // Nothing may have the file open.
+        comp_destroyed = true;
+        comp.destroy();
+        dirs.local_cache.handle.deleteTree(io, sub_path) catch {};
+    }
     // Skip resource deallocation in release builds; let the OS do it.
     return cleanExit(io);
 }
@@ -4477,7 +4498,10 @@ fn createModule(
             error.ObjectFilesCannotShareMemory => fatal("object files cannot share memory", .{}),
             error.SharedMemoryRequiresAtomicsAndBulkMemory => fatal("shared memory requires atomics and bulk_memory CPU features", .{}),
             error.ThreadsRequireSharedMemory => fatal("threads require shared memory", .{}),
-            error.ZigLacksTargetSupport => fatal("Sig does not generate code for {t}", .{target.cpu.arch}),
+            error.ZigLacksTargetSupport => if (target.cpu.arch == .x86_64)
+                fatal("Sig does not generate code for {t} with the ABI {t}", .{ target.cpu.arch, target.abi })
+            else
+                fatal("Sig does not generate code for {t}", .{target.cpu.arch}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),

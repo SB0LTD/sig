@@ -395,7 +395,7 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (b.tySize(ret) > 2 * x.word) {
+            if (b.tySize(ret) > 2 * x.word and !x.inFloats(b, ret, c)) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0) } };
                 s.gp = 1;
             } else {
@@ -421,6 +421,14 @@ pub const Abi = struct {
         out.stack_align = x.stackAlign();
     }
 
+    /// Whether a result has float registers. Two doubles do, and are four words of a processor of 32 bits.
+    fn inFloats(x: Abi, b: *front.Build, ty: Type, c: bool) bool {
+        var p: Parts = .{};
+        if (x.float == 0 or !x.parts(b, ty, 0, &p) or p.n == 0) return false;
+        for (p.size[0..p.n], p.float[0..p.n]) |n, float| if (float and n == 2 and !c) return false;
+        return p.float[0] or (p.n == 2 and p.float[1]);
+    }
+
     /// `named`: not a variable argument. `c`: another language's compiler has to agree.
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool, c: bool) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };
@@ -430,11 +438,6 @@ pub const Abi = struct {
         // other end of the register then.
         if (c and ty.zigTypeTag(zcu) == .vector and b.f.big and (size < x.word or ty.childType(zcu).zigTypeTag(zcu) == .bool))
             return no("a vector of a few bytes or of bool in a function of the C convention");
-        if (size > 2 * x.word) {
-            r.by_ref = true;
-            try x.words(s, &r.pieces, x.word, x.word, false, named);
-            return r;
-        }
         var p: Parts = .{};
         if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
             var floats: u8 = 0;
@@ -470,6 +473,11 @@ pub const Abi = struct {
                 }
                 return r;
             }
+        }
+        if (size > 2 * x.word) {
+            r.by_ref = true;
+            try x.words(s, &r.pieces, x.word, x.word, false, named);
+            return r;
         }
         // A number of 64 bits stays one where both halves of it are next to each other.
         const whole = x.word == 4 and size > 4 and if (b.flat(ty)) |fl| fl.n == 1 else false;

@@ -1,21 +1,20 @@
-const std = @import("std");
+const sig_build = @import("sig_build");
 
-pub fn build(b: *std.Build) void {
-    const main = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/main.sig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    }) });
-
-    const options = b.addOptions();
-    main.root_module.addOptions("build_options", options);
-    options.addOption(bool, "bool_true", b.option(bool, "bool_true", "t").?);
-    options.addOption(bool, "bool_false", b.option(bool, "bool_false", "f").?);
-    options.addOption(u32, "int", b.option(u32, "int", "i").?);
+pub fn build(ctx: *sig_build.Build_Context) !void {
     const E = enum { one, two, three };
-    options.addOption(E, "e", b.option(E, "e", "e").?);
-    options.addOption([]const u8, "string", b.option([]const u8, "string", "s").?);
+    if (ctx.option(bool, "bool_true", "t") != true) return error.Unexpected;
+    if (ctx.option(bool, "bool_false", "f") != false) return error.Unexpected;
+    if (ctx.option(u32, "int", "i") != 1234) return error.Unexpected;
+    if (ctx.option(E, "e", "e") != .two) return error.Unexpected;
+    const string = ctx.option([]const u8, "string", "s") orelse return error.Unexpected;
+    if (!eql(string, "hello")) return error.Unexpected;
+    if (ctx.option(u32, "missing", "m") != null) return error.Unexpected;
 
-    const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(main).step);
+    _ = try ctx.addTestStep(.{ .name = "test", .source_path = "src/main.sig", .imports = &.{} });
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
 }

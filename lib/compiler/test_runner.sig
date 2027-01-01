@@ -27,7 +27,6 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 const need_simple = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
     .stage2_bpf => true,
-    .stage2_loongarch => builtin.cpu.arch == .loongarch32,
     else => false,
 };
 
