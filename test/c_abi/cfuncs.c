@@ -58,6 +58,10 @@ static void assert_or_panic(bool ok) {
 #  define ZIG_NO_I128
 #endif
 
+#if defined(__m68k__) || (defined(__sparc__) && !defined(__arch64__))
+#  define ZIG_NO_I128
+#endif
+
 #ifdef __i386__
 #  define ZIG_NO_COMPLEX
 #endif
@@ -123,6 +127,10 @@ static void assert_or_panic(bool ok) {
 #endif
 
 #ifdef __powerpc__
+#define ZIG_NO_RAW_F16
+#endif
+
+#if defined(__m68k__) || defined(__sparc__)
 #define ZIG_NO_RAW_F16
 #endif
 

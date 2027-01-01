@@ -1237,7 +1237,7 @@ pub const File = struct {
 
     /// Legacy function for old linker code
     pub fn copyRangeAll2(io: Io, src_file: Io.File, dst_file: Io.File, old_offset: u64, new_offset: u64, size: u64) !void {
-        var write_buffer: [2048]u8 = undefined;
+        var write_buffer: [1 << 16]u8 = undefined;
         var file_reader = src_file.reader(io, &.{});
         file_reader.pos = old_offset;
         var file_writer = dst_file.writer(io, &write_buffer);

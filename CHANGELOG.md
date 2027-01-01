@@ -22,6 +22,9 @@ reproduces itself.
 - The newer ELF linker is the default for every ELF target. It links about three times as fast.
   `-fno-new-linker` picks the older one.
 - M68k: `long double` has 80 bits (an ABI change).
+- macOS: `-fincremental` no longer picks the unfinished linker, which crashed. Programs built without it
+  have no room for updates in them, and are up to half as large. The compiler for a Mac links in a third
+  of the time.
 - Linker options that Sig does not implement are errors. They were ignored before.
 - Optimized programs no longer contain functions that nothing refers to, mostly those that were copied
   into all their callers. `--no-gc-sections` keeps them.
@@ -63,6 +66,10 @@ reproduces itself.
   `test-debugger`.
 
 ### Fixed
+- Linux programs with glibc: a variable of the C library that has several names, such as `environ`, was a
+  different one in the program than in the library, so the programs it started got no environment.
+- Calls with more than four results, such as vectors of six elements on SPARC, did not compile.
+- Windows: writing one byte many times to a file made a system call for each of them.
 - ARM64 Windows: functions with 64 KB and more of variables did not compile in C, nor in Sig with a tail call.
 - ARM64 without the optimizer: an optional of an empty array as the result of a block made the compiler crash.
 - ARM64 without the optimizer: `@memset` of 2, 4 or 8-byte elements could leave the slice with a length of 0;

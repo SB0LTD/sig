@@ -96,6 +96,50 @@ pub fn addCases(ctx: *LinkContext) void {
         run.expectStdErrEqual("number: 42\n");
     }
 
+    if (ctx.includeTest("copy_reloc_other_names")) |case| case: {
+        if (!ctx.link_libc) break :case;
+
+        // Like `environ`, which glibc itself uses by the name `__environ`.
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\var number: u32 = 1;
+            \\comptime {
+            \\    @export(&number, .{ .name = "number_outside" });
+            \\    @export(&number, .{ .name = "number_inside" });
+            \\}
+            \\const names = struct {
+            \\    extern var number_inside: u32;
+            \\};
+            \\export fn set_number(value: u32) void {
+            \\    names.number_inside = value;
+            \\}
+            \\
+            ,
+        });
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false, // force PDC so that we need a copy reloc
+            .sig_source_bytes =
+            \\extern var number_outside: u32;
+            \\extern fn set_number(value: u32) void;
+            \\pub fn main() void {
+            \\    const before = number_outside;
+            \\    set_number(42);
+            \\    std.debug.print("number: {d}, then {d}\n", .{ before, number_outside });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .dynamic;
+        exe.root_module.linkLibrary(lib);
+
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("number: 1, then 42\n");
+    }
+
     if (ctx.includeTest("canonical_plt")) |case| case: {
         if (!ctx.link_libc) break :case;
 

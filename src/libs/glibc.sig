@@ -692,6 +692,31 @@ pub const BuiltSharedObjects = struct {
 
 const all_map_basename = "all.map";
 
+/// The same for all names of one variable. A program that has its own copy of a variable, such as
+/// `environ`, takes over all its names, and the linker knows them by their common address. The list
+/// of symbols has no addresses, so they are found by what glibc calls them.
+fn variableName(arena: Allocator, name: []const u8, version: []const u8) ![]const u8 {
+    const same = [_][2][]const u8{
+        .{ "program_invocation_name", "progname_full" },
+        .{ "program_invocation_short_name", "progname" },
+    };
+    for (same) |names| if (std.mem.eql(u8, name, names[0])) return arena.print("{s}@{s}", .{ names[1], version });
+    const stem = std.mem.trimStart(u8, name, "_");
+    // Its two names have different versions, everything else has both names in each version.
+    if (std.mem.eql(u8, stem, "signgam")) return stem;
+    return arena.print("{s}@{s}", .{ stem, version });
+}
+
+test variableName {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(try variableName(a, "environ", "2.2.5"), try variableName(a, "__environ", "2.2.5"));
+    try std.testing.expectEqualStrings(try variableName(a, "__progname", "2.2.5"), try variableName(a, "program_invocation_short_name", "2.2.5"));
+    try std.testing.expectEqualStrings(try variableName(a, "signgam", "2.2.5"), try variableName(a, "__signgam", "2.23"));
+    try std.testing.expect(!std.mem.eql(u8, try variableName(a, "sys_nerr", "2.3"), try variableName(a, "_sys_nerr", "2.4")));
+}
+
 fn wordDirective(target: *const std.Target) []const u8 {
     // Based on its description in the GNU `as` manual, you might assume that `.word` is sized
     // according to the target word size. But no; that would just make too much sense.
@@ -733,6 +758,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     man.hash.addBytes(build_options.version);
     man.hash.addBytes(build_options.sig_version);
     if (stub.direct(comp)) man.hash.addBytes("direct stubs");
+    man.hash.addBytes("one place for all names of a variable");
     man.hash.add(target.cpu.arch);
     man.hash.add(target.abi);
     man.hash.add(target_version);
@@ -1023,6 +1049,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
         }
 
         try stubs_asm.appendSlice(gpa, ".data\n");
+        var variables: std.array_hash_map.String(struct { size: u16 = 0, names: std.ArrayList(u8) = .empty }) = .empty;
 
         const obj_inclusions_len = try inc_reader.takeInt(u16, .little);
 
@@ -1112,65 +1139,38 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
                     // Default symbol version definition vs normal symbol version definition
                     const want_default = chosen_def_ver_index != 255 and ver_index == chosen_def_ver_index;
                     const at_sign_str: []const u8 = if (want_default) "@@" else "@";
-                    if (ver.patch == 0) {
-                        const sym_plus_ver = try arena.print(
-                            "{s}_{d}_{d}",
-                            .{ sym_name, ver.major, ver.minor },
-                        );
-                        try stubs_asm.print(gpa,
-                            \\.balign {d}
-                            \\.globl {s}
-                            \\.type {s}, %object
-                            \\.size {s}, {d}
-                            \\.symver {s}, {s}{s}GLIBC_{d}.{d}, remove
-                            \\{s}: .fill {d}, 1, 0
-                            \\
-                        , .{
-                            target.ptrBitWidth() / 8,
-                            sym_plus_ver,
-                            sym_plus_ver,
-                            sym_plus_ver,
-                            sizes[ver_index],
-                            sym_plus_ver,
-                            sym_name,
-                            at_sign_str,
-                            ver.major,
-                            ver.minor,
-                            sym_plus_ver,
-                            sizes[ver_index],
-                        });
-                    } else {
-                        const sym_plus_ver = try arena.print(
-                            "{s}_{d}_{d}_{d}",
-                            .{ sym_name, ver.major, ver.minor, ver.patch },
-                        );
-                        try stubs_asm.print(gpa,
-                            \\.balign {d}
-                            \\.globl {s}
-                            \\.type {s}, %object
-                            \\.size {s}, {d}
-                            \\.symver {s}, {s}{s}GLIBC_{d}.{d}.{d}, remove
-                            \\{s}: .fill {d}, 1, 0
-                            \\
-                        , .{
-                            target.ptrBitWidth() / 8,
-                            sym_plus_ver,
-                            sym_plus_ver,
-                            sym_plus_ver,
-                            sizes[ver_index],
-                            sym_plus_ver,
-                            sym_name,
-                            at_sign_str,
-                            ver.major,
-                            ver.minor,
-                            ver.patch,
-                            sym_plus_ver,
-                            sizes[ver_index],
-                        });
-                    }
+                    const version_str = if (ver.patch == 0)
+                        try arena.print("{d}.{d}", .{ ver.major, ver.minor })
+                    else
+                        try arena.print("{d}.{d}.{d}", .{ ver.major, ver.minor, ver.patch });
+                    const sym_plus_ver = try arena.print("{s}_{s}", .{ sym_name, version_str });
+                    std.mem.replaceScalar(u8, sym_plus_ver, '.', '_');
+
+                    const variable = try variables.getOrPut(arena, try variableName(arena, sym_name, version_str));
+                    if (!variable.found_existing) variable.value_ptr.* = .{};
+                    variable.value_ptr.size = @max(variable.value_ptr.size, sizes[ver_index]);
+                    // All names but the last one take no space, so they are at the same place.
+                    if (variable.found_existing) try variable.value_ptr.names.appendSlice(arena, " .fill 0, 1, 0\n");
+                    try variable.value_ptr.names.print(arena,
+                        \\.globl {s}
+                        \\.type {s}, %object
+                        \\.size {s}, {d}
+                        \\.symver {s}, {s}{s}GLIBC_{s}, remove
+                        \\{s}:
+                    , .{
+                        sym_plus_ver, sym_plus_ver, sym_plus_ver,    sizes[ver_index],
+                        sym_plus_ver, sym_name,     at_sign_str,     version_str,
+                        sym_plus_ver,
+                    });
                 }
             }
         }
+
+        for (variables.values()) |variable| try stubs_asm.print(gpa,
+            \\.balign {d}
+            \\{s} .fill {d}, 1, 0
+            \\
+        , .{ target.ptrBitWidth() / 8, variable.names.items, variable.size });
 
         var lib_name_buf: [32]u8 = undefined; // Larger than each of the names "c", "pthread", etc.
         const asm_file_basename = std.mem.print(&lib_name_buf, "{s}.s", .{lib.name}) catch unreachable;

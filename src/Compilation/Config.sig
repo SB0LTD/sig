@@ -414,6 +414,9 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         if (options.use_new_linker) |x| break :b x;
 
+        // `MachO2` is not finished: it stops at the first thing with debug information.
+        if (target.ofmt == .macho) break :b false;
+
         break :b options.incremental;
     };
 

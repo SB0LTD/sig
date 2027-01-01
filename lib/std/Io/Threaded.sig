@@ -10952,6 +10952,14 @@ fn processExecutablePath(userdata: ?*anyopaque, out_buffer: []u8) process.Execut
     }
 }
 
+/// A system call for each byte would take forever.
+const windows_splat_buffer_size = 4096;
+fn repeated(buffer: []u8, byte: u8, n: usize) []const u8 {
+    const all = buffer[0..@min(buffer.len, n)];
+    @memset(all, byte);
+    return all;
+}
+
 fn fileWritePositional(
     userdata: ?*anyopaque,
     file: File,
@@ -10973,6 +10981,10 @@ fn fileWritePositional(
         }
         const pattern = data[data.len - 1];
         if (pattern.len == 0 or splat == 0) return 0;
+        if (pattern.len == 1 and splat > 1) {
+            var buffer: [windows_splat_buffer_size]u8 = undefined;
+            return writeFilePositionalWindows(file, repeated(&buffer, pattern[0], splat), offset);
+        }
         return writeFilePositionalWindows(file, pattern, offset);
     }
 
@@ -11158,6 +11170,11 @@ fn fileWriteStreaming(
     if (is_windows) {
         const buffer = windowsWriteBuffer(header, data, splat);
         if (buffer.len == 0) return 0;
+        const pattern = data[data.len - 1];
+        if (pattern.len == 1 and splat > 1 and buffer.ptr == pattern.ptr) {
+            var splat_buffer: [windows_splat_buffer_size]u8 = undefined;
+            return fileWriteStreamingWindows(file, repeated(&splat_buffer, pattern[0], splat));
+        }
         return fileWriteStreamingWindows(file, buffer);
     }
 

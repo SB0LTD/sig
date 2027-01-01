@@ -320,7 +320,8 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
             }
             break :blk new_start_vaddr;
         } else if (zo.getAtom(last_atom_index.*)) |last| {
-            const ideal_capacity = MachO.padToIdeal(last.size);
+            // Only what is updated later needs space to grow.
+            const ideal_capacity = if (macho_file.base.comp.config.incremental) MachO.padToIdeal(last.size) else last.size;
             const ideal_capacity_end_vaddr = last.value + ideal_capacity;
             const new_start_vaddr = self.alignment.forward(ideal_capacity_end_vaddr);
             // Set up the metadata to be updated, after errors are no longer possible.

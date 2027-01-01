@@ -4873,6 +4873,9 @@ const DsoGlobals = struct {
         version: DsoGlobals.String.Optional,
         type: std.elf.STT,
         soname: Section.Merge.Entry.Ref(.dynstr),
+        /// Where the library has it. Symbols of one library with the same place are names of the
+        /// same thing, see `copiedPlace`.
+        value: u64,
         size: u64,
         /// This is usually unnecessary, but if a symbol is given a copy relocation (`R_*_COPY`) and
         /// so becomes a part of the executable's address space despite being defined by a different
@@ -4882,6 +4885,11 @@ const DsoGlobals = struct {
         /// section. I know this sounds like a terrible hack, but it is *genuinely* how you're
         /// supposed to do this. Copy relocations suck.
         alignment: Alignment,
+
+        fn isSamePlace(symbol: *const DsoGlobals.Symbol, other: *const DsoGlobals.Symbol) bool {
+            return symbol.value == other.value and symbol.soname == other.soname and
+                symbol.type == .OBJECT and other.type == .OBJECT;
+        }
 
         const Key = struct {
             name: []const u8,
@@ -5941,8 +5949,9 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         .copy_reloc => {
             const bss_shndx = try elf.shndx.bss.toSection(elf);
             const dso_global = maybe_dso_global.?;
+            const place = elf.copiedPlace(dso_global);
 
-            try elf.shndx.bss.ensureAligned(elf, dso_global.alignment);
+            try elf.shndx.bss.ensureAligned(elf, place.alignment);
 
             switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
                 inline else => |sym| elf.targetStore(&sym.size, @intCast(dso_global.size)),
@@ -5953,18 +5962,18 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
 
             const gop = try elf.copied_globals.getOrPut(gpa, gsi);
             if (!gop.found_existing or
-                !dso_global.alignment.check(gop.value_ptr.bss_offset) or
-                dso_global.size > gop.value_ptr.bss_size)
+                !place.alignment.check(gop.value_ptr.bss_offset) or
+                place.size > gop.value_ptr.bss_size)
             {
                 // Either we haven't created this copy relocation yet, or we have but it now needs
                 // to be bigger or to have a greater alignment.
 
                 errdefer if (!gop.found_existing) assert(elf.copied_globals.pop().?.key == gsi);
 
-                const bss_offset = try elf.allocNobitsSpace(
+                const bss_offset = place.bss_offset orelse try elf.allocNobitsSpace(
                     elf.shndx.bss,
-                    dso_global.alignment,
-                    dso_global.size,
+                    place.alignment,
+                    place.size,
                 );
                 const vaddr = elf.shndx.bss.vaddr(elf) + bss_offset;
 
@@ -5984,7 +5993,7 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
                 gop.value_ptr.* = .{
                     .rela_index = rela_index,
                     .bss_offset = bss_offset,
-                    .bss_size = dso_global.size,
+                    .bss_size = place.size,
                 };
 
                 // We have added a copy relocation so we now own the canonical address of the symbol.
@@ -5996,7 +6005,7 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
                 }
                 apply_relocs = true;
             }
-            assert(dso_global.alignment.check(gop.value_ptr.bss_offset));
+            assert(place.alignment.check(gop.value_ptr.bss_offset));
             // For a copy relocation we should also set the shndx to `.bss` in the dynamic symbol
             // table. We don't do it in the symtab, because if we did, `Symbol.Global.Index.defined`
             // would incorrectly believe there was actually a local definition.
@@ -6099,6 +6108,71 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         }
     }
 }
+/// Where the copy of a variable of a library goes, and how much of it there is. All names that the
+/// library has for the variable share one copy.
+fn copiedPlace(elf: *const Elf, dso_global: *const DsoGlobals.Symbol) struct {
+    bss_offset: ?u64,
+    size: u64,
+    alignment: Alignment,
+} {
+    var size = dso_global.size;
+    var alignment = dso_global.alignment;
+    for (elf.dso_globals.symbols.keys()) |*other| if (other.isSamePlace(dso_global)) {
+        size = @max(size, other.size);
+        alignment = alignment.max(other.alignment);
+    };
+    for (elf.copied_globals.keys(), elf.copied_globals.values()) |gsi, copied| {
+        const other = elf.dsoGlobal(gsi) orelse continue;
+        if (other == dso_global or !other.isSamePlace(dso_global)) continue;
+        if (copied.bss_size < size or !alignment.check(copied.bss_offset)) continue;
+        return .{ .bss_offset = copied.bss_offset, .size = size, .alignment = alignment };
+    }
+    return .{ .bss_offset = null, .size = size, .alignment = alignment };
+}
+
+/// The symbol of a library that `gsi` stands for without a definition of our own.
+fn dsoGlobal(elf: *const Elf, gsi: Symbol.Global.Index) ?*const DsoGlobals.Symbol {
+    if (elf.dso_globals.find(gsi.name(elf), gsi.version(elf))) |dso_global| return dso_global;
+    if (gsi.version(elf) != null) return null;
+    return elf.dso_globals.findDefaultVersion(gsi.name(elf));
+}
+
+/// The library uses a variable by any of its names, such as `environ`, which is `__environ` within
+/// glibc. So whoever copies one of them has to take over all of them.
+fn copyOtherNames(elf: *Elf) Error!void {
+    var i: usize = 0;
+    while (i < elf.copied_globals.count()) : (i += 1) {
+        const copied = elf.dsoGlobal(elf.copied_globals.keys()[i]) orelse continue;
+        // By index, since a new symbol may move them, and by value for the same reason.
+        const place = copied.*;
+        for (0..elf.dso_globals.symbols.count()) |other_index| {
+            const other = &elf.dso_globals.symbols.keys()[other_index];
+            if (!other.isSamePlace(&place) or other.name == place.name) continue;
+            const name = other.name.slice(&elf.dso_globals);
+            // Programs cannot define what has another version than the usual one.
+            if (other.version != .none and elf.dso_globals.findDefaultVersion(name) != other) continue;
+            const gsi = (elf.globalByName(.{ .name = name, .version = null }) orelse (elf.addGlobalSymbol(.{
+                .node = .none,
+                .name = name,
+                .value = 0,
+                .size = 0,
+                .type = .OBJECT,
+                .bind = .weak,
+                .visibility = .DEFAULT,
+                .shndx = .UNDEF,
+            }) catch |err| switch (err) {
+                else => |e| return e,
+                error.MultipleDefinitions => unreachable, // not a definition
+                error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+                error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+            })).resolveAlias(elf);
+            if (gsi.defined(elf) or elf.copied_globals.contains(gsi)) continue;
+            gsi.ptr(elf).status.want_static_value = true;
+            try elf.updateGlobalDynamic(gsi, false);
+        }
+    }
+}
+
 /// Every call to this function *must* be followed by a call to `updateGlobalDynamic` with the
 /// `force_apply_relocs` argument set to `true`. This ensures that the dynamic symbol table is kept
 /// up-to-date, unnecessary PLT entries or copy relocations are removed, and that relocations are
@@ -13029,6 +13103,8 @@ fn loadDso(
             // Scan the symbol table and populate `elf.dso_globals`.
             const first_global = @min(shdr.dynsym.info, symnum);
             try elf.dso_globals.symbols.ensureUnusedCapacity(gpa, symnum - first_global);
+            var interested: std.ArrayList(Symbol.Global.Index) = .empty;
+            defer interested.deinit(gpa);
             try fr.seekTo(shdr.dynsym.offset + first_global * shdr.dynsym.entsize);
             for (first_global..symnum) |in_dynsym_index| {
                 const sym = try r.peekStruct(ElfN.Sym, target_endian);
@@ -13103,6 +13179,7 @@ fn loadDso(
                         .version = maybe_version,
                         .soname = soname_ref,
                         .type = sym.info.type,
+                        .value = sym.value,
                         .size = sym.size,
                         .alignment = sym_align,
                     };
@@ -13118,18 +13195,20 @@ fn loadDso(
                     }
                 }
 
-                // Update any global(s) which may care about this input DSO global.
+                // Remember any global(s) which may care about this input DSO global.
                 if (maybe_version.unwrap()) |version| {
                     if (elf.globalByName(.{ .name = name, .version = version.slice(&elf.dso_globals) })) |gsi| {
-                        try elf.updateGlobalDynamic(gsi, false);
+                        try interested.append(gpa, gsi);
                     }
                 }
                 if (maybe_version == .none or is_default_version) {
                     if (elf.globalByName(.{ .name = name, .version = null })) |gsi| {
-                        try elf.updateGlobalDynamic(gsi, false);
+                        try interested.append(gpa, gsi);
                     }
                 }
             }
+            // Only now, since a copy relocation has to know all names of what it copies.
+            for (interested.items) |gsi| try elf.updateGlobalDynamic(gsi, false);
         },
     }
 }
@@ -18577,6 +18656,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             try elf.checkLibraries();
             try elf.defineLinkerSymbols();
             try elf.removeUnused();
+            try elf.copyOtherNames();
             if (elf.options.emit_relocs) try elf.addSectionSymbols();
         }
     }

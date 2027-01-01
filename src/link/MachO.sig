@@ -2573,6 +2573,9 @@ fn allocateSections(self: *MachO) !void {
     // by segment already, so that each segment simply follows the one before it. The addresses of
     // the segments of the `ZigObject` are free to change up to this point, since everything that
     // refers to them is a relocation; their contents however are in the file by now.
+    const packed_ = try self.takeZigSections();
+    defer if (packed_) |x| self.base.comp.gpa.free(x);
+    var taken: usize = 0;
     for (
         slice.items(.header),
         slice.items(.segment_id),
@@ -2591,7 +2594,12 @@ fn allocateSections(self: *MachO) !void {
 
             if (!header.isZerofill()) {
                 fileoff = mem.alignForward(u32, fileoff, page_size);
-                if (header.offset < fileoff) try self.moveZigSectionToEnd(header, fileoff);
+                if (packed_) |bytes| {
+                    const size = try self.cast(usize, header.size);
+                    header.offset = fileoff;
+                    try self.base.file.?.writePositionalAll(self.base.comp.io, bytes[taken..][0..size], fileoff);
+                    taken += size;
+                } else if (header.offset < fileoff) try self.moveZigSectionToEnd(header, fileoff);
                 seg.fileoff = header.offset;
                 seg.filesize = header.size;
                 fileoff = try self.cast(u32, header.offset + header.size);
@@ -2625,6 +2633,32 @@ fn isThreadLocalSection(header: macho.section_64) bool {
         macho.S_THREAD_LOCAL_REGULAR, macho.S_THREAD_LOCAL_ZEROFILL => true,
         else => false,
     };
+}
+
+/// A section of the `ZigObject` moved whenever it had no more space, and left a hole in the file. Takes all
+/// of them out of it, in order, so that `allocateSections` puts them back without the holes. Null where
+/// the program is updated later: then there has to be space.
+fn takeZigSections(self: *MachO) !?[]u8 {
+    const comp = self.base.comp;
+    if (comp.config.incremental) return null;
+    var total: usize = 0;
+    for (self.sections.items(.header), 0..) |header, i| {
+        if (self.isZigSection(@intCast(i)) and !header.isZerofill()) total += try self.cast(usize, header.size);
+    }
+    const bytes = try comp.gpa.alloc(u8, total);
+    errdefer comp.gpa.free(bytes);
+    var n: usize = 0;
+    for (self.sections.items(.header), 0..) |header, i| {
+        if (!self.isZigSection(@intCast(i)) or header.isZerofill()) continue;
+        const size = try self.cast(usize, header.size);
+        const got = try self.base.file.?.readPositionalAll(comp.io, bytes[n..][0..size], header.offset);
+        // What was never written is zero.
+        @memset(bytes[n..][got..size], 0);
+        n += size;
+    }
+    // The rest is not written yet. What is between the sections has to be zero.
+    try self.base.file.?.setLength(comp.io, 0);
+    return bytes;
 }
 
 /// A section of the `ZigObject` grew wherever there was space in the file. Moves one that comes
@@ -3681,7 +3715,7 @@ fn copyRangeAllZeroOut(self: *MachO, old_offset: u64, new_offset: u64, size: u64
     const comp = self.base.comp;
     const io = comp.io;
     const file = self.base.file.?;
-    var write_buffer: [2048]u8 = undefined;
+    var write_buffer: [1 << 16]u8 = undefined;
     var file_reader = file.reader(io, &.{});
     file_reader.pos = old_offset;
     var file_writer = file.writer(io, &write_buffer);
@@ -3944,7 +3978,11 @@ fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !vo
                 new_offset,
             });
 
-            try self.copyRangeAllZeroOut(sect.offset, new_offset, existing_size);
+            // `takeZigSections` leaves nothing of the old place otherwise.
+            if (comp.config.incremental)
+                try self.copyRangeAllZeroOut(sect.offset, new_offset, existing_size)
+            else
+                try self.copyRangeAll(sect.offset, new_offset, existing_size);
 
             sect.offset = @intCast(new_offset);
         } else if (sect.offset + allocated_size == std.math.maxInt(u64)) {
