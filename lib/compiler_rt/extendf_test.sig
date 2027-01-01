@@ -117,7 +117,9 @@ test f128_floatCast_f64 {
     try test_f128_floatCast_f64(makeQNaN64(), 0x7fff800000000000, 0x0);
 
     // NaN
-    try test_f128_floatCast_f64(makeNaN64(0x7100000000000), 0x7fff710000000000, 0x0);
+    // The registers of m68k for floats make a signaling NaN quiet.
+    if (builtin.target.cpu.arch != .m68k)
+        try test_f128_floatCast_f64(makeNaN64(0x7100000000000), 0x7fff710000000000, 0x0);
 
     // inf
     try test_f128_floatCast_f64(makeInf64(), 0x7fff000000000000, 0x0);

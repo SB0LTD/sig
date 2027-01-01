@@ -223,3 +223,37 @@ test "variable type inferred from if expression" {
     _ = &a;
     return error.TestFailed;
 }
+
+test "conditions while every register is in use" {
+    const S = struct {
+        // The value that the taken side needs is not loaded on the other side only.
+        noinline fn branch(values: *const [32]u64, n: usize) u64 {
+            const a, const b, const c, const d, const e, const f, const g, const h = values[0..8].*;
+            const i, const j, const k, const l, const m, const o, const p, const q = values[8..16].*;
+            const r, const s, const t, const u, const v, const w, const x, const y = values[16..24].*;
+            var at: usize = 24;
+            var sum: u64 = 0;
+            while (at < n) : (at += 1) sum +%= values[at] *% at;
+            return sum +% a +% b *% 2 +% c *% 3 +% d *% 4 +% e *% 5 +% f *% 6 +% g *% 7 +% h *% 8 +%
+                i +% j *% 2 +% k *% 3 +% l *% 4 +% m *% 5 +% o *% 6 +% p *% 7 +% q *% 8 +%
+                r +% s *% 2 +% t *% 3 +% u *% 4 +% v *% 5 +% w *% 6 +% x *% 7 +% y *% 8;
+        }
+        noinline fn optionals(values: *const [32]u64, first: ?u32, second: ?u32) u64 {
+            const a, const b, const c, const d, const e, const f, const g, const h = values[0..8].*;
+            const i, const j, const k, const l, const m, const o, const p, const q = values[8..16].*;
+            const r, const s, const t, const u, const v, const w, const x, const y = values[16..24].*;
+            const same: u64 = @intFromBool(first == second);
+            return same +% a +% b +% c +% d +% e +% f +% g +% h +% i +% j +% k +% l +% m +% o +% p +% q +%
+                r +% s +% t +% u +% v +% w +% x +% y;
+        }
+    };
+    const values: [32]u64 = @splat(1);
+    try expect(S.branch(&values, 32) == 3 * 36 + 24 + 25 + 26 + 27 + 28 + 29 + 30 + 31);
+    try expect(S.branch(&values, 24) == 3 * 36);
+    var none: ?u32 = null;
+    _ = &none;
+    try expect(S.optionals(&values, none, null) == 25);
+    try expect(S.optionals(&values, none, 3) == 24);
+    try expect(S.optionals(&values, 3, 3) == 25);
+    try expect(S.optionals(&values, 3, 4) == 24);
+}

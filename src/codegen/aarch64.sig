@@ -258,12 +258,9 @@ const all_features: Air.Legalize.Features = .initMany(&.{
     .scalarize_fptrunc,
     .scalarize_fpext,
     .scalarize_int_cast,
-    .scalarize_int_cast_safe,
     .scalarize_trunc,
     .scalarize_int_from_float,
     .scalarize_int_from_float_optimized,
-    .scalarize_int_from_float_safe,
-    .scalarize_int_from_float_optimized_safe,
     .scalarize_float_from_int,
     .scalarize_reduce,
     .scalarize_reduce_optimized,
@@ -280,6 +277,35 @@ pub fn generate(
     whole: *const Air,
     liveness: *const ?Air.Liveness,
 ) !Mir {
+    var selecting = false;
+    return translate(pt, func_index, whole, liveness, &selecting) catch |err| {
+        if (!Zcu.have_optimizer or !selecting or err != error.AlreadyReported) return err;
+        // `Select` cannot do everything. What it refuses goes the optimizer's way, whatever the mode is.
+        const zcu = pt.zcu;
+        const gpa = zcu.gpa;
+        const nav = zcu.funcInfo(func_index).owner_nav;
+        const refusal = take: {
+            zcu.comp.mutex.lockUncancelable(zcu.comp.io);
+            defer zcu.comp.mutex.unlock(zcu.comp.io);
+            break :take (zcu.failed_codegen.fetchSwapRemove(nav) orelse return err).value;
+        };
+        var split: Air = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+        defer split.deinit(gpa);
+        try split.legalize(pt, &checks);
+        const mir = try @import("aarch64/opt.sig").generate(pt, func_index, &split, true);
+        if (zcu.comp.environ_map.get("SIG_OPTIMIZER_WHY") != null) std.debug.print("{s}: {f}: {s}\n", .{
+            if (mir == null) "refused" else "only optimized", zcu.intern_pool.getNav(nav).fqn.fmt(&zcu.intern_pool), refusal.msg,
+        });
+        if (mir) |done| {
+            refusal.destroy(gpa);
+            return done;
+        }
+        return zcu.codegenFailMsg(nav, refusal);
+    };
+}
+
+/// `selecting` is set where the optimizer has nothing to do with it any more.
+fn translate(pt: Zcu.PerThread, func_index: InternPool.Index, whole: *const Air, liveness: *const ?Air.Liveness, selecting: *bool) !Mir {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -317,7 +343,7 @@ pub fn generate(
             // In every mode: it is what knows how to work without the other registers.
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &checks);
-            if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+            if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
             if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
             if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
             if (turned) return zcu.codegenFail(func.owner_nav, "not supported for aarch64_be: {s}", .{front.why});
@@ -329,24 +355,28 @@ pub fn generate(
             if (!jumps and !only) break :air whole;
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &checks);
-            if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+            if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
             if (!jumps) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
             return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         }
-        if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+        if (try opt.generate(pt, func_index, whole, false)) |mir| return mir;
         split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
         try split.?.legalize(pt, &all_features);
         // Nothing was a vector: it would be refused again.
-        if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+        if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
         if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
             return zcu.codegenFail(func.owner_nav, "-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{front.why});
+        // SIG_OPTIMIZER_WHY: for whoever looks for release code that is slow.
+        if (front.Inliner.usable(zcu.navFileScope(func.owner_nav).mod.?) and zcu.comp.environ_map.get("SIG_OPTIMIZER_WHY") != null)
+            std.debug.print("not optimized: {f}: {s}\n", .{ ip.getNav(func.owner_nav).fqn.fmt(ip), front.why });
         break :air &split.?;
     };
 
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     encoding.current_function = ip.getNav(func.owner_nav).fqn.toSlice(ip);
+    selecting.* = true;
     var isel: Select = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result);
     defer isel.deinit();
     isel.wants_marks = !mod.strip;

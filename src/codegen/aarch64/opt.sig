@@ -48,7 +48,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .follows = mod.optimize_mode != .debug,
         // With the most significant byte first the lanes of a vector are the other way round in a
         // register: those only hold whole ones.
-        .can = if (big) .{ .vec = false, .quads = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true } else .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .vec = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true, .popcnt = floats, .half = floats },
+        .can = if (big) .{ .vec = false, .quads = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true } else .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .vec = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true, .popcnt = floats, .half = floats, .half_double = floats },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
@@ -56,22 +56,23 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
     };
 }
 
-/// The function's code, or null when it has to go the usual way.
-pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) std.mem.Allocator.Error!?Mir {
+/// The function's code, or null when it has to go the usual way. `last`: that way has refused it, so it
+/// comes here in every mode.
+pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air, last: bool) std.mem.Allocator.Error!?Mir {
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (!mod.resolved_target.result.cpu.arch.isAarch64()) return null;
-    if (!front.wants(pt, mod, &func, air) and !(mod.patchable_function_entry == 0 and onlyHere(zcu, func.ty, air))) return null;
+    if (!front.wants(pt, mod, &func, air) and !(mod.patchable_function_entry == 0 and (last or onlyHere(zcu, func.ty, air)))) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
     defer abi.isel.deinit();
     var cx = context(pt, mod, func.ty, air.*, liveness, &abi);
     cx.func = &func;
-    if (mod.resolved_target.result.cpu.arch == .aarch64be) {
-        if (assembles(&cx)) cx.registers = &all_registers;
-    } else if (mixed(&cx)) cx.registers = &registers;
+    if (!cx.can.float) {
+        if (mixed(&cx)) cx.registers = &registers;
+    } else if (assembles(&cx)) cx.registers = &all_registers;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -110,8 +111,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     return job.run(&cx);
 }
 
-/// Inline assembly goes the other way, which reads it. But without registers for floats only the
-/// optimizer's way computes with floats: a function that has both comes here.
+/// Without registers for floats `Select` does not compute with floats, and inline assembly goes that
+/// way otherwise: a function that has both comes here.
 fn mixed(cx: *const front.Ctx) bool {
     const zcu = cx.pt.zcu;
     if (cx.can.float or !assembles(cx)) return false;
@@ -138,7 +139,7 @@ const registers: front.AsmRegisters = .{
     .memory = true,
     .saves = true,
 };
-/// Where there is no other way.
+/// With them.
 const all_registers: front.AsmRegisters = .{
     .find = &find,
     .gp = &general_registers,

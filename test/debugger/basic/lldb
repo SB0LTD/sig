@@ -1,10 +1,10 @@
-(lldb) breakpoint set --file basic.zig --source-pattern-regexp '_ = basic;'
-Breakpoint 1: where = basic`basic.testBasic + ? at basic.zig:68:1, address = 0x?
+(lldb) breakpoint set --file basic.sig --source-pattern-regexp '_ = basic;'
+Breakpoint 1: where = basic`basic.testBasic + ? at basic.sig:68:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'basic', stop reason = breakpoint 1.1
-       frame #0: basic`basic.testBasic(basic=Basic @ 0x?) at basic.zig:68:1
+       frame #0: basic`basic.testBasic(basic=Basic @ 0x?) at basic.sig:68:1
 (lldb) frame variable --show-all-children --show-types -- basic
 basic: root.basic.Basic = .{
   .void: void = {}

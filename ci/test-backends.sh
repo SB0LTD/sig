@@ -55,7 +55,8 @@ for mode in ${MODES:-Debug ReleaseSafe ReleaseFast ReleaseSmall}; do
     --cache-dir "$WORK/cache" --global-cache-dir "$WORK/global-cache" >"$log" 2>&1 || code=$?
   echo "== $SUITE $TARGET $mode: exit $code, $(grep -aE '^(All )?[0-9]+ .*passed' "$log" | tail -1)"
   if [[ $code != 0 ]]; then
-    grep -aE 'FAIL|error:|panic' "$log" | cut -c1-300 | head -60 || true
+    # What a test wrote stands between its name and the verdict.
+    grep -aE -B4 'FAIL|error:|panic' "$log" | cut -c1-300 | head -60 || true
     tail -c 2000 "$log"
     status=1
   fi

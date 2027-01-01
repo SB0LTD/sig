@@ -127,9 +127,9 @@ pub const Ctx = struct {
         /// No instruction changes memory in one step that others see, but for one that takes a
         /// lock: compiler_rt's functions do it, and store what they protect as well.
         locks: bool = false,
-        /// The processor has an older way of generating code that knows f16 better: such
-        /// functions are left to it.
+        /// An instruction converts between f16 and f32, and `half_double`: f64.
         half: bool = false,
+        half_double: bool = false,
     };
     pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi, avr: Avr.Abi, m68k: M68k.Abi, wasm: Wasm.Abi };
 
@@ -403,7 +403,12 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
     }
     // The other ways of generating code announce nothing to ThreadSanitizer, and have no guards.
     const announces = mod.sanitize_thread or coverage.guarded(pt.zcu, mod, func);
-    if (!announces and (!Inliner.usable(mod) or airs > 40_000)) return false;
+    if (!announces and !Inliner.usable(mod)) return false;
+    // It would take a gigabyte of memory.
+    if (!announces and airs > 400_000) {
+        why = "too large";
+        return false;
+    }
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
 }
@@ -4323,16 +4328,48 @@ pub const Build = struct {
     /// `base`: the f16 function of the operation. Every operand has type `ty`, and so has the result.
     fn floatOp(b: *Build, base: Air.CompilerRtFunc, ty: Type, args: []const []const V) Error![]const V {
         if (!ty.isRuntimeFloat()) return no("vector operation");
-        if (b.cg.can.half and ty.floatBits(b.cg.target) == 16) return no("f16");
+        if (b.halves(ty)) half: {
+            // What an f32 rounds after one step of these is the same once it is an f16.
+            var x: [2]V = undefined;
+            const how: union(enum) { two: ir.Op, root, round: i64 } = switch (base) {
+                .__addhf3 => .{ .two = .fadd },
+                .__subhf3 => .{ .two = .fsub },
+                .__mulhf3 => .{ .two = .fmul },
+                .__divhf3 => .{ .two = .fdiv },
+                .__sqrth => if (b.cg.can.sqrt) .root else break :half,
+                .__floorh => if (b.cg.can.round) .{ .round = 1 } else break :half,
+                .__ceilh => if (b.cg.can.round) .{ .round = 2 } else break :half,
+                .__trunch => if (b.cg.can.round) .{ .round = 3 } else break :half,
+                else => break :half,
+            };
+            for (x[0..args.len], args) |*to, from| to.* = try b.conv(.fpext, .f32, .i16, from[0]);
+            const r = switch (how) {
+                .two => |op| try b.bin(op, .f32, x[0], x[1]),
+                .root => try b.un(.fsqrt, .f32, x[0]),
+                .round => |mode| try b.add(.{ .op = .fround, .ty = .f32, .a = x[0], .imm = mode }),
+            };
+            return b.keep(&.{try b.conv(.fptrunc, .i16, .f32, r)});
+        }
         const types: [3]Type = @splat(ty);
         return b.runtime(rtAt(base, b.floatIndex(ty)), types[0..args.len], args);
+    }
+    /// An f16 that instructions make an f32 and back.
+    fn halves(b: *Build, ty: Type) bool {
+        return b.cg.can.half and ty.floatBits(b.cg.target) == 16;
     }
     fn rtAt(base: Air.CompilerRtFunc, k: u32) Air.CompilerRtFunc {
         return @fromBackingInt(@intCast(@backingInt(base) + k));
     }
     fn floatCompare(b: *Build, op: std.math.CompareOperator, ty: Type, x: []const V, y: []const V) Error!V {
         const target = b.cg.target;
-        if (b.cg.can.half and ty.floatBits(target) == 16) return no("f16");
+        if (b.halves(ty)) return b.add(.{ .op = .fcmp, .ty = .f32, .cc = switch (op) {
+            .eq => .eq,
+            .neq => .ne,
+            .lt => .ult,
+            .lte => .ule,
+            .gt => .ugt,
+            .gte => .uge,
+        }, .a = try b.conv(.fpext, .f32, .i16, x[0]), .b = try b.conv(.fpext, .f32, .i16, y[0]) });
         const k = b.floatIndex(ty);
         const zero = try b.con(.i32, 0);
         const eabi = target.cpu.arch.isArm() and target.os.tag != .windows and target.os.tag != .uefi;
@@ -4370,7 +4407,12 @@ pub const Build = struct {
         const m = from.floatBits(target);
         const n = to.floatBits(target);
         if (m == n) return x;
-        if (b.cg.can.half and (m == 16 or n == 16)) return no("f16");
+        if (b.cg.can.half and (m == 16 or n == 16) and m <= 64 and n <= 64) {
+            const other: Ty = if (@max(m, n) == 64) .f64 else .f32;
+            if (other == .f32 or b.cg.can.half_double) return b.keep(&.{if (m == 16) try b.conv(.fpext, other, .i16, x[0]) else try b.conv(.fptrunc, .i16, other, x[0])});
+            // The other way it would be rounded twice.
+            if (m == 16 and b.cg.can.double) return b.keep(&.{try b.conv(.fpext, .f64, .f32, try b.conv(.fpext, .f32, .i16, x[0]))});
+        }
         const func: Air.CompilerRtFunc = switch (m) {
             16 => switch (n) {
                 32 => .__extendhfsf2,
@@ -4414,7 +4456,6 @@ pub const Build = struct {
         return null;
     }
     fn libInt(b: *Build, to: Type, from: Type, x: []const V) Error![]const V {
-        if (b.cg.can.half and from.floatBits(b.cg.target) == 16) return no("f16");
         const n = b.num(to);
         const base = rtAt(if (n.signed) .__fixhfsi else .__fixunshfsi, b.floatIndex(from));
         if (b.conversion(n.bits)) |c| {
@@ -4430,7 +4471,6 @@ pub const Build = struct {
         return b.keep(&try b.wrapWide(r[0..2].*, n));
     }
     fn libFloat(b: *Build, to: Type, from: Type, x: []const V) Error![]const V {
-        if (b.cg.can.half and to.floatBits(b.cg.target) == 16) return no("f16");
         const n = b.num(from);
         const base = rtAt(if (n.signed) .__floatsihf else .__floatunsihf, b.floatIndex(to));
         if (b.conversion(n.bits)) |c| {
@@ -6268,7 +6308,6 @@ pub const Build = struct {
                 for (x.args, types[0..x.args.len], vals[0..x.args.len]) |a, *t, *v| {
                     t.* = cg.typeOf(a);
                     v.* = try b.get(a);
-                    if (cg.can.half and t.isRuntimeFloat() and t.floatBits(cg.target) == 16) return no("f16");
                 }
                 try b.set(i, try b.runtime(x.func, types[0..x.args.len], vals[0..x.args.len]));
             },
@@ -6695,14 +6734,16 @@ pub const Build = struct {
             },
             .int_from_float, .int_from_float_optimized => {
                 const to = data.ty_op.ty;
-                const from = cg.typeOf(data.ty_op.operand);
-                if (!from.isRuntimeFloat()) return no("vector conversion");
+                const own = cg.typeOf(data.ty_op.operand);
+                if (!own.isRuntimeFloat()) return no("vector conversion");
                 if (!to.hasRuntimeBits(zcu)) return b.set(i, &.{});
-                if (b.oddFloat(from) or b.wide(to) or b.big(to) or b.farInt(b.num(to))) return b.set(i, try b.libInt(to, from, try b.get(data.ty_op.operand)));
+                const from: Type = if (b.halves(own)) .f32 else own;
+                const float = try b.floatResize(from, own, try b.get(data.ty_op.operand));
+                if (b.oddFloat(from) or b.wide(to) or b.big(to) or b.farInt(b.num(to))) return b.set(i, try b.libInt(to, from, float));
                 const t = try b.one(to);
                 const ft = try b.one(from);
                 const n = b.num(to);
-                const x = try b.get1(data.ty_op.operand);
+                const x = float[0];
                 if (n.bits == 64 and !n.signed) {
                     // Above 2^63: less that, and the bit put back.
                     const two63 = try b.con(ft, if (ft == .f32) 0x5f000000 else 0x43e0000000000000);
@@ -6716,15 +6757,17 @@ pub const Build = struct {
             },
             .float_from_int => {
                 const from = cg.typeOf(data.ty_op.operand);
-                const to = data.ty_op.ty;
-                if (!to.isRuntimeFloat()) return no("vector conversion");
+                const own = data.ty_op.ty;
+                if (!own.isRuntimeFloat()) return no("vector conversion");
+                // An integer that an f32 rounds is more than an f16 holds.
+                const to: Type = if (b.halves(own)) .f32 else own;
                 if (!from.hasRuntimeBits(zcu)) {
                     const fl = b.flat(to).?;
                     var r: [Flat.max]V = undefined;
                     for (r[0..fl.n], fl.ty[0..fl.n]) |*v, t| v.* = try b.con(t, 0);
-                    return b.set(i, r[0..fl.n]);
+                    return b.set(i, try b.floatResize(own, to, r[0..fl.n]));
                 }
-                if (b.oddFloat(to) or b.wide(from) or b.big(from) or b.farInt(b.num(from))) return b.set(i, try b.libFloat(to, from, try b.get(data.ty_op.operand)));
+                if (b.oddFloat(to) or b.wide(from) or b.big(from) or b.farInt(b.num(from))) return b.set(i, try b.floatResize(own, to, try b.libFloat(to, from, try b.get(data.ty_op.operand))));
                 const t = try b.one(to);
                 const ft = try b.one(from);
                 const n = b.num(from);
@@ -6733,10 +6776,10 @@ pub const Build = struct {
                     const half = try b.bin(.@"or", .i64, try b.imm(.shr, .i64, x, 1), try b.imm(.@"and", .i64, x, 1));
                     const h = try b.conv(.sitofp, t, .i64, half);
                     const lo = try b.conv(.sitofp, t, .i64, x);
-                    return b.set(i, &.{try b.sel(t, try b.cmp(.slt, .i64, x, try b.con(.i64, 0)), try b.bin(.fadd, t, h, h), lo)});
+                    return b.set(i, try b.floatResize(own, to, &.{try b.sel(t, try b.cmp(.slt, .i64, x, try b.con(.i64, 0)), try b.bin(.fadd, t, h, h), lo)}));
                 }
                 const w: Ty = if (n.bits > 32 or (n.bits == 32 and !n.signed)) .i64 else .i32;
-                try b.set(i, &.{try b.conv(.sitofp, t, w, try b.resize(x, ft, n.signed, w))});
+                try b.set(i, try b.floatResize(own, to, &.{try b.conv(.sitofp, t, w, try b.resize(x, ft, n.signed, w))}));
             },
             .reduce, .reduce_optimized => {
                 const ty = cg.typeOf(data.reduce.operand);

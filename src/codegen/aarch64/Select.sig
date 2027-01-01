@@ -8021,36 +8021,31 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                         const ptr_ra = try isel.allocIntReg();
                         const fill_vi = try isel.use(bin_op.rhs);
                         const fill_mat = try fill_vi.matReg(isel);
-                        const len_mat: Value.Materialize = len_mat: switch (dst_info.flags.size) {
-                            .one => .{ .vi = undefined, .ra = try isel.allocIntReg() },
-                            .many => unreachable,
-                            .slice => {
-                                var dst_len_it = dst_vi.field(dst_ty, 8, 8);
-                                const dst_len_vi = try dst_len_it.only(isel);
-                                break :len_mat try dst_len_vi.?.matReg(isel);
-                            },
-                            .c => unreachable,
-                        };
+                        // The loop counts down in it: not where the length is, which may be used later.
+                        const len_ra = try isel.allocIntReg();
 
                         const skip_label = isel.instructions.items.len;
                         _ = try isel.instructions.addOne(gpa);
-                        try isel.emit(.sub(len_mat.ra.x(), len_mat.ra.x(), .{ .immediate = 1 }));
+                        try isel.emit(.sub(len_ra.x(), len_ra.x(), .{ .immediate = 1 }));
                         try isel.emit(switch (size) {
                             else => unreachable,
-                            2 => .strh(fill_mat.ra.w(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 2 } }),
-                            4 => .str(fill_mat.ra.w(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 4 } }),
-                            8 => .str(fill_mat.ra.x(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 8 } }),
+                            2 => if (fill_mat.ra.isVector())
+                                .str(fill_mat.ra.h(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 2 } })
+                            else
+                                .strh(fill_mat.ra.w(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 2 } }),
+                            4 => .str(if (fill_mat.ra.isVector()) fill_mat.ra.s() else fill_mat.ra.w(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 4 } }),
+                            8 => .str(if (fill_mat.ra.isVector()) fill_mat.ra.d() else fill_mat.ra.x(), .{ .post_index = .{ .base = ptr_ra.x(), .index = 8 } }),
                         });
                         isel.instructions.items[skip_label] = .cbnz(
-                            len_mat.ra.x(),
+                            len_ra.x(),
                             -@as(i21, @intCast((isel.instructions.items.len - 1 - skip_label) << 2)),
                         );
                         switch (dst_info.flags.size) {
                             .one => {
                                 const len_imm = ZigType.fromInterned(dst_info.child).arrayLen(zcu);
                                 assert(len_imm > 0);
-                                try isel.movImmediate(len_mat.ra.x(), len_imm);
-                                isel.freeReg(len_mat.ra);
+                                try isel.movImmediate(len_ra.x(), len_imm);
+                                isel.freeReg(len_ra);
                                 try fill_mat.finish(isel);
                                 isel.freeReg(ptr_ra);
                                 try dst_vi.liveOut(isel, ptr_ra);
@@ -8058,10 +8053,14 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                             .many => unreachable,
                             .slice => {
                                 try isel.emit(.cbz(
-                                    len_mat.ra.x(),
+                                    len_ra.x(),
                                     @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
                                 ));
-                                try len_mat.finish(isel);
+                                // Before anything else can take its register.
+                                isel.freeReg(len_ra);
+                                var dst_len_it = dst_vi.field(dst_ty, 8, 8);
+                                const dst_len_vi = try dst_len_it.only(isel);
+                                try dst_len_vi.?.liveOut(isel, len_ra);
                                 try fill_mat.finish(isel);
                                 isel.freeReg(ptr_ra);
                                 var dst_ptr_it = dst_vi.field(dst_ty, 0, 8);
@@ -9123,11 +9122,40 @@ fn branchIf(isel: *Select, test_: union(enum) {
     });
 }
 
+/// So many registers are free, so that nothing has to come back from memory for the next values.
+fn freeRegs(isel: *Select, general: usize, vectors: usize) !void {
+    var taken: [8]Register.Alias = undefined;
+    var n: usize = 0;
+    defer for (taken[0..n]) |ra| isel.freeReg(ra);
+    for (0..general + vectors) |k| {
+        taken[n] = if (k < general) try isel.allocIntReg() else try isel.allocVecReg();
+        n += 1;
+    }
+}
+
+/// A register for the test of a branch that is selected later, called where the code it branches to
+/// starts. If no register is free, one is emptied: its value comes back from memory there. After
+/// the code of the other path that would be too late, only that path would load it.
+fn reserveForTest(isel: *Select) !Register.Alias {
+    const ra = try isel.allocIntReg();
+    isel.freeReg(ra);
+    return ra;
+}
+
+/// Before the test itself: a register is free, by loading again only what the path behind it needs.
+fn freeForTest(isel: *Select, reserved: Register.Alias) !void {
+    switch (isel.tryAllocIntReg()) {
+        .allocated => |ra| isel.freeReg(ra),
+        .fill_candidate, .out_of_registers => assert(try isel.fill(reserved)),
+    }
+}
+
 fn emitCondBr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
     const cond_br = isel.air.unwrapCondBr(air_inst_index);
 
     try isel.scope(cond_br.then_body);
     if (cond_br.branch_hints.then_cov == .poi) try isel.branchCoveragePoint();
+    const reserved = try isel.reserveForTest();
     const else_label = isel.instructions.items.len;
     const else_live_registers = isel.live_registers;
     try isel.scope(cond_br.else_body);
@@ -9135,6 +9163,7 @@ fn emitCondBr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
     try isel.merge(&else_live_registers, .{});
 
     const cond_vi = try isel.use(cond_br.condition);
+    if (cond_vi.register(isel) == null) try isel.freeForTest(reserved);
     const cond_mat = try cond_vi.matReg(isel);
     try isel.branchIf(.{ .bit_set = cond_mat.ra.x() }, else_label);
     try cond_mat.finish(isel);
@@ -9171,6 +9200,7 @@ fn emitSwitch(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
     var cond_reg: Register = undefined;
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
+        const reserved = if (cond_mat == null and !final_case) try isel.reserveForTest() else undefined;
         const next_label = isel.instructions.items.len;
         const next_live_registers = isel.live_registers;
         try isel.scope(case.body);
@@ -9181,6 +9211,7 @@ fn emitSwitch(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
         try isel.merge(&next_live_registers, .{});
         if (cond_mat == null) {
             var cond_vi = try isel.use(switch_br.operand);
+            if (cond_vi.register(isel) == null) try isel.freeForTest(reserved);
             cond_mat = try cond_vi.matReg(isel);
             cond_reg = switch (cond_int_info.bits) {
                 else => unreachable,
@@ -9251,7 +9282,7 @@ fn emitSwitch(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
                         33...64 => imm_ra.x(),
                     };
                     try isel.emit(.ccmp(
-                        cond_reg,
+                        adjusted_reg,
                         .{ .register = imm_reg },
                         .{ .n = false, .z = true, .c = false, .v = false },
                         if (case_range_index > 0) .hi else .ne,
@@ -9445,6 +9476,7 @@ fn emitTry(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
             );
     }
 
+    const reserved = try isel.reserveForTest();
     const cont_label = isel.instructions.items.len;
     const cont_live_registers = isel.live_registers;
     try isel.scope(unwrapped_try.else_body);
@@ -9457,6 +9489,7 @@ fn emitTry(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
         ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
     );
     const error_set_part_vi = try error_set_part_it.only(isel);
+    if (error_set_part_vi.?.register(isel) == null) try isel.freeForTest(reserved);
     const error_set_part_mat = try error_set_part_vi.?.matReg(isel);
     try isel.branchIf(.{ .zero = error_set_part_mat.ra.w() }, cont_label);
     try error_set_part_mat.finish(isel);
@@ -9483,12 +9516,14 @@ fn emitTryPtr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
         }
     }
 
+    const reserved = try isel.reserveForTest();
     const cont_label = isel.instructions.items.len;
     const cont_live_registers = isel.live_registers;
     try isel.scope(unwrapped_try.else_body);
     try isel.branchCoveragePoint();
     try isel.merge(&cont_live_registers, .{});
 
+    try isel.freeForTest(reserved);
     const error_set_ra = try isel.allocIntReg();
     defer isel.freeReg(error_set_ra);
     // Instructions are emitted backwards: the discriminant load must
@@ -11870,6 +11905,8 @@ fn cmp(
             },
             .neq => .ne,
         })));
+        // A comparison of optionals jumps over the rest: what must come back from memory does so above it.
+        if (lhs_vi.size(isel) <= 8) try isel.freeRegs(2, 0);
         const cset_label = isel.instructions.items.len;
 
         var part_offset = lhs_vi.size(isel);
@@ -11938,6 +11975,7 @@ fn cmp(
                 .gt => .gt,
                 .neq => .ne,
             })));
+            try isel.freeRegs(0, if (need_fcvt) 4 else 2);
             const cset_label = isel.instructions.items.len;
 
             const lhs_mat = try lhs_vi.matReg(isel);
@@ -11965,7 +12003,12 @@ fn cmp(
         },
         80, 128 => |bits| {
             try call.prepareReturn(isel);
-            try call.returnFill(isel, .r0);
+            {
+                // What leaves w0 must not go where the result comes afterwards.
+                const res_lock = isel.lockRegIfFree(res_ra);
+                defer res_lock.unlock(isel);
+                try call.returnFill(isel, .r0);
+            }
             try isel.emit(.csinc(res_ra.w(), .wzr, .wzr, .invert(cond: switch (op) {
                 .lt => .lt,
                 .lte => .le,

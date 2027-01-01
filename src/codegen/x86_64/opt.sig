@@ -60,7 +60,7 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .clz = cg.hasFeature(.lzcnt),
             .ctz = cg.hasFeature(.bmi),
             .popcnt = cg.hasFeature(.popcnt),
-            .half = true,
+            .half = cg.hasFeature(.f16c),
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
         .tail = ir.Loc.gp(opt.regalloc.scratch_gp),
@@ -810,7 +810,11 @@ const Sink = struct {
                 (if (s.avx) .{ .v_, .cvttss2si } else .{ ._, .cvttss2si })
             else if (s.avx) .{ .v_, .cvttsd2si } else .{ ._, .cvttsd2si }, r(m.d, ty), r(m.b.reg, m.from)),
             .cvt_float => {
-                const x = r(m.b.reg, m.from);
+                const x = r(m.b.reg, if (m.from == .i16) .f32 else m.from);
+                // An f16 is an `.i16`, here at the lower end of a vector register.
+                if (m.from == .i16) return cg.asmRegisterRegister(.{ .v_ps, .cvtph2 }, r(m.d, .f32), x);
+                // Rounded as the processor is set.
+                if (ty == .i16) return cg.asmRegisterRegisterImmediate(.{ .v_, .cvtps2ph }, r(m.d, .f32), x, .u(0b100));
                 const tag = if (ty == .f64) s.fl(.cvtss2, .f64) else s.fl(.cvtsd2, .f32);
                 if (s.avx) try cg.asmRegisterRegisterRegister(tag, r(m.d, ty), x, x) else try cg.asmRegisterRegister(tag, r(m.d, ty), x);
             },

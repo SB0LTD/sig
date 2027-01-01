@@ -65,6 +65,13 @@ reproduces itself.
 ### Fixed
 - ARM64 Windows: functions with 64 KB and more of variables did not compile in C, nor in Sig with a tail call.
 - ARM64 without the optimizer: an optional of an empty array as the result of a block made the compiler crash.
+- ARM64 without the optimizer: `@memset` of 2, 4 or 8-byte elements could leave the slice with a length of 0;
+  a branch, a comparison of optionals or one of two `f80` or `f128` could overwrite a value when every
+  register was in use; and a `switch` prong with several ranges of more than 32 values took the wrong
+  values. What that way cannot do goes through the optimizer, in every mode.
+- ARM64 and x86-64: functions with an `f16`, and those of more than 40,000 instructions, are optimized as well.
+- ARM64: conditional jumps of more than 32 KB (1 MB) in optimized functions.
+- The assembler takes Apple's spelling of the SHA-2 instructions, `sha256h.4s q0, q1, v2`.
 - Thumb: error traces name the right line of calls that are in each other.
 - RISC-V with 32 bits and floats of 64 (`ilp32d`): a struct of two `f64`, or of an `f64` and an integer, is
   an argument and a result of C functions in registers, as other compilers have it. It went by address.

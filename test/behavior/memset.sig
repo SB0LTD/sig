@@ -266,3 +266,32 @@ test "@memset an array field with every register in use" {
     try expect(S.fill(1, &holder, 1, &values) == 12);
     try expect(holder.array[0] == 1 and holder.array[1] == 1 and holder.array[2] == 1);
 }
+
+test "@memset of a slice keeps its length, and floats" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(comptime T: type, slice: []T, value: T) []T {
+            @memset(slice, value);
+            return slice;
+        }
+        fn check(comptime T: type) !void {
+            var buffer: [5]T = @splat(1);
+            var len: usize = 3;
+            _ = &len;
+            const filled = fill(T, buffer[0..len], 2.5);
+            try expect(filled.len == 3 and filled.ptr == &buffer);
+            for (buffer, 0..) |x, i| try expect(x == @as(T, if (i < 3) 2.5 else 1));
+        }
+    };
+    try S.check(f16);
+    try S.check(f32);
+    try S.check(f64);
+
+    var words: [4]u32 = @splat(1);
+    var len: usize = 2;
+    _ = &len;
+    const filled = S.fill(u32, words[0..len], 7);
+    try expect(filled.len == 2);
+    try expect(words[1] == 7 and words[2] == 1);
+}

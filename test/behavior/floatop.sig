@@ -1511,3 +1511,20 @@ test "result location forwarded through unary float builtins" {
     y = @trunc(@floatFromInt(S.x));
     y = @round(@floatFromInt(S.x));
 }
+
+test "two comparisons of one f80 or f128" {
+    const S = struct {
+        noinline fn same(comptime T: type, x: T, y: T) bool {
+            return (x > 0.0) == (y > x);
+        }
+    };
+    inline for (.{ f80, f128 }) |T| {
+        const inf = std.math.inf(T);
+        try expect(!S.same(T, inf, -inf));
+        try expect(!S.same(T, -inf, inf));
+        try expect(S.same(T, 1, 2));
+        try expect(!S.same(T, 2, 1));
+        try expect(!S.same(T, -1, 2));
+        try expect(S.same(T, -1, -2));
+    }
+}

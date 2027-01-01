@@ -1741,3 +1741,31 @@ test "dense switch else prong" {
     const x: [1]u32 = undefined;
     _ = S.make(.e1, &x);
 }
+
+test "a prong with several wide ranges" {
+    const S = struct {
+        noinline fn kind(byte: u8) u8 {
+            return switch (byte) {
+                '\t' => 1,
+                '\\' => 2,
+                '"' => 3,
+                0...8, 10...0x1f, 0x7f => 4,
+                0x20, 0x21, 0x23...0x5b, 0x5d...0x7e => 5,
+                0x80...0xff => 6,
+            };
+        }
+        noinline fn far(x: i32) u8 {
+            return switch (x) {
+                -90_000...-50_000, 7, 100...900, 5_000...80_000 => 1,
+                else => 2,
+            };
+        }
+    };
+    for (0..256) |i| {
+        const byte: u8 = @intCast(i);
+        const want: u8 = if (byte == '\t') 1 else if (byte == '\\') 2 else if (byte == '"') 3 else if (byte < 0x20 or byte == 0x7f) 4 else if (byte < 0x80) 5 else 6;
+        try expect(S.kind(byte) == want);
+    }
+    for ([_]i32{ -90_000, -60_000, -50_000, 7, 100, 130, 900, 5_000, 30_000, 80_000 }) |x| try expect(S.far(x) == 1);
+    for ([_]i32{ -90_001, -49_999, -1, 0, 6, 8, 99, 901, 4_999, 80_001, 100_000 }) |x| try expect(S.far(x) == 2);
+}
