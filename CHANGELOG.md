@@ -13,7 +13,7 @@ reproduces itself.
 - `-fllvm`, `-flld`, `-fclang`, `-femit-llvm-*` and the commands `clang`, `ld.lld` and `wasm-ld` are errors.
   The `-fno-` forms do nothing. `std.sig.llvm` is gone.
 - Targets that only LLVM had: Hexagon, Lanai, MSP430, NVPTX, AMD GCN, VE, XCore, ARC, C-SKY, Xtensa and
-  PA-RISC. They give a clear error.
+  PA-RISC. They give a clear error, and so does x86-64 with pointers of 32 bits (x32).
 
 ### Changed
 - C files no longer go through Aro: C is a mode of the C++ front end in zpm (`src/cxx`).
@@ -57,8 +57,24 @@ reproduces itself.
 - Debuggers see the types, variables and blocks of C and C++, find variables in registers on x86-64 and
   ARM64, and stack traces of optimized programs show inlined calls. `-gz` and `-gsplit-dwarf` work.
 - Vectors are arguments and results of C functions on every processor, in C, C++ and Sig.
+- `sig build` has steps for the other test suites: `test-standalone`, `test-cli`, `test-compiler`,
+  `test-errors`, `test-incremental`, `test-safety`, `test-stack-traces`, `test-error-traces` and
+  `test-debugger`.
 
 ### Fixed
+- RISC-V with 32 bits and floats of 64 (`ilp32d`): a struct of two `f64`, or of an `f64` and an integer, is
+  an argument and a result of C functions in registers, as other compilers have it. It went by address.
+- 32-bit Windows programs have lines and variables for debuggers, and stack traces name the right line.
+- Windows: names in stack traces are those of the functions alone, as on other systems, and the debug
+  sections of C files built with `-gdwarf` stay in the program.
+- C for Windows with MinGW: data of another DLL (`__declspec(dllimport)`) is read through its pointer.
+- ELF linker: unwinding past a function that an incremental update had replaced stopped there, and `-r` lost
+  `.eh_frame`.
+- MIPS release 6: some debug programs did not compile.
+- LoongArch with 32 bits goes through the optimizer in every mode; functions with floats made the
+  compiler crash.
+- `-femit-asm` works with `-fno-emit-bin`.
+- `sig doc` compiles again, and `b.addConfigHeader` writes the same file on every system.
 - ELF linker: the compiler could crash while it wrote the debug information of an empty block or inlined
   function, when that made the file grow.
 - ELF linker: constants with addresses in object files (`.data.rel.ro`) stayed writable in the program.
