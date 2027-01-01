@@ -14,7 +14,7 @@
   <a href="https://github.com/SB0LTD/sig/releases/latest"><img src="https://img.shields.io/github/v/release/SB0LTD/sig?label=latest&color=f7a41d&style=flat-square" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license"></a>
   <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-Zig%200.18.0--dev-blue?style=flat-square" alt="Language base: Zig 0.18.0-dev"></a>
-  <a href="#the-spoon"><img src="https://img.shields.io/badge/last%20Zig%20sync-2026--12--31-2ea44f?style=flat-square" alt="Last sync with upstream Zig"></a>
+  <a href="#the-spoon"><img src="https://img.shields.io/badge/last%20Zig%20sync-2027--01--01-2ea44f?style=flat-square" alt="Last sync with upstream Zig"></a>
 </p>
 
 <p align="center">
@@ -265,8 +265,8 @@ Where Sig stands right now, written by the sync itself:
 
 | Upstream Zig | In Sig now |
 |---|---|
-| **Latest upstream commit** | [`e861c519`](https://codeberg.org/ziglang/zig/commit/e861c5192cef44b9f1beb74f273ad62d4e653f56) of 2026-12-31 |
-| **Last sync** | 2026-12-31 |
+| **Latest upstream commit** | [`1eb6fb16`](https://codeberg.org/ziglang/zig/commit/1eb6fb16d721b772ad7f0917668e786b7a81573c) of 2026-12-31 |
+| **Last sync** | 2027-01-01 |
 | **Language and `std`** | Zig 0.18.0-dev |
 | **LLVM** | 22.1.8 |
 
