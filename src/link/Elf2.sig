@@ -10606,7 +10606,9 @@ fn mapInputSection(elf: *Elf, opts: struct {
                 .PROGBITS, .NOBITS, .X86_64_UNWIND => name: {
                     if (std.mem.startsWith(u8, opts.name, ".text.")) break :name ".text";
                     if (std.mem.startsWith(u8, opts.name, ".rodata.")) break :name ".rodata";
-                    if (std.mem.startsWith(u8, opts.name, ".data.rel.ro.")) break :name ".data.rel.ro";
+                    // Not writable once the program runs, so not `.data`.
+                    if (std.mem.eql(u8, opts.name, ".data.rel.ro") or
+                        std.mem.startsWith(u8, opts.name, ".data.rel.ro.")) break :name ".data.rel.ro";
                     if (std.mem.startsWith(u8, opts.name, ".data.")) break :name ".data";
                     if (std.mem.startsWith(u8, opts.name, ".tdata.")) break :name ".tdata";
                     if (std.mem.startsWith(u8, opts.name, ".gcc_except_table.")) break :name ".gcc_except_table";
@@ -18591,7 +18593,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
     // What `bpfImage` makes is another file anyway.
-    if (elf.mf.compacts and elf.ehdrMachine() != .BPF and !avr_image) try elf.compact();
+    if (elf.mf.compacts and (!bpf_image or elf.ehdrType() == .REL) and !avr_image) try elf.compact();
 
     try elf.addIslands();
 

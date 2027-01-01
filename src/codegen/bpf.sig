@@ -157,7 +157,8 @@ pub fn generate(
     const opt = @import("bpf/opt.sig");
     if (try opt.generate(pt, func_index, air, liveness.*.?)) |mir| return mir;
     const why = opt.reason();
-    if (mod == zcu.root_mod) return zcu.codegenFail(nav, "not supported for BPF: {s}", .{why});
+    const own = mod == zcu.root_mod and !std.mem.eql(u8, zcu.comp.root_name, "compiler_rt");
+    if (own) return zcu.codegenFail(nav, "not supported for BPF: {s}", .{why});
     // The standard library and compiler_rt have functions that no program for this processor
     // calls. It is an error where one is: this one calls a function that does not exist, whose
     // name says why. The linker leaves out what is not called.

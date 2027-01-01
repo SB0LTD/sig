@@ -179,6 +179,12 @@ for v in 0 1 2 3; do
   test "$(od -An -tx1 -j16 -N4 "$obj" | tr -d ' \n')" = 0100f700
   build lib "sbpfv$v" "$TMP/$v.a" sbpf_solana_deep_probe.sig -static
   test "$(head -c 7 "$TMP/$v.a")" = '!<arch>'
+  # Each function in a section of its own, as the compiler's library has them: a program in C and
+  # one in Sig that link that object say whether there is anything in these sections.
+  build obj "sbpfv$v" "$obj" sbpf_solana_deep_probe.sig -ffunction-sections
+  "$SIG" build-lib -dynamic -target sbf-solana-solana -mcpu "sbpfv$v" -OReleaseSafe --Sig-lib-dir "$ROOT/lib" \
+    --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" -femit-bin="$TMP/o$v.so" "$obj"
+  test "$(wc -c < "$TMP/o$v.so")" -gt 400
   echo "sbpf-solana: version $v, object file and static library passed"
 done
 

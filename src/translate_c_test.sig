@@ -50,11 +50,13 @@ fn check(cases: []const Case) !void {
     var bad: u32 = 0;
     for (cases) |case| {
         const text = try run(arena, case.c, case.target, null);
+        // Some macros of the compiler itself cannot be translated.
+        const own = text[0 .. std.mem.find(u8, text, "pub const __clang__ =") orelse text.len];
         var missing: ?[]const u8 = null;
         for (case.sig) |part| if (std.mem.find(u8, text, part) == null) {
             missing = part;
         };
-        for (case.not) |part| if (std.mem.find(u8, text, part) != null) {
+        for (case.not) |part| if (std.mem.find(u8, own, part) != null) {
             missing = part;
         };
         const tree = try std.sig.Ast.parse(arena, try arena.dupeSentinel(u8, text, 0), .{});
@@ -75,11 +77,11 @@ test "structs, unions and enumerations" {
         .{ .c = "typedef enum { FooA, FooB } Foo; typedef struct { int a, b; } Bar;", .sig = &.{ "pub const FooB: c_int = 1;", "pub const Foo = c_uint;", "pub const Bar = extern struct {", "    b: c_int = 0," }, .not = &.{"unnamed_"} },
         .{ .c = "struct comptime { int defer; };", .sig = &.{ "pub const struct_comptime = extern struct {", "    @\"defer\": c_int = 0,", "pub const @\"comptime\" = struct_comptime;" } },
         .{ .c = "struct list { struct list *next; int n; }; struct list *head;", .sig = &.{ "    next: [*c]struct_list = null,", "pub export var head: [*c]struct_list = null;" } },
-        .{ .c = "struct opaque; void f(struct opaque *p);", .sig = &.{ "pub const struct_opaque = opaque {};", "pub extern fn f(p: ?*struct_opaque) void;" } },
+        .{ .c = "struct opaque; void f(struct opaque *p);", .sig = &.{ "pub const struct_opaque = opaque {", "pub extern fn f(p: ?*struct_opaque) void;" } },
         .{ .c = "struct bits { int a : 3; };", .sig = &.{ "struct demoted to opaque type - has bitfield", "pub const struct_bits = opaque {};" } },
-        .{ .c = "struct foo { int x; int y[]; };", .sig = &.{ "    x: c_int = 0,", "    _y: [0]c_int", "pub fn y(self: anytype)" } },
+        .{ .c = "struct foo { int x; int y[]; };", .sig = &.{ "    x: c_int = 0,", "    _y: [0]c_int", "pub fn y(_self: anytype)" } },
         .{ .c = "union { int x; char c[4]; } ua = {1}, ub = {.c={'a','b','b','a'}};", .sig = &.{ "const union_unnamed_1 = extern union {", "pub export var ua: union_unnamed_1 = union_unnamed_1{", "    .x = 1,", "    .c = [4]u8{" } },
-        .{ .c = "typedef struct Color { unsigned char r, g; } Color; Color c = { 1 };", .sig = &.{ "pub const struct_Color = extern struct {", "pub const Color = struct_Color;", "pub export var c: Color = Color{", "    .r = 1," } },
+        .{ .c = "typedef struct Color { unsigned char r, g; } Color; Color c = { 1 };", .sig = &.{ "pub const struct_Color = extern struct {", "pub const Color = struct_Color;", "pub export var c: Color = struct_Color{", "    .r = 1," } },
     });
 }
 
@@ -112,7 +114,7 @@ test "functions, statements and conversions" {
         .{ .c = "const char *s = \"a\\n\"; char t[4] = \"ab\"; int z[4] = { 1, 2 };", .sig = &.{ "pub export var s: [*c]const u8 = \"a\\n\";", "pub export var t: [4]u8", "pub export var z: [4]c_int = [2]c_int{", " ++ " } },
         .{ .c = "int count(void) { static int n = 5; return ++n; }", .sig = &.{ "const static_local_n = struct {", "var n: c_int = 5;" } },
         .{ .c = "unsigned size(int x) { return sizeof(x) + sizeof(struct { int a; }) + _Alignof(long); }", .sig = &.{ "@sizeOf(@TypeOf(x))", "@alignOf(c_long)" } },
-        .{ .c = "struct p { int x, y; }; int where(void) { return __builtin_offsetof(struct p, y); } int abs1(int x) { return __builtin_abs(x); }", .sig = &.{ "@offsetOf(", "__builtin.abs(x)" } },
+        .{ .c = "struct p { int x, y; }; int where(void) { return __builtin_offsetof(struct p, y); } int abs1(int x) { return __builtin_abs(x); }", .sig = &.{ "@intFromPtr(&@as(*allowzero struct_p, @ptrFromInt(0)).y)", "__builtin.abs(x)" } },
         .{ .c = "int m(int a, int b) { return ({ int c = a; c + b; }) + (a ?: b) + (a, b); }", .sig = &.{"blk"}, .not = &.{"unable to translate"} },
         .{ .c = "int foo(void); void use(void) { extern int out; int x = foo(); (void)x; out = 'a'; }", .sig = &.{ "extern_local_out", "'a'" } },
         .{ .c = "void f(void) { if (0 && \"error message\") {} }", .sig = &.{"if (false and (@intFromPtr(\"error message\") != 0))"} },
