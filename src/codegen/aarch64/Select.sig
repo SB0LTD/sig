@@ -4511,31 +4511,28 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                             try isel.emit(.fmov(dst_ra.x(), .{ .register = src_mat.ra.d() }));
                             try src_mat.finish(isel);
                         },
-                        80 => switch (dst_int_info.signedness) {
-                            .signed => {
-                                const src_vi = try isel.use(ty_op.operand);
-                                var dst_hi16_it = dst_vi.value.field(dst_ty, 8, 8);
-                                const dst_hi16_vi = try dst_hi16_it.only(isel);
-                                if (try dst_hi16_vi.?.defReg(isel)) |dst_hi16_ra| {
-                                    var src_hi16_it = src_vi.field(src_ty, 8, 8);
-                                    const src_hi16_vi = try src_hi16_it.only(isel);
-                                    const src_hi16_mat = try src_hi16_vi.?.matReg(isel);
-                                    try isel.emit(.sbfm(dst_hi16_ra.x(), src_hi16_mat.ra.x(), .{
-                                        .N = .doubleword,
-                                        .immr = 0,
-                                        .imms = 16 - 1,
-                                    }));
-                                    try src_hi16_mat.finish(isel);
-                                }
-                                var dst_lo64_it = dst_vi.value.field(dst_ty, 0, 8);
-                                const dst_lo64_vi = try dst_lo64_it.only(isel);
-                                if (try dst_lo64_vi.?.defReg(isel)) |dst_lo64_ra| {
-                                    var src_lo64_it = src_vi.field(src_ty, 0, 8);
-                                    const src_lo64_vi = try src_lo64_it.only(isel);
-                                    try src_lo64_vi.?.liveOut(isel, dst_lo64_ra);
-                                }
-                            },
-                            else => try dst_vi.value.move(isel, ty_op.operand),
+                        80 => {
+                            const src_vi = try isel.use(ty_op.operand);
+                            var dst_hi16_it = dst_vi.value.field(dst_ty, 8, 8);
+                            const dst_hi16_vi = try dst_hi16_it.only(isel);
+                            if (try dst_hi16_vi.?.defReg(isel)) |dst_hi16_ra| {
+                                var src_hi16_it = src_vi.field(src_ty, 8, 8);
+                                const src_hi16_vi = try src_hi16_it.only(isel);
+                                const src_hi16_mat = try src_hi16_vi.?.matReg(isel);
+                                // Nobody says what the other 48 bits of an f80 are.
+                                try isel.emit(switch (dst_int_info.signedness) {
+                                    .signed => .sbfm(dst_hi16_ra.x(), src_hi16_mat.ra.x(), .{ .N = .doubleword, .immr = 0, .imms = 16 - 1 }),
+                                    .unsigned => .ubfm(dst_hi16_ra.x(), src_hi16_mat.ra.x(), .{ .N = .doubleword, .immr = 0, .imms = 16 - 1 }),
+                                });
+                                try src_hi16_mat.finish(isel);
+                            }
+                            var dst_lo64_it = dst_vi.value.field(dst_ty, 0, 8);
+                            const dst_lo64_vi = try dst_lo64_it.only(isel);
+                            if (try dst_lo64_vi.?.defReg(isel)) |dst_lo64_ra| {
+                                var src_lo64_it = src_vi.field(src_ty, 0, 8);
+                                const src_lo64_vi = try src_lo64_it.only(isel);
+                                try src_lo64_vi.?.liveOut(isel, dst_lo64_ra);
+                            }
                         },
                         128 => {
                             const src_vi = try isel.use(ty_op.operand);
@@ -16658,7 +16655,6 @@ pub const CallAbiIterator = struct {
                     0 => unreachable,
                     1 => continue :type_key .{ .simple_type = .bool },
                     2...8 => it.integer(isel, wip_vi),
-                    9...16 => |size| it.integers(isel, wip_vi, .{ 8, size - 8 }),
                     else => it.indirect(isel, wip_vi),
                 },
                 // The has-value flag byte sits at offset `child_size`. It can be read as

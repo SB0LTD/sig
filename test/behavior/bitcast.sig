@@ -652,3 +652,20 @@ test "@bitCast to vectors of f80 and f128" {
     try static.doTheTest();
     try comptime static.doTheTest();
 }
+
+test "@bitCast of an f80 has no bits but its own" {
+    const S = struct {
+        const R = struct { s: f80, e: i32 };
+        noinline fn give(x: u80, e: i32) R {
+            return .{ .s = @bitCast(x), .e = e };
+        }
+        // An f16 among them: some processors then have another generator of code.
+        noinline fn take(x: u80, h: f16) bool {
+            const r = give(x, @trunc(h + 1));
+            return @as(u80, @bitCast(r.s)) == x and @as(i80, @bitCast(r.s)) == @as(i80, @bitCast(x)) and r.e == 4;
+        }
+    };
+    try expect(S.take(1 << 79, 3));
+    try expect(S.take(0xbfff_8000_0000_0000_0000, 3));
+    try expect(S.take(0x3fff_8000_0000_0000_0000, 3));
+}
