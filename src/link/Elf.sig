@@ -1256,6 +1256,8 @@ fn parseDso(
 
     var parsed = try SharedObject.parse(gpa, io, &header, handle, class32.isSmall(target));
     errdefer parsed.deinit(gpa);
+    // The name table moved from the header.
+    gop.key_ptr.* = parsed.soname() orelse fallback_soname;
 
     const duped_path: Path = .{
         .root_dir = dso.path.root_dir,

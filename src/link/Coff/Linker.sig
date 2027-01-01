@@ -1517,11 +1517,33 @@ fn indexMember(l: *Linker, archive_index: u32, offset: u32, bytes: []const u8) E
 fn addLazy(l: *Linker, archive_index: u32, offset: u32, name: []const u8) Error!void {
     const index = try l.global(name);
     const symbol = &l.symbols.items[index];
+    if (symbol.kind == .lazy and try l.isFromNamedLibrary(name, archive_index, offset)) {
+        // The program says which library it means, so that one goes before others with the name.
+        symbol.archive = archive_index;
+        symbol.archive_offset = offset;
+        return;
+    }
     if (symbol.kind != .undefined or symbol.fallback != none) return;
     symbol.kind = .lazy;
     symbol.archive = archive_index;
     symbol.archive_offset = offset;
     if (symbol.referenced) try l.pending.append(l.arena, index);
+}
+
+/// Whether the member imports `name` from the library in its `ImportHint`.
+fn isFromNamedLibrary(l: *Linker, name: []const u8, archive_index: u32, offset: u32) Error!bool {
+    if (l.import_hints.count() == 0) return false;
+    const hint = l.import_hints.get(std.mem.cutPrefix(u8, name, imp_prefix) orelse name) orelse return false;
+    const archive = l.archives.items[archive_index];
+    const member = readMember(archive, offset) orelse return false;
+    const bytes = try l.contents(archive, member);
+    if (bytes.len < 20 or read16(bytes, 0) != 0 or read16(bytes, 2) != 0xffff or read16(bytes, 4) != 0) return false;
+    const symbol = cString(bytes, 20) orelse return false;
+    const dll = cString(bytes, 21 + symbol.len) orelse return false;
+    return std.ascii.eqlIgnoreCase(
+        if (hasDllExtension(dll)) std.fs.path.stem(dll) else dll,
+        if (hasDllExtension(hint.library)) std.fs.path.stem(hint.library) else hint.library,
+    );
 }
 
 /// Import libraries of LINK.EXE have objects with the parts of the import table that belong to no
@@ -3530,6 +3552,7 @@ fn buildExports(l: *Linker) Error!void {
             previous.data = previous.data or e.data;
             previous.constant = previous.constant or e.constant;
             previous.private = previous.private or e.private;
+            previous.import_name = previous.import_name orelse e.import_name;
             continue;
         }
         l.exports.items[count] = e;
@@ -5521,6 +5544,36 @@ test "imports by name and by number from an archive" {
         try testing.expectEqual(@as(u16, 0x25ff), read16(image.at(jump), 0));
         try testing.expectEqual(slots, jump + 6 + read32(image.at(jump + 2), 0));
         try testing.expectEqual(slots + 16, 0x100b + read32(image.at(0x1007), 0));
+    }
+}
+
+test "the library that the program names goes before others" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    for ([_]bool{ true, false }) |with_index| {
+        var options = test_options;
+        options.import_hints = &.{.{ .symbol = "f", .library = "two", .is_code = true }};
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try import_user.build(arena) });
+        for ([_][]const u8{ "one.dll", "Two.dll", "three.dll" }) |dll| {
+            const members = [_][]const u8{
+                try testImport(arena, .x86_64, "f", dll, 0, 1, 0),
+                try testImport(arena, .x86_64, "g", dll, 0, 1, 0),
+            };
+            const archive = try testArchive(arena, with_index, &members, &.{ "__imp_f", "f", "__imp_g", "g" }, &.{ 0, 0, 1, 1 });
+            try l.addInput(.{ .path = dll, .bytes = archive });
+        }
+        const image = try linkTest(&l);
+        const imports, _ = image.directoryAt(directory.imports);
+        const table = image.at(imports);
+        for ([_][]const u8{ "Two.dll", "one.dll" }, [_][]const u8{ "f", "g" }) |dll, name| {
+            const entry = for (0..2) |i| {
+                if (std.mem.eql(u8, image.string(read32(table, 20 * i + 12)), dll)) break table[20 * i ..];
+            } else return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(name, image.string(read32(image.at(read32(entry, 0)), 0) + 2));
+        }
     }
 }
 

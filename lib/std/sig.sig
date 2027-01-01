@@ -2050,15 +2050,17 @@ pub fn buildExeSubprocess(
                 while (it.next()) |prefixed_path| {
                     const prefix: Server.Message.PathPrefix = @fromBackingInt(@intCast(prefixed_path[0] - 1));
                     const sub_path = prefixed_path[1..];
+                    var diagnostic: Cache.Manifest.AddDiscoveredPathDiagnostic = undefined;
                     man.addDiscoveredPath(.{
                         .discovered_path = .{ .prefixed = .{
                             .prefix = @intCast(@backingInt(prefix)),
                             .sub_path = sub_path,
                         } },
+                        .diagnostic = &diagnostic,
                     }) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
-                        else => |e| {
-                            log.err("adding {t} {s} to cache failed: {t}", .{ prefix, sub_path, e });
+                        error.FileSystemFailure => {
+                            log.err("adding {t} {s} to cache failed: {f}", .{ prefix, sub_path, diagnostic });
                             return error.AlreadyReported;
                         },
                     };

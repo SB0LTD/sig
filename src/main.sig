@@ -3503,7 +3503,7 @@ fn buildOutputType(
 
     create_module.dirs = dirs;
     create_module.opts.emit_bin = emit_bin != .no;
-    create_module.opts.any_linker_scripts = linker_script != null or version_script != null or linker_defsyms.items.len != 0;
+    create_module.opts.icf = icf;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
 
     const main_mod = try createModule(gpa, arena, io, &create_module, 0, null, color, environ_map);
@@ -4576,7 +4576,7 @@ fn serve(
     const io = comp.io;
 
     var server: Server = .{ .in = in, .out = out };
-    try server.serveStringMessage(.zig_version, build_options.version);
+    try server.serveStringMessage(.zig_version, build_options.sig_version);
 
     try server.serveConfig(.{ .flags = .{
         .link_mode = comp.config.link_mode,

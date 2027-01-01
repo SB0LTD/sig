@@ -750,10 +750,11 @@ pub fn mergeTypes(
 }
 pub fn warnLeftOut(name: []const u8, err: error{ Invalid, Unsupported }) void {
     // The program is right without it: the file's functions just have no source.
-    log.warn("debug information of {s} is left out: {s}", .{ name, switch (err) {
-        error.Unsupported => "it is in another file or of an unknown kind",
-        error.Invalid => "it is damaged",
-    } });
+    switch (err) {
+        // All objects in the C library of MSVC are like this.
+        error.Unsupported => log.debug("debug information of {s} is left out: it is in another file or of an unknown kind", .{name}),
+        error.Invalid => log.warn("debug information of {s} is left out: it is damaged", .{name}),
+    }
 }
 
 /// Writes the PDB. The first `globals_end` bytes of the symbols are globals, the others publics;

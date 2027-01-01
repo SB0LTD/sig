@@ -162,6 +162,7 @@ pub fn addCases(ctx: *LinkContext) void {
             ,
         });
         bar.root_module.linkLibrary(foo);
+        bar.link_z_notext = true;
 
         case.verifyObjdump(bar.getEmittedBin(), &.{
             "-s",
@@ -695,19 +696,19 @@ pub fn addCases(ctx: *LinkContext) void {
         // to make sure that it ignores them rather than emitting an error.
 
         const sframe_asm_source: []const u8 =
-            \\.section .sframe, "a", @0x6ffffff4
-            \\.word 0xdee2 # sfp_magic = SFRAME_MAGIC
-            \\.byte 2      # sfp_version = SFRAME_VERSION_2
-            \\.byte 0      # sfp_flags = 0
-            \\.byte 3      # shf_abi_arch = SFRAME_ABI_AMD64_ENDIAN_LITTLE
-            \\.byte 0      # sfh_cfa_fixed_fp_offset = 0
-            \\.byte 0      # sfh_cfa_fixed_ra_offset = 0
-            \\.byte 0      # sfh_auxhdr_len = 0
-            \\.word 0      # sfh_num_fdes = 0
-            \\.word 0      # sfh_num_fres = 0
-            \\.word 0      # sfh_fre_len = 0
-            \\.word 0      # sfh_fdeoff = 0
-            \\.word 0      # sfh_freoff = 0
+            \\.section .sframe, "a", %0x6ffffff4
+            \\.word 0xdee2
+            \\.byte 2
+            \\.byte 0
+            \\.byte 3
+            \\.byte 0
+            \\.byte 0
+            \\.byte 0
+            \\.word 0
+            \\.word 0
+            \\.word 0
+            \\.word 0
+            \\.word 0
             \\
         ;
         const obj = case.addObject(.{
@@ -737,11 +738,14 @@ pub fn addCases(ctx: *LinkContext) void {
         run_exe.expectStdErrEqual("get_number() = 1234\n");
     }
 
-    if (ctx.includeTest("size_reloc_addend")) |case| {
+    if (ctx.includeTest("size_reloc_addend")) |case| case: {
+        // Other processors have no relocation for the size of a symbol.
+        if (!ctx.target.result.cpu.arch.isX86()) break :case;
+
         const exe = case.addExecutable(.{
             .name = "test",
             .sig_source_bytes =
-            \\extern const arr_size: u64;
+            \\extern const arr_size: usize;
             \\pub fn main() void {
             \\    std.debug.print("arr_size: {d}\n", .{arr_size});
             \\}
@@ -766,8 +770,9 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_layout")) |case| case: {
-        // The newer linker does not read linker scripts, and libc startup code is not needed here.
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        // libc startup code is not needed here. The headers stay in front of the first section, in the
+        // same page: that is where the program finds its thread-local variables.
+        if (ctx.link_libc) break :case;
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -807,8 +812,8 @@ pub fn addCases(ctx: *LinkContext) void {
             \\SECTIONS
             \\{
             \\    absolute = 0x1230 + 4;
-            \\    . = BASE;
-            \\    .table : ALIGN(4K) {
+            \\    . = BASE + SIZEOF_HEADERS;
+            \\    .table : ALIGN(16) {
             \\        table_start = .;
             \\        KEEP(*(SORT_BY_NAME(.table.*)))
             \\        table_end = .;
@@ -836,7 +841,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_assert")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
 
         const exe = case.addExecutable(.{
             .name = "test",
@@ -855,7 +860,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("version_script")) |case| case: {
-        if (ctx.use_new_linker or !ctx.link_libc) break :case;
+        if (!ctx.link_libc) break :case;
 
         const lib = case.addLibrary(.dynamic, .{
             .name = "lib",
@@ -898,7 +903,7 @@ pub fn addCases(ctx: *LinkContext) void {
 
     // The options below are not in the linker for incremental builds.
     if (ctx.includeTest("wrap")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const obj = case.addObject(.{
             .name = "obj",
             .sig_source_bytes =
@@ -924,7 +929,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("defsym")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const exe = case.addLinkCommand("test", &.{source(ctx,
             \\extern const answer: u8;
             \\extern fn other_name() u32;
@@ -941,7 +946,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("identical_code")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const obj = case.addObject(.{
             .name = "obj",
             // Never called. `first` and `second` refer to equal functions, `third` to another one.
@@ -997,30 +1002,29 @@ pub fn addCases(ctx: *LinkContext) void {
         case.addRunFile(none).expectStdErrEqual("false false false false\n");
     }
 
-    if (ctx.includeTest("build_id")) |case| case: {
-        if (ctx.use_new_linker) break :case;
+    if (ctx.includeTest("build_id")) |case| {
         const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{"--build-id=0x0123456789abcdef"});
         case.checkElf(exe, &.{ "build-id", "0123456789abcdef" });
         case.addRunFile(exe).expectStdErrEqual("hello\n");
     }
 
     if (ctx.includeTest("emit_relocs")) |case| case: {
+        // Only the older linker has it for these.
+        if (ctx.use_new_linker and ctx.target.result.cpu.arch.isRiscv()) break :case;
         // The self-hosted code generator does not keep all relocations.
-        if (ctx.use_new_linker) break :case;
         const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{"--emit-relocs"});
         case.checkElf(exe, &.{"relocs"});
         case.addRunFile(exe).expectStdErrEqual("hello\n");
     }
 
-    if (ctx.includeTest("zlib_debug_sections")) |case| case: {
-        if (ctx.use_new_linker) break :case;
+    if (ctx.includeTest("zlib_debug_sections")) |case| {
         const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{ "-fno-strip", "--compress-debug-sections=zlib" });
         case.checkElf(exe, &.{ "zlib", ".debug_info" });
         case.addRunFile(exe).expectStdErrEqual("hello\n");
     }
 
     if (ctx.includeTest("thin_archive")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const obj = case.addObject(.{
             .name = "obj",
             .sig_source_bytes =
@@ -1045,7 +1049,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_firmware")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const exe = case.addExecutable(.{
             .name = "test",
             .pic = false,
@@ -1118,7 +1122,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_region_full")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const exe = case.addExecutable(.{
             .name = "test",
             .pic = false,
@@ -1130,7 +1134,7 @@ pub fn addCases(ctx: *LinkContext) void {
             \\SECTIONS { .text : { *(.text .text.*) } > tiny }
             \\
         ));
-        case.expectLinkErrors(exe, .{ .contains = "line 2: .text does not fit into the memory region tiny" });
+        case.expectLinkErrors(exe, .{ .contains = "error: line 2: .text does not fit into the memory region tiny: /?/ bytes too many" });
     }
 
     if (ctx.includeTest("linker_script_pie")) |case| case: {
@@ -1186,7 +1190,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("linker_script_far_call")) |case| case: {
-        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        if (ctx.link_libc) break :case;
         const exe = case.addExecutable(.{
             .name = "test",
             .pic = false,
@@ -1209,7 +1213,7 @@ pub fn addCases(ctx: *LinkContext) void {
         exe.setLinkerScript(ctx.b.addWriteFiles().add("far.ld",
             \\SECTIONS
             \\{
-            \\    . = 32M;
+            \\    . = 32M + SIZEOF_HEADERS;
             \\    .rodata : { *(.rodata .rodata.*) }
             \\    .text : ALIGN(CONSTANT(MAXPAGESIZE)) { *(.text .text.*) }
             \\    . = ALIGN(CONSTANT(MAXPAGESIZE));

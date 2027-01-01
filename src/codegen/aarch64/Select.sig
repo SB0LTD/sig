@@ -3757,8 +3757,8 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                         // If the target turns out to be a *local* named label, this
                         // placeholder is overwritten with a real `adr` below.
                         try isel.emit(switch (sr.part) {
-                            .page => .adrp(sr.reg, 0),
-                            .lo12 => .add(sr.reg, sr.reg, .{ .immediate = 0 }),
+                            .page => if (sr.is_adr) .adr(sr.reg, 0) else .adrp(sr.reg, 0),
+                            .lo12 => .add(sr.reg, sr.from.?, .{ .immediate = 0 }),
                         });
                     },
                     .adr_label => |al| {
@@ -3950,6 +3950,8 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
             // page-hi21, add -> abs-lo12). Local named-label refs were resolved above.
             for (pending_refs[0..pending_refs_len], 0..) |p, i| {
                 if (sym_ref_local[i]) continue;
+                if (p.ref.is_adr and isel.target.ofmt == .macho)
+                    return isel.fail("Mach-O files cannot say `adr {s}`: use adrp and add", .{p.ref.name});
                 const final_index = asm_start + (asm_len - 1 - p.slot);
                 if (symbol_navs.get(p.ref.name.ptr)) |nav| {
                     try isel.nav_relocs.append(gpa, .{

@@ -3894,28 +3894,13 @@ const link_targets = blk: {
             .use_new_linker = true,
         },
 
-        // Linux, with the linker for all ELF targets (src/link/Elf.sig)
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .none,
-            },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .gnu,
-            },
-            .link_libc = true,
-        },
         .{
             .target = .{
                 .cpu_arch = .aarch64,
                 .os_tag = .linux,
                 .abi = .none,
             },
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3924,6 +3909,7 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3931,6 +3917,7 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3939,6 +3926,7 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3946,6 +3934,7 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3954,6 +3943,7 @@ const link_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3961,6 +3951,7 @@ const link_targets = blk: {
                 .os_tag = .linux,
                 .abi = .eabihf,
             },
+            .use_new_linker = true,
         },
         .{
             .target = .{
@@ -3969,6 +3960,7 @@ const link_targets = blk: {
                 .abi = .gnueabihf,
             },
             .link_libc = true,
+            .use_new_linker = true,
         },
     };
 };

@@ -631,7 +631,8 @@ fn emitReloc(
             const kind_sb0: @TypeOf(sb0.*).RelocKind = switch (decoded.decode()) {
                 else => unreachable,
                 .pc_relative_addressing => |pc| switch (pc.group.op) {
-                    .adr, .adrp => .adr_prel_pg_hi21,
+                    .adr => .adr_prel_lo21,
+                    .adrp => .adr_prel_pg_hi21,
                 },
                 .add_subtract_immediate => |add_subtract_immediate| switch (kind) {
                     .direct, .got_load => .add_abs_lo12,

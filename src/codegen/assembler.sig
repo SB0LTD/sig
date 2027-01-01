@@ -74,6 +74,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .elf => .elf,
             .coff => .coff,
             .macho => .macho,
+            // For the instructions in functions: these formats hold bytes as ELF's sections do.
+            .raw, .hex => .elf,
             else => return null,
         },
         // The others that have both orders have an architecture for each.

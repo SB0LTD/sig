@@ -110,8 +110,11 @@ pub fn FullPanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
         pub const call = panicFn;
         pub fn callFormat(first_return_address: ?usize, comptime format: []const u8, args: anytype) noreturn {
             @branchHint(.cold);
+            // Nobody would read the message.
+            if (use_trap_panic and &panicFn == &defaultPanic) @trap();
             const trunc_text = "...";
-            var buffer: [0x1000]u8 = undefined;
+            // All variables of a function for BPF have 4096 bytes, or 512 in the kernel.
+            var buffer: [if (builtin.cpu.arch.isBpf()) 0x100 else 0x1000]u8 = undefined;
             var writer: Writer = .fixed(&buffer);
             const message: []const u8 = if (writer.print(format, args)) |_| writer.buffered() else |_| m: {
                 // In this case, `NoSpaceLeft` will show up in the error return trace, which is

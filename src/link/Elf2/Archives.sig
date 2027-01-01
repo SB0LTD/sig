@@ -16,7 +16,8 @@ const Archives = @This();
 
 pub const Member = struct {
     path: std.Build.Cache.Path,
-    name: []const u8,
+    /// None for a file of its own, which a thin archive names.
+    name: ?[]const u8,
     offset: u64,
     size: u64,
     used: bool = false,
@@ -60,7 +61,7 @@ pub fn add(
     comptime ElfN: type,
     endian: std.lang.Endian,
     path: std.Build.Cache.Path,
-    name: []const u8,
+    name: ?[]const u8,
     fr: *Io.File.Reader,
     offset: u64,
     size: u64,
@@ -69,7 +70,7 @@ pub fn add(
     const index: u32 = @intCast(archives.members.items.len);
     try archives.members.append(gpa, .{
         .path = path,
-        .name = try arena.dupe(u8, name),
+        .name = if (name) |n| try arena.dupe(u8, n) else null,
         .offset = offset,
         .size = size,
     });

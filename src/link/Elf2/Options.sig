@@ -98,8 +98,6 @@ fn readScript(
             return diags.failParse(path, "this linker only supports SECTIONS for static programs at fixed addresses on {t}{s}", .{ arch, hint(comp) });
         if (options.emit_relocs)
             return diags.failParse(path, "this linker does not support --emit-relocs together with SECTIONS{s}", .{hint(comp)});
-        if (comp.getTarget().cpu.arch.isArm())
-            return diags.failParse(path, "this linker does not support SECTIONS for {t}{s}", .{ comp.getTarget().cpu.arch, hint(comp) });
     }
 
     // What the script uses has to be found and to stay.

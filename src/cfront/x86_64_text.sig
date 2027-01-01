@@ -60,12 +60,20 @@ const Text = struct {
         return t.dynamic or t.frame.realign != 0;
     }
     /// Where vector register number `i` of the saved ones is, from rbp. Tables want multiples of
-    /// 16 from where they start counting, which is rsp or, with `byFrame`, rbp - 240.
+    /// 16 from where they start counting, which is rsp or, with `byFrame`, rbp - `tableBase`.
     fn vectorAt(t: *const Text, i: u32) i32 {
         const pushed: i32 = 8 * @as(i32, @popCount(t.frame.saved_gp));
         if (t.byFrame()) return -up16(pushed) - 16 * @as(i32, @intCast(i + 1));
         const size: i32 = @intCast(t.frame.size);
         return -pushed - @as(i32, @intCast(t.extra)) - size + up16(size) + 16 * @as(i32, @intCast(i));
+    }
+
+    /// How far below rbp the tables of Windows say the frame begins. Not below rsp: Windows goes up from
+    /// frame to frame and refuses a handler's frame that lies under one it has left already.
+    fn tableBase(t: *const Text) i32 {
+        const pushed: u32 = 8 * @as(u32, @popCount(t.frame.saved_gp));
+        const saved = std.mem.alignForward(u32, pushed, 16) + 16 * @as(u32, @popCount(t.saved_sse));
+        return @intCast(@min(240, @max(saved, (pushed + t.extra + t.frame.size) & ~@as(u32, 15))));
     }
 
     fn reserve(t: *Text, total: u32) Error!void {
@@ -129,14 +137,18 @@ const Text = struct {
         try t.seh("\t.seh_pushreg %rbp\n", .{});
         try t.p("\tmovq %rsp, %rbp\n", .{});
         try t.cfi("\t.cfi_def_cfa_register %rbp\n", .{});
-        if (t.byFrame()) try t.seh("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", .{});
+        const base = t.tableBase();
+        if (t.byFrame()) {
+            if (base != 0) try t.seh("\t.seh_stackalloc {d}\n", .{base});
+            try t.seh("\t.seh_setframe %rbp, {d}\n", .{base});
+        }
         var k: i32 = 0;
         for (0..16) |n| if ((fr.saved_gp >> @intCast(n)) & 1 != 0) {
             const name = gp(@intCast(n), .i64);
             k += 1;
             try t.p("\tpushq {s}\n", .{name});
             try t.cfi("\t.cfi_offset {s}, {d}\n", .{ name, -16 - 8 * k });
-            if (t.byFrame()) try t.seh("\t.seh_savereg {s}, {d}\n", .{ name, 240 - 8 * k }) else try t.seh("\t.seh_pushreg {s}\n", .{name});
+            if (t.byFrame()) try t.seh("\t.seh_savereg {s}, {d}\n", .{ name, base - 8 * k }) else try t.seh("\t.seh_pushreg {s}\n", .{name});
         };
         const total = t.extra + fr.size;
         if (total != 0) {
@@ -149,7 +161,7 @@ const Text = struct {
             const off = t.vectorAt(i);
             i += 1;
             try t.p("\tmovups %xmm{d}, {d}(%rbp)\n", .{ n, off });
-            const from: i32 = if (t.byFrame()) 240 else 8 * @as(i32, @popCount(fr.saved_gp)) + @as(i32, @intCast(total));
+            const from: i32 = if (t.byFrame()) base else 8 * @as(i32, @popCount(fr.saved_gp)) + @as(i32, @intCast(total));
             try t.seh("\t.seh_savexmm %xmm{d}, {d}\n", .{ n, off + from });
         };
         try t.seh("\t.seh_endprologue\n", .{});
@@ -756,7 +768,7 @@ pub const Around = struct {
     }
     pub fn end(x: Around, l: *Function) Error!void {
         const m = l.m;
-        if (l.pads) |p| if (m.format == .coff) {
+        if (l.pads) |p| if (m.hasSeh()) {
             // The table follows what the unwinder knows of the function.
             try m.print("\t.seh_handlerdata\n", .{});
             try p.table(p.ctx, p);
@@ -774,7 +786,7 @@ pub const Around = struct {
                 try p.table(p.ctx, p);
             }
             try m.print("\t.fnend\n", .{});
-        } else if (l.pads) |p| if (m.format != .coff) try p.table(p.ctx, p);
+        } else if (l.pads) |p| if (!m.hasSeh()) try p.table(p.ctx, p);
     }
 };
 

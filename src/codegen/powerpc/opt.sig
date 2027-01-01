@@ -865,6 +865,8 @@ fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
             if (ip.getNav(nav).getExtern(ip) == null and !(config.pic and config.output_mode != .Exe)) return .thread;
             return if (long) .thread_toc else if (config.pic) .thread_relative else .thread_absolute;
         },
+        // A variable of C's library may be in another file.
+        .name => true,
         else => false,
     };
     if (long) return if (far) .table else .toc;
@@ -1043,7 +1045,11 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *ppc.Code, syms: []cons
     for (refs[0..p.nr]) |*r| {
         const sym = syms[r.m.aux];
         if (r.m.op == .sym) {
-            try o.address(r, reach(cx, sym), dataOf(sym) orelse return no("address of a library function"));
+            const to = switch (sym) {
+                .name => |x| try o.name(x, false, false),
+                else => dataOf(sym) orelse return no("address of something without one"),
+            };
+            try o.address(r, reach(cx, sym), to);
             continue;
         }
         const last = r.m.op == .tail;

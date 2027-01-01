@@ -190,6 +190,8 @@ pub const RelocKind = enum {
     branch26,
     /// ADRP page-relative high 21 bits.
     adr_prel_pg_hi21,
+    /// ADR immediate: the distance itself.
+    adr_prel_lo21,
     /// ADD immediate low 12 bits (unscaled).
     add_abs_lo12,
     /// LDST unsigned immediate low 12 bits (scaled by access size).
@@ -1887,6 +1889,13 @@ fn applyReloc(sb0: *Sb0, image: []u8, reloc: Reloc, site_vaddr: u64, diags: anyt
                 return;
             };
             aarch64.writeAdrInst(pages, image[site_off..][0..4]);
+        },
+        .adr_prel_lo21 => {
+            const distance = std.math.cast(i21, target_vaddr - @as(i64, @intCast(site_vaddr))) orelse {
+                sb0.overflow(diags, reloc, site_vaddr, target_vaddr);
+                return;
+            };
+            aarch64.writeAdrInst(distance, image[site_off..][0..4]);
         },
         .add_abs_lo12 => {
             aarch64.writeAddImmInst(@truncate(@as(u64, @bitCast(target_vaddr))), image[site_off..][0..4]);

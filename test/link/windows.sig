@@ -262,7 +262,15 @@ pub fn addCases(ctx: *LinkContext) void {
                 \\}
                 ,
             });
-            exe_reloc_err.root_module.addObject(abs);
+            // More than 2 GiB from any image.
+            exe_reloc_err.root_module.addObject(case.addObject(.{
+                .name = "abs-far",
+                .asm_source_bytes =
+                \\.globl foo
+                \\foo = 0x1000
+                \\
+                ,
+            }));
             case.expectLinkErrors(exe_reloc_err, .{
                 .contains = "error: symbol foo is out of reach for /?/",
             });
@@ -539,6 +547,7 @@ pub fn addCases(ctx: *LinkContext) void {
             \\ticks=KERNEL32.GetTickCount
             \\
         );
+        lib.win32_module_definition.?.addStepDependencies(&lib.step);
         const exe = case.addExecutable(.{
             .name = "test",
             .sig_source_bytes =
@@ -635,7 +644,7 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
-    // Equal functions are one in a program without debug information.
+    // Equal functions are one where that is asked for.
     if (ctx.includeTest("identical-functions")) |case| {
         const obj = case.addObject(.{
             .name = "obj",
@@ -648,12 +657,10 @@ pub fn addCases(ctx: *LinkContext) void {
             \\  return which == 0 ? (void *)first : which == 1 ? (void *)second : (void *)third;
             \\}
             ,
-            .c_source_flags = &.{ "-O1", "-ffunction-sections" },
+            // What is checked for undefined behavior names its place in the source.
+            .c_source_flags = &.{ "-O1", "-ffunction-sections", "-fno-sanitize=undefined" },
         });
-        const exe = case.addExecutable(.{
-            .name = "test",
-            .strip = true,
-            .sig_source_bytes =
+        const main = ctx.b.addWriteFiles().add("main.sig",
             \\extern fn first(x: c_int) c_int;
             \\extern fn second(x: c_int) c_int;
             \\extern fn third(x: c_int) c_int;
@@ -663,12 +670,9 @@ pub fn addCases(ctx: *LinkContext) void {
             \\    if (address(0) != address(1)) return 2;
             \\    return @intFromBool(address(0) == address(2));
             \\}
-            ,
-        });
-        exe.root_module.addObject(obj);
-
-        const run = case.addRunArtifact(exe);
-        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+        );
+        const exe = case.addLinkCommand("test.exe", &.{ main, obj.getEmittedBin() }, &.{ "-fstrip", "--icf=all" });
+        case.addRunFile(exe).addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
     if (ctx.includeTest("uefi")) |case| {

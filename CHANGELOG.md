@@ -6,30 +6,55 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 
 ## [Unreleased]
 
+Sig no longer contains or uses LLVM, Clang or LLD. Sig alone builds every release, and a release
+reproduces itself.
+
+### Removed
+- `-fllvm`, `-flld`, `-fclang`, `-femit-llvm-*` and the commands `clang`, `ld.lld` and `wasm-ld` are errors.
+  The `-fno-` forms do nothing. `std.sig.llvm` is gone.
+- Targets that only LLVM had: Hexagon, Lanai, MSP430, NVPTX, AMD GCN, VE, XCore, ARC, C-SKY, Xtensa and
+  PA-RISC. They give a clear error.
+
+### Changed
+- C files no longer go through Aro: C is a mode of the C++ front end in zpm (`src/cxx`).
+- The newer ELF linker is the default for every ELF target. It links about three times as fast.
+  `-fno-new-linker` picks the older one.
+- M68k: `long double` has 80 bits (an ABI change).
+- Linker options that Sig does not implement are errors. They were ignored before.
+
 ### Added
-- An optimizer of our own for x86-64 and ARM64 (SB0), written in Sig and free of allocators. It
-  lives in zpm (`src/opt`), and release builds take it from the commit in
-  `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
-  values in registers, repeated work removed, loops over arrays on vectors. LLVM
-  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
-  covers atomics, integers up to 128 bits and thread-local variables.
-- Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
-  with threads and thread-local variables. Before, this backend made programs only for SB0.
-- ARM64 programs built without LLVM copy and compare memory in blocks, no longer byte by byte.
-- Without LLVM and LLD, optimized and Debug programs for Linux on x86, ARM and Thumb, RISC-V (32 and
-  64 bits), LoongArch, PowerPC, MIPS, s390x, SPARC and 68000, for WebAssembly, AVR and Solana, and for
-  32-bit Windows. Debuggers see their lines and variables.
-- C and C++ files compile without Clang (`-fno-llvm`), with a front end of our own: C through Aro, C++ in
-  zpm (`src/cxx`). It builds musl, libc++, libc++abi and libunwind. The same C++ programs, with
-  exceptions, threads, `std::format`, `<regex>`, `<filesystem>` and `<ranges>`, print the same on 15
-  processors. What C++ is missing is in zpm's `docs/CXX.md`; the ABI of Microsoft is.
-- An assembler of our own for `.s` and `.S` files, inline and global assembly.
-- `ar` and import libraries are written without LLVM, linker scripts are read without LLD, and Windows
-  programs built without LLVM have a PDB.
-- `-fstack-protector` works without LLVM in Sig code. C and C++ code compiled without Clang has no such
-  check yet. Undefined behavior in C stops the program in the safe modes, as it does with Clang.
+- An optimizer of our own, written in Sig and free of allocators, for every processor Sig has. It lives in
+  zpm (`src/opt`), and release builds take it from the commit in `ci/zpm.commit`. `SIG_OPTIMIZER=off` in
+  the environment turns it off, `SIG_OPT_OFF` leaves out passes by name.
+- Code for x86 and x86-64, ARM, Thumb and ARM64, RISC-V, LoongArch, PowerPC, MIPS, s390x, SPARC, 68000,
+  AVR, WebAssembly, Solana sBPF v0 to v3 and Linux eBPF v1 to v4 (with BTF, maps and ksyms).
+- C, C++, Objective-C and Objective-C++ (macOS, with ARC and blocks) in a front end of our own. It builds
+  musl, libc++, libc++abi and libunwind, and takes `*-windows-msvc` as well. What is missing is in zpm's
+  `docs/CXX.md`.
+- C and C++: `<immintrin.h>` up to AVX2 and AVX-512 on vectors of 128 and 256 bits, `arm_neon.h`,
+  `arm_sve.h`, `arm_acle.h` and `wasm_simd128.h`; `target("...")`, `asm goto`, `_Float16`, soft-float
+  targets and atomics of 16 bytes.
+- Windows with Visual C++'s headers and libraries: `<windows.h>` in C and C++ up to C++20 for x86-64, ARM64 and
+  32-bit x86, with exceptions, objects by value, `__ptr32`, `__ptr64` and, on 32 bits, `__asm { }` and
+  `__declspec(naked)`.
+- `sig cc` works as a compiler driver for make, CMake and autoconf.
+- An assembler of our own for `.s` and `.S` files, inline and global assembly, with the vector
+  instructions of every processor above.
+- `-flto`: small functions are copied between files of C, C++ and Sig, and from archives.
+- ELF linker: IFUNC, calls beyond the reach of a branch on ARM, Thumb, ARM64 and PowerPC,
+  `--hash-style=both`, constructor priorities, `--icf`, and linker scripts for PIE, shared libraries and
+  thread-local variables.
+- COFF linker: PDB files, `sig lld-link` with the command line of link.exe, several inputs in one object.
+- `ar` and import libraries are written by Sig.
+- The stack protector, stack probes, `-fcf-protection`, `-mbranch-protection`, `-fsanitize-thread`,
+  `-ffuzz` and the checks for undefined behavior work on C, C++ and Sig code.
+- Debuggers see the types, variables and blocks of C and C++, find variables in registers on x86-64 and
+  ARM64, and stack traces of optimized programs show inlined calls. `-gz` and `-gsplit-dwarf` work.
+- Vectors are arguments and results of C functions on every processor, in C, C++ and Sig.
 
 ### Fixed
+- Inline assembly for ARM64 in debug builds takes symbols next to operands, `adrp %[x], name`.
+- ELF linker: `--icf` also folds functions on ARM.
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
   compilations, when several ran at once. Windows returns it for a valid call that opens
   a cache file. `std.Io` now repeats the call.

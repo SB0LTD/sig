@@ -60,6 +60,8 @@ pub const Pads = struct {
     number: u32 = 0,
     first: []const u8 = "",
     last: []const u8 = "",
+    /// 32-bit Visual C++: the table, of a function that is in the list of Windows (x86_text.sig).
+    listed: ?[]const u8 = null,
     ctx: *anyopaque,
     table: *const fn (ctx: *anyopaque, pads: *const Pads) Module.Error!void,
 

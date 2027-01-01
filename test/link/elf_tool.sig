@@ -49,6 +49,8 @@ fn check(comptime Class: type, bytes: []const u8, args: []const [:0]const u8) !v
             if (!shdr.flags.shf.COMPRESSED) return error.NotCompressed;
             const chdr = read(Class.Chdr, bytes, offset);
             if (chdr.type != .ZLIB) return error.WrongCompression;
+            // That of the C library alone is tiny.
+            if (chdr.size < 0x1_0000) return error.ProgramWithoutDebugInformation;
             var reader: std.Io.Reader = .fixed(bytes[offset + @sizeOf(Class.Chdr) ..][0 .. size - @sizeOf(Class.Chdr)]);
             var window: [std.compress.flate.max_window_len]u8 = undefined;
             var decompress: std.compress.flate.Decompress = .init(&reader, .zlib, &window);

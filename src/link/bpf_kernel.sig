@@ -115,6 +115,8 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
     for (pieces) |*p| {
         // Addresses in constants are refused below, so nobody has to write to them.
         if (std.mem.startsWith(u8, p.section, ".data.rel.ro")) p.section = ".rodata";
+        // libbpf gives variables that start as zeros a map of their own, by this name.
+        if (std.mem.eql(u8, p.section, ".data") and p.write and std.mem.allEqual(u8, p.bytes, 0)) p.section = ".bss";
         const gop = try sections.getOrPut(arena, p.section);
         const s = gop.value_ptr;
         if (!gop.found_existing) s.* = .{ .code = p.code };

@@ -255,7 +255,7 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         } else {
             hidden = true;
             out.ret = .{ .memory = .{ .in = Loc.stack(0), .out = eax } };
-            if (r.more) {
+            if (r.more or info.cc == .x86_thiscall_mingw) {
                 out.ret.memory.in = Loc.gp(r.ints[0]);
                 ni = 1;
             } else at = 4;
@@ -404,7 +404,10 @@ pub const name_places = struct {
 /// How the address of a thread-local variable is found; null: not known for this system.
 pub fn threadLocal(target: *const std.Target, zcu: *const Zcu, nav: InternPool.Nav.Index) ?as.How {
     if (target.ofmt == .coff) return .tls_fs;
-    if (target.os.tag != .linux) return null;
+    switch (target.os.tag) {
+        .linux, .freebsd, .netbsd, .dragonfly, .illumos => {},
+        else => return null,
+    }
     const config = &zcu.comp.config;
     // Only the program itself has its variables at a distance from the thread pointer that is known
     // when it starts. An object file that is not position-independent can only become part of one.

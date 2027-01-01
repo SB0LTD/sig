@@ -109,10 +109,27 @@ pub const Case = struct {
     pub fn addRunFile(self: *const Case, exe: Build.LazyPath) *Step.Run {
         const ctx = self.ctx;
         const run_step = Step.Run.create(ctx.b, ctx.b.fmt("run {s} {s}", .{ self.prefix, ctx.target_desc }));
+        // The build system only knows of an emulator for what it compiled itself. Programs with a
+        // dynamic libc need one for the emulator as well.
+        const target = &ctx.target.result;
+        if (target.cpu.arch != ctx.b.graph.host.result.cpu.arch and target.os.tag == .linux and !ctx.link_libc) {
+            if (emulator(target)) |name| run_step.addThirdPartyEnabledArgQemu(.{ .enabled = name });
+        }
         run_step.addFileArg2(exe, .{});
         run_step.skip_foreign_checks = true;
         ctx.step.dependOn(&run_step.step);
         return run_step;
+    }
+
+    fn emulator(target: *const std.Target) ?[]const u8 {
+        return switch (target.cpu.arch) {
+            .x86 => "qemu-i386",
+            .x86_64 => "qemu-x86_64",
+            .aarch64 => "qemu-aarch64",
+            .arm => "qemu-arm",
+            .riscv64 => "qemu-riscv64",
+            else => null,
+        };
     }
 
     /// `test/link/elf_tool.sig`
@@ -175,6 +192,11 @@ pub const Case = struct {
         const snapshot_name = self.snapshotName(scope) catch @panic("OOM");
         const snapshot_sub_path = ctx.b.pathJoin(&.{ "test/link/snapshots/", snapshot_name });
 
+        // The snapshots have the relocations and pointers of x86-64. What others get still has to be
+        // valid.
+        const has_snapshot = scope.arch or ctx.target.result.cpu.arch == .x86_64;
+        if (!has_snapshot and ctx.update_step != null) return;
+
         // Many tests may read the same snapshot, so only use the first one to update.
         // If there are differences in output, they will show up on the next test run.
         if (ctx.update_step != null) {
@@ -198,7 +220,7 @@ pub const Case = struct {
 
             const snapshot_update_path = run_step.captureStdOut(.{});
             update_step.addCopyFileToSource(snapshot_update_path, snapshot_sub_path);
-        } else {
+        } else if (has_snapshot) {
             run_step.addCheck(.{ .expect_stdout_snapshot = ctx.b.path(snapshot_sub_path) });
         }
 
@@ -289,10 +311,18 @@ fn createModule(self: *const Link, overlay: OverlayOptions) *Build.Module {
         });
     }
     if (overlay.asm_source_bytes) |bytes| {
-        mod.addAssemblyFile(write_files.add("a.s", bytes));
+        mod.addAssemblyFile(write_files.add("a.s", self.pointers(bytes)));
     }
 
     return mod;
+}
+
+/// The tests have `.quad` for an address.
+fn pointers(self: *const Link, bytes: []const u8) []const u8 {
+    if (self.target.result.ptrBitWidth() != 32) return bytes;
+    const gpa = self.b.allocator;
+    const long = std.mem.replaceOwned(u8, gpa, bytes, ".quad ", ".long ") catch @panic("OOM");
+    return std.mem.replaceOwned(u8, gpa, long, ".balign 8", ".balign 4") catch @panic("OOM");
 }
 
 const OverlayOptions = struct {

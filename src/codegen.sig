@@ -735,6 +735,53 @@ pub fn generateSymbol(
     }
 }
 
+/// Whether a variable that starts as `val` can start as zeros only, and so needs no room in a file.
+/// What is undefined keeps its pattern where the mode promises one.
+pub fn isZero(zcu: *Zcu, val: InternPool.Index, mode: std.lang.OptimizeMode) bool {
+    const ip = &zcu.intern_pool;
+    const ty = ip.typeOf(val);
+    return switch (ip.indexToKey(val)) {
+        .undef => switch (mode) {
+            .debug, .safe => !Type.fromInterned(ty).hasRuntimeBits(zcu),
+            .fast, .small => true,
+        },
+        .simple_value => |x| x != .true,
+        .int => {
+            var space: Value.BigIntSpace = undefined;
+            return Value.fromInterned(val).toBigInt(&space, zcu).eqlZero();
+        },
+        .error_union => |x| switch (x.val) {
+            .err_name => false,
+            .payload => |payload| isZero(zcu, payload, mode),
+        },
+        .enum_tag => |x| isZero(zcu, x.int, mode),
+        .float => |x| switch (x.storage) {
+            .f16 => |f| @as(u16, @bitCast(f)) == 0,
+            .f32 => |f| @as(u32, @bitCast(f)) == 0,
+            .f64 => |f| @as(u64, @bitCast(f)) == 0,
+            .f80 => |f| @as(u80, @bitCast(f)) == 0,
+            .f128 => |f| @as(u128, @bitCast(f)) == 0,
+        },
+        .ptr => |x| x.base_addr == .int and x.byte_offset == 0,
+        .slice => |x| isZero(zcu, x.ptr, mode) and isZero(zcu, x.len, mode),
+        // One that is not null has a byte that says so, unless its value is never zero.
+        .opt => |x| x.val == .none,
+        .aggregate => |x| switch (x.storage) {
+            .bytes => |bytes| std.mem.allEqual(u8, bytes.toSlice(ip.aggregateTypeLenIncludingSentinel(ty), ip), 0),
+            .elems => |elems| for (elems) |elem| {
+                if (!isZero(zcu, elem, mode)) break false;
+            } else true,
+            .repeated_elem => |elem| isZero(zcu, elem, mode) and switch (ip.indexToKey(ty)) {
+                .array_type => |array| array.sentinel == .none or isZero(zcu, array.sentinel, mode),
+                else => true,
+            },
+        },
+        .un => |x| (x.tag == .none or isZero(zcu, x.tag, mode)) and isZero(zcu, x.val, mode),
+        .@"bitpack" => |x| isZero(zcu, x.backing_int_val, mode),
+        else => false,
+    };
+}
+
 fn lowerPtr(
     bin_file: *link.File,
     pt: Zcu.PerThread,

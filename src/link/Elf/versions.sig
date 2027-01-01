@@ -169,20 +169,25 @@ fn hideReferenced(elf_file: *Elf, ref: Elf.Ref, esym: elf.Elf64.Sym) void {
 }
 
 fn assignSymbol(elf_file: *Elf, file_index: File.Index, sym: *Symbol, original_name: []const u8) !void {
-    const script: ?*VersionScript = if (elf_file.version_script) |*vs| vs else null;
     if (VersionedName.parse(original_name)) |versioned| {
-        const index = (if (script) |s| s.versionIndex(versioned.version) else null) orelse {
+        const index = (if (elf_file.version_script) |*s| s.versionIndex(versioned.version) else null) orelse index: {
             if (!elf_file.base.isDynLib()) return;
-            return elf_file.failFile(file_index, "symbol {s} has version {s}, which the version script does not define", .{
-                original_name, versioned.version,
-            });
+            if (elf_file.opts.version_script != null)
+                return elf_file.failFile(file_index, "symbol {s} has version {s}, which the version script does not define", .{
+                    original_name, versioned.version,
+                });
+            // Without a script the names say which versions there are.
+            if (elf_file.version_script == null) elf_file.version_script = .{};
+            const versions = &elf_file.version_script.?.versions;
+            try versions.append(elf_file.base.comp.gpa, .{ .name = versioned.version });
+            break :index @as(u15, @intCast(versions.items.len - 1 + VersionScript.first_version_index));
         };
         sym.version_index = .{ .VERSION = index, .HIDDEN = !versioned.is_default };
         // Mentions in the script count as used.
-        _ = script.?.find(versioned.base);
+        _ = elf_file.version_script.?.find(versioned.base);
         return;
     }
-    const index = (script orelse return).find(original_name) orelse return;
+    const index = (if (elf_file.version_script) |*s| s else return).find(original_name) orelse return;
     sym.version_index = .{ .VERSION = index, .HIDDEN = false };
 }
 

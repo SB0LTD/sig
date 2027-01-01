@@ -2262,7 +2262,11 @@ fn runCommand(
             error.InvalidExe, // cpu arch mismatch
             error.FileNotFound, // can happen with a wrong dynamic linker path
             => interpret: {
-                const producer_index = arg0.producer.value orelse break :interpret;
+                const producer_index = arg0.producer.value orelse {
+                    // Nothing says for which processor a file is that no step here compiled.
+                    if (err == error.InvalidExe and allow_skip) return error.MakeSkipped;
+                    break :interpret;
+                };
                 const producer_step = producer_index.ptr(conf);
                 const producer = producer_step.extended.get(conf.extra).compile;
                 switch (producer.flags3.kind) {

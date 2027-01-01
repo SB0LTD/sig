@@ -119,8 +119,6 @@ pub const Options = struct {
     any_unwind_tables: bool = false,
     any_dyn_libs: bool = false,
     any_c_source_files: bool = false,
-    /// A linker script, a version script or `--defsym`.
-    any_linker_scripts: bool = false,
     any_non_stripped: bool = false,
     any_error_tracing: bool = false,
     link_libc: ?bool = null,
@@ -408,13 +406,7 @@ pub fn resolve(options: Options) ResolveError!Config {
                 if (options.use_new_linker == false) return error.OldLinkerLacksTargetSupport;
                 break :b true;
             },
-            .both => {},
-            .prefer_old => break :b options.use_new_linker orelse false,
-            .prefer_new => {
-                if (options.use_new_linker) |x| break :b x;
-                // The newer linker refuses some scripts, such as those with sections for ARM.
-                break :b options.incremental or !options.any_linker_scripts;
-            },
+            .both => break :b options.use_new_linker orelse true,
         };
 
         if (options.use_new_linker) |x| break :b x;

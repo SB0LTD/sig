@@ -3155,6 +3155,8 @@ fn navSection(
     coff: *Coff,
     zcu: *Zcu,
     nav_resolved: @typeInfo(@FieldType(InternPool.Nav, "resolved")).optional.child,
+    /// It starts as zeros.
+    zero: bool,
 ) !Symbol.Index {
     const ip = &zcu.intern_pool;
     const default: String, const attributes: ObjectSectionAttributes =
@@ -3164,6 +3166,8 @@ fn navSection(
             .@".text", .{ .read = true, .execute = true },
         } else if (nav_resolved.@"const") .{
             .@".rdata", .{ .read = true, .initialized = true },
+        } else if (zero and nav_resolved.@"linksection" == .none) .{
+            .@".bss", .{ .read = true, .write = true, .uninitialized = true },
         } else .{
             .@".data", .{ .read = true, .write = true, .initialized = true },
         };
@@ -5788,10 +5792,13 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const nmi = try coff.navMapIndex(zcu, nav_index);
     const si = nmi.symbol(coff);
     log.debug("updateNav({f}) = {d}", .{ nav.fqn.fmt(ip), si });
+    // An update could give it another value.
+    const zero = !coff.base.comp.config.incremental and !nav.resolved.?.@"const" and
+        codegen.isZero(zcu, nav.resolved.?.value, zcu.navFileScope(nav_index).mod.?.optimize_mode);
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
+                const sec_si = try coff.navSection(zcu, nav.resolved.?, zero);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
@@ -5814,7 +5821,13 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
         break :ni sym.ni.unwrap().?;
     };
 
-    {
+    if (zero) {
+        // The bytes of a new node are zero.
+        const size = Type.fromInterned(nav.resolved.?.type).abiSize(zcu);
+        try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(size));
+        si.get(coff).setSize(coff, @intCast(size));
+        try si.applyLocationRelocs(coff);
+    } else {
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(gpa, &coff.mf, &nw);
         defer nw.deinit();
@@ -5922,7 +5935,7 @@ fn updateFuncInner(
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
+                const sec_si = try coff.navSection(zcu, nav.resolved.?, false);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const mod = zcu.navFileScope(func.owner_nav).mod.?;

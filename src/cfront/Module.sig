@@ -295,10 +295,10 @@ pub fn deinit(m: *Module) void {
 pub fn isKernel(m: *const Module) bool {
     return m.arch.isBpf() and m.bpf.solana == null;
 }
-/// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and so has 32-bit
+/// Unwind information as `.cfi_` directives. 64-bit Windows has its own, and so has 32-bit
 /// ARM: `Function.ehabi`. Of WebAssembly only the engine knows the frames.
 pub fn hasCfi(m: *const Module) bool {
-    return m.o.unwind_tables and m.format != .coff and !machine.isArm32(m.arch) and !machine.isWasm(m.arch);
+    return m.o.unwind_tables and !m.hasSeh() and !machine.isArm32(m.arch) and !machine.isWasm(m.arch);
 }
 /// Whether there is more than one thread. WebAssembly has them only with two of its features;
 /// without them a thread-local variable is one like the others.
@@ -487,7 +487,11 @@ pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, re
                 .bss => ".bss",
                 .tdata, .tbss => ".tls$",
             };
-            try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(base), flags });
+            // Only a section with a name that decides over it can be left out or merged by a linker.
+            if (own and name.len == 0 and kind != .tdata and kind != .tbss) {
+                const whole = try m.fmtText("{s}${s}", .{ base, link });
+                try m.print("\t.section {s},\"{s}\",one_only,{s}\n", .{ try m.quoted(whole), flags, try m.quoted(link) });
+            } else try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(base), flags });
         },
     }
 }

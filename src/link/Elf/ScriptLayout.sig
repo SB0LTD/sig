@@ -171,6 +171,8 @@ pub fn load(elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
+    if (comp.zcu != null)
+        return diags.failParse(path, "the older linker cannot apply a linker script to Sig code, leave out -fno-new-linker", .{});
     if (elf_file.script != null)
         return diags.failParse(path, "a linker script cannot be applied to an existing file, link again from the start", .{});
 

@@ -4196,7 +4196,8 @@ pub fn resolveLazyPath(
         .source_path => |sp| try packagePath(maker, arena, sp.owner, sp.sub_path.slice(c)),
         .relative => |relative| try relativePath(maker, arena, relative, stepByIndex(maker, asking_step_index)),
         .generated => |gen| {
-            const base = generatedPath(maker, gen.index);
+            const base = generatedFile(maker, gen.index).toPath(maker.graph) orelse
+                return stepByIndex(maker, asking_step_index).fail(maker, "a file that it needs comes from a step that did not run before it", .{});
             var file_path = base;
             for (0..gen.flags.up) |_| {
                 file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse {

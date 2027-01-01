@@ -716,8 +716,9 @@ fn scanSections(
             // TODO: do we need to validate or parse anything from these?
             .LLVM_ADDRSIG => {},
             .LLVM_DEPENDENT_LIBRARIES => {},
-            .X86_64_UNWIND => {},
+            .X86_64_UNWIND => {}, // also `ARM_EXIDX`
             .GNU_SFRAME => {},
+            .ARM_ATTRIBUTES => {},
 
             else => try d.warn("section {q} has unknown type '0x{x}'", .{ section.name, section.type }),
         }
@@ -2892,6 +2893,7 @@ fn relocTypeLen(
             .GLOB_DAT,
             .RELATIVE,
             .ADDR64,
+            .UADDR64,
             .REL64,
             .TOC,
             .DTPMOD64,

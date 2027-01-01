@@ -68,6 +68,8 @@ pub const Piece = struct {
     tls: bool = false,
     /// Keeps its name if no pattern selects it.
     keeps_name: bool = false,
+    /// The linker made it, and it comes directly behind that piece, wherever that is.
+    after: ?u32 = null,
 
     // The result.
     address: u64 = 0,
@@ -411,6 +413,7 @@ fn plan(l: *ScriptLayout) Error!void {
     var unplaced: std.array_hash_map.String(std.ArrayList(u32)) = .empty;
     for (l.pieces, 0..) |*piece, n| {
         const i: u32 = @intCast(n);
+        if (piece.after != null) continue;
         if (l.script.findInput(piece.file, piece.name)) |match| {
             if (commands[match.command].section.isDiscard()) continue;
             try lists[match.command].append(arena, l.entryFor(match, i));
@@ -450,6 +453,21 @@ fn plan(l: *ScriptLayout) Error!void {
         l.setType(&output, false);
         for (list.items) |i| l.pieces[i].output = @intCast(l.outputs.items.len);
         try l.outputs.append(arena, output);
+    }
+
+    for (l.pieces, 0..) |*piece, n| {
+        const before = piece.after orelse continue;
+        const output = &l.outputs.items[l.pieces[before].output orelse continue];
+        const at = for (output.items, 1..) |item, at| {
+            if (item == .piece and item.piece == before) break at;
+        } else unreachable;
+        const items = try arena.alloc(Item, output.items.len + 1);
+        @memcpy(items[0..at], output.items[0..at]);
+        items[at] = .{ .piece = @intCast(n) };
+        @memcpy(items[at + 1 ..], output.items[at..]);
+        output.items = items;
+        piece.output = l.pieces[before].output;
+        l.addTo(output, @intCast(n));
     }
 
     // What the script does not mention stays in the order of the kinds.

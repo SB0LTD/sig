@@ -1529,7 +1529,11 @@ pub const CreateDiagnostic = union(enum) {
                 cache.which,
                 cache.err,
             }),
-            .open_output_bin => |err| try w.print("failed to open output binary: {t}", .{err}),
+            .open_output_bin => |err| switch (err) {
+                // See `failOpen`.
+                error.AlreadyReported => try w.writeAll("the output binary cannot be made"),
+                else => try w.print("failed to open output binary: {t}", .{err}),
+            },
         }
     }
 
@@ -1538,6 +1542,15 @@ pub const CreateDiagnostic = union(enum) {
         return error.CreateFail;
     }
 };
+
+/// What a linker says about its options is only in `link_diags`, which goes away together with `comp`.
+fn failOpen(comp: *const Compilation, diag: *CreateDiagnostic, err: link.File.OpenError) error{CreateFail} {
+    for (comp.link_diags.msgs.items) |*msg| {
+        std.log.err("{s}", .{msg.msg});
+        for (msg.notes) |*note| std.log.info("{s}", .{note.msg});
+    }
+    return diag.fail(.{ .open_output_bin = err });
+}
 
 pub const CreateError = error{
     OutOfMemory,
@@ -2131,7 +2144,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                         .root_dir = .cwd(),
                         .sub_path = path,
                     }, lf_open_opts) catch |err| {
-                        return diag.fail(.{ .open_output_bin = err });
+                        return comp.failOpen(diag, err);
                     };
                 }
             },
@@ -2181,7 +2194,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                         .sub_path = cache_rel_path,
                     };
                     comp.bin_file = link.File.open(arena, comp, emit, lf_open_opts) catch |err| {
-                        return diag.fail(.{ .open_output_bin = err });
+                        return comp.failOpen(diag, err);
                     };
                 }
             },

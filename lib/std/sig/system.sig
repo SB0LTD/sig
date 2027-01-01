@@ -1029,9 +1029,7 @@ fn detectOsVersion(
         .linux => {
             const uts = posix.uname();
             const release = mem.sliceTo(&uts.release, 0);
-            const version_end = mem.findNone(u8, release, "0123456789.") orelse release.len;
-
-            if (std.SemanticVersion.parse(release[0..version_end])) |ver| {
+            if (std.SemanticVersion.parse(linuxVersion(release))) |ver| {
                 return .{ .semver = ver };
             } else |err| switch (err) {
                 error.Overflow,
@@ -1151,6 +1149,25 @@ fn detectOsVersion(
     }
 
     return null;
+}
+
+/// The version in the name of a kernel: three numbers. WSL and some others have a fourth, their own.
+fn linuxVersion(release: []const u8) []const u8 {
+    var end = mem.findNone(u8, release, "0123456789.") orelse release.len;
+    var dots: u32 = 0;
+    for (release[0..end], 0..) |c, i| {
+        if (c != '.') continue;
+        dots += 1;
+        if (dots == 3) end = i;
+    }
+    return release[0..end];
+}
+
+test linuxVersion {
+    try std.testing.expectEqualStrings("6.6.87", linuxVersion("6.6.87.2-microsoft-standard-WSL2"));
+    try std.testing.expectEqualStrings("6.8.0", linuxVersion("6.8.0-31-generic"));
+    try std.testing.expectEqualStrings("3.2.102", linuxVersion("3.2.102"));
+    try std.testing.expectEqualStrings("", linuxVersion("rolling"));
 }
 
 fn resolveCpuAndFeatures(

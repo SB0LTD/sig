@@ -257,7 +257,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     try s.text.appendSlice(arena, included.items);
     // Nothing there would look at the tables that `-fexceptions` gives a program in C.
     if (s.o.c and cpp_target.neverUnwinds(job.target)) s.o.exceptions = false;
-    if (s.o.msvc and s.o.exceptions and job.target.os.tag != .uefi and x.cpu.arch != .x86 and x.emit != .preprocessed) {
+    if (s.o.msvc and s.o.exceptions and job.target.os.tag != .uefi and x.emit != .preprocessed) {
         // In front of the program's macros; the result of the preprocessor gets it when it is compiled.
         const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
         const line = try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path});
@@ -363,6 +363,8 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         try s.text.appendSlice(arena, "#define __riscv_i 2001000\n");
         for ([_]Extension{
             .{ .m, "m", 2000000 },   .{ .a, "a", 2001000 },   .{ .f, "f", 2002000 },   .{ .d, "d", 2002000 },
+            .{ .m, "zmmul", 1000000 }, .{ .a, "zaamo", 1000000 }, .{ .a, "zalrsc", 1000000 }, .{ .c, "zca", 1000000 },
+            .{ .zicsr, "zicsr", 2000000 }, .{ .zifencei, "zifencei", 2000000 },
             .{ .c, "c", 2000000 },   .{ .zba, "zba", 1000000 }, .{ .zbb, "zbb", 1000000 }, .{ .zbs, "zbs", 1000000 },
         }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, "#define __riscv_{s} {d}\n", .{ p[1], p[2] });
         const Pair = struct { F, []const u8 };
@@ -373,6 +375,8 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2" },
             .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4" },
         }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, define, .{p[1]});
+        if (cpu.hasAll(.riscv, &.{ .c, .d })) try s.text.appendSlice(arena, "#define __riscv_zcd 1000000\n");
+        try s.text.print(arena, define, .{if (cpu.has(.riscv, .unaligned_access)) "__riscv_misaligned_fast" else "__riscv_misaligned_avoid"});
         if (cpu.arch.isRiscv64() and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
         // What it has, and how floats are passed, which may be another way.
         if (cpu.has(.riscv, .f)) try s.text.print(arena, "#define __riscv_flen {d}\n", .{@as(u32, if (cpu.has(.riscv, .d)) 64 else 32)});
@@ -947,6 +951,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (s.o.exceptions) c.o.unwind_tables = true;
     // Nothing unwinds there, or only the engine.
     if (machine.isWasm(c.arch) or c.arch == .avr or c.arch.isBpf()) c.o.unwind_tables = false;
+    // Windows finds its way there without tables, and only MinGW brings a library that reads some.
+    if (c.arch == .x86 and c.format == .coff and !t.abi.isGnu()) c.o.unwind_tables = false;
     @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
@@ -1387,6 +1393,7 @@ const Backend = struct {
         if (cxx.landing.isNeeded(l)) {
             table.label = try cxx.landing.labelFor(l);
             pads.head = try cxx.landing.head(l, table.label);
+            if (cxx.landing.inList(l)) pads.listed = table.label;
             to.pads = &pads;
         }
         switch (c.arch) {
@@ -2479,6 +2486,60 @@ test "exceptions of Visual C++" {
         try expectParts(try testText(arena.allocator(), more, triple, &.{ "-S", level }), &.{ "\"??_R0PEAD@8\"", "\"??_R0PEAX@8\"@IMGREL", "\"??0B@@QEAA@AEBU0@@Z\"@IMGREL", "__sig_eh_rethrow" });
         for ([_][]const u8{ test_exceptions, more }) |source| _ = try testText(arena.allocator(), source, triple, &.{level});
     };
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        try expectParts(try testText(arena.allocator(), test_exceptions, "x86-windows-msvc", &.{ "-S", level }), &.{
+            "\tpushl $___sig_eh_personality\n\tpushl %fs:0\n\tmovl %esp, %fs:0\n", "\tpushl -36(%esi)\n\tpopl %fs:0\n\tmovl %esi, %esp\n", "___sig_eh_throw", "___sig_eh_begin",
+            // In what describes a thrown object.
+            "\t.long \"??_R0?AUE@@@8\"\n",
+        });
+        // An object that is not to be moved is made among the arguments.
+        const by_value =
+            \\struct O { O(int); O(const O &); ~O(); O *me; }; struct V { virtual int f(O a, int b); }; struct W { virtual ~W(); int w; }; struct X : W, V { int f(O a, int b) override; };
+            \\int f(O a, int b, O c); int __stdcall g(O a); int X::f(O a, int b) { return a.me == &a ? b : 0; }
+            \\int h(V &v, int (*p)(O, ...)) { auto l = [](O a) { return a.me == &a ? 1 : 0; }; int (*q)(O) = l; return f(1, 2, 3) + g(O(4)) + v.f(5, 6) + p(7, 8) + q(9); }
+            \\int k(int n) { int s = 0; while (n--) try { s += f(n, n, n); } catch (int e) { s += e; } catch (O o) { s--; } return s; }
+        ;
+        try expectParts(try testText(arena.allocator(), by_value, "x86-windows-msvc", &.{ "-S", level }), &.{"\tmovl %esp, %edi\n\tmovl %eax, %esp\n\tcalll *%ebx\n\tmovl %edi, %esp\n"});
+        _ = try testText(arena.allocator(), by_value, "x86-windows-msvc", &.{level});
+        for ([_][]const u8{ test_exceptions, more }) |source| _ = try testText(arena.allocator(), source, "x86-windows-msvc", &.{level});
+    }
+}
+
+test "inline assembly of Visual C++" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\int g; static int f(int a) { return a; }
+        \\extern "C" long long shift(long long v, int n) { __asm { mov ecx, n
+        \\  mov eax, dword ptr [v] ; a comment, isn't it
+        \\  mov edx, dword ptr [v+4]
+        \\  shld edx, eax, cl
+        \\  shl eax, cl } }
+        \\extern "C" int loop(int n) { int a = 1, b = 2, c = 3, d = 4; __asm {
+        \\again: dec n
+        \\  jg again
+        \\  jz out
+        \\  push a
+        \\  call f
+        \\  add esp, 4
+        \\  mov g, 0FFh
+        \\  lea esi, d
+        \\  xor b, 7
+        \\  mov c, eax } return a + b + c + d; out: return 0; }
+        \\extern "C" __declspec(naked) int bare(int) { __asm mov eax, [esp + 4]
+        \\  __asm ret }
+        \\void stop() { __asm int 3; }
+        \\static_assert(1ui64 << 63 == 0x8000000000000000ui64 && sizeof 1i8 == 1 && 0x1ffui8 == 255 && sizeof(int *__ptr64) == 8);
+        \\#if 1ui64 != 1i32
+        \\#error
+        \\#endif
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        try expectParts(try testText(arena.allocator(), source, "x86-windows-msvc", &.{ "-S", level }), &.{
+            "\tshld edx, eax, cl\n", "[+4]\n", "\tjg .Lasm", "\tcall \"?f@@YAHH@Z\"\n", "dword ptr [\"?g@@3HA\"], 0x0FF\n", "\tmovl %esp, %ebp\n", "\tpopl 0(%ecx)\n", "\tint 3\n",
+        });
+        _ = try testText(arena.allocator(), source, "x86-windows-msvc", &.{level});
+    }
 }
 
 test "exceptions as objects" {
