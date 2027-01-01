@@ -2355,6 +2355,7 @@ pub const Build = struct {
         }
         var target: V = none;
         var sym: u32 = none;
+        var ours = false;
         known: {
             if (c.callee.toInterned()) |known| {
                 const key = ip.indexToKey(known);
@@ -2365,7 +2366,10 @@ pub const Build = struct {
                         else => key,
                     } else key,
                 }) {
-                    .func => |x| x.owner_nav,
+                    .func => |x| of: {
+                        ours = true;
+                        break :of x.owner_nav;
+                    },
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
@@ -2383,6 +2387,8 @@ pub const Build = struct {
         if (kind == .tail) b.known = null;
         if (kind == .tail) return b.jumpTo(info, sym, target, types[0..c.args.len], vals[0..c.args.len]);
         if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], kind == .alone)) |r| return b.set(at, r);
+        // A check that it did not return stands behind the call of a function that is not ours.
+        if (!ours and cg.mod.optimize_mode == .safe) return b.set(at, &.{});
         _ = try b.add(.{ .op = .unreach });
         b.done = true;
     }

@@ -255,6 +255,9 @@ pub const Feature = enum {
     /// name table enable this. The last field is selected without a comparison: an operand that does not
     /// name any field is illegal behavior, as for the lazy table. Code size is linear in the field count.
     expand_tag_name,
+    /// Replace `is_named_enum_value` and `error_set_has_value` with comparisons, two for every range of
+    /// numbers without a gap. Backends without tables or jumps of their own for it enable this.
+    expand_is_known_value,
     /// Replace `memset` and `memset_safe` whose element ABI size is not 1, 2, 4 or 8 bytes, and whose
     /// value is not a comptime-known repetition of one byte, with a loop that stores the element
     /// through `ptr_elem_ptr` once per index. Backends that fill memory only with a byte-wise
@@ -1119,10 +1122,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .atomic_store_release,
             .atomic_store_seq_cst,
             .atomic_rmw,
-            .is_named_enum_value,
             .error_name,
-            .error_set_has_value,
             => {},
+            .is_named_enum_value, .error_set_has_value => if (l.features.has(.expand_is_known_value)) {
+                continue :inst l.replaceInst(inst, .block, try l.isKnownValueBlockPayload(inst));
+            },
             .tag_name => if (l.features.has(.expand_tag_name)) {
                 continue :inst l.replaceInst(inst, .block, try l.tagNameBlockPayload(inst));
             },
@@ -2877,6 +2881,87 @@ fn tagNameBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.D
     return .{ .ty_pl = .{
         .ty = slice_ty,
         .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+/// Whether an integer is one of the numbers of an enum or of the errors of a set.
+fn isKnownValueBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    const data = l.air_instructions.items(.data)[@backingInt(orig_inst)];
+    const operand, const set_ty: Type = switch (l.air_instructions.items(.tag)[@backingInt(orig_inst)]) {
+        .is_named_enum_value => .{ data.un_op, l.typeOf(data.un_op) },
+        .error_set_has_value => .{ data.ty_op.operand, data.ty_op.ty },
+        else => unreachable,
+    };
+    const of_errors = set_ty.zigTypeTag(zcu) != .@"enum";
+    const int_ty = if (of_errors) l.typeOf(operand) else set_ty.backingIntType(zcu);
+
+    const Range = struct {
+        first: Value,
+        last: Value,
+
+        fn lessThan(z: *Zcu, a: @This(), b: @This()) bool {
+            return a.first.compareScalar(.lt, b.first, a.first.typeOf(z), z);
+        }
+    };
+    const names: []const InternPool.NullTerminatedString = if (of_errors) set_ty.errorSetNames(zcu).get(ip) else &.{};
+    const ranges = try gpa.alloc(Range, if (of_errors) names.len else set_ty.enumFieldCount(zcu));
+    defer gpa.free(ranges);
+    for (ranges, 0..) |*range, i| {
+        const number: Value = if (of_errors)
+            try pt.intValue(int_ty, ip.getErrorValueIfExists(names[i]).?)
+        else
+            .fromInterned(ip.indexToKey((try pt.enumValueFieldIndex(set_ty, @intCast(i))).toIntern()).enum_tag.int);
+        range.* = .{ .first = number, .last = number };
+    }
+    std.mem.sortUnstable(Range, ranges, zcu, Range.lessThan);
+    var len: usize = 0;
+    for (ranges) |range| {
+        if (len > 0) {
+            var a_space: Value.BigIntSpace = undefined;
+            var b_space: Value.BigIntSpace = undefined;
+            var limbs: [4]std.math.big.Limb = undefined;
+            const a = ranges[len - 1].last.toBigInt(&a_space, zcu);
+            if (a.limbs.len < limbs.len) {
+                var next: std.math.big.int.Mutable = .{ .limbs = &limbs, .len = undefined, .positive = undefined };
+                next.addScalar(a, 1);
+                if (next.toConst().eql(range.first.toBigInt(&b_space, zcu))) {
+                    ranges[len - 1].last = range.last;
+                    continue;
+                }
+            }
+        }
+        ranges[len] = range;
+        len += 1;
+    }
+
+    // Per range `cmp_gte`, `cmp_lte`, `bit_and` and `bit_or`; a `bit_cast` and the `br`.
+    const inst_buf = try gpa.alloc(Air.Inst.Index, 4 * len + 2);
+    defer gpa.free(inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(gpa, inst_buf.len);
+    var block: Block = .init(inst_buf);
+    const int = if (of_errors or len == 0) operand else block.addBitCast(l, int_ty, operand);
+    var any: Air.Inst.Ref = .bool_false;
+    for (ranges[0..len]) |range| {
+        const first = Air.internedToRef(range.first.toIntern());
+        const in_range = if (range.first.toIntern() == range.last.toIntern())
+            block.addCmpScalar(l, .eq, int, first, false)
+        else
+            block.addBinOp(
+                l,
+                .bit_and,
+                block.addCmpScalar(l, .gte, int, first, false).toRef(),
+                block.addCmpScalar(l, .lte, int, Air.internedToRef(range.last.toIntern()), false).toRef(),
+            );
+        any = if (any == .bool_false) in_range.toRef() else block.addBinOp(l, .bit_or, any, in_range.toRef()).toRef();
+    }
+    block.addBr(l, orig_inst, any);
+    _ = block.stealRemainingCapacity();
+    return .{ .ty_pl = .{
+        .ty = .bool,
+        .payload = try l.addBlockBody(block.body()),
     } };
 }
 fn divCeilBlockPayload(

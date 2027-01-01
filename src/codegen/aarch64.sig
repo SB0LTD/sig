@@ -172,11 +172,14 @@ const all_features: Air.Legalize.Features = .initMany(&.{
     .expand_shl_with_overflow,
     // There is no lazy table of enum names for this target: `@tagName` is a compare chain.
     .expand_tag_name,
+    .expand_is_known_value,
     // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
     .expand_memset_elem,
-    // `@intCast` with a safety check between integers wider than 64 bits (compiler_rt's
-    // f80/f128 helpers in safe modes) is a range comparison, a panic and a plain `int_cast`.
-    .expand_wide_int_cast_safe,
+    // `@intCast`, `@enumFromInt` and `@intFromFloat` with a safety check are comparisons, a panic
+    // and the plain conversion.
+    .expand_int_cast_safe,
+    .expand_int_from_float_safe,
+    .expand_int_from_float_optimized_safe,
 
     // Vectors: every operation is a loop over the elements, which this backend reads and writes
     // with `legalize_vec_elem_val` and `legalize_vec_store_elem`. Vector values themselves move,

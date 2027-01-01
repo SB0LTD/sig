@@ -1164,7 +1164,15 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .add, .add_safe, .add_optimized, .add_wrap, .sub, .sub_safe, .sub_optimized, .sub_wrap => |air_tag| {
-            if (isel.live_values.fetchRemove(air.inst_index)) |res_vi| unused: {
+            const live = isel.live_values.fetchRemove(air.inst_index);
+            // The check is there also when nothing uses the result.
+            if (live != null or air_tag == .add_safe or air_tag == .sub_safe) unused: {
+                const res_vi: struct { value: Value.Index } = .{ .value = if (live) |x| x.value else dead: {
+                    try isel.values.ensureUnusedCapacity(gpa, 1);
+                    const dead = isel.initValue(isel.air.typeOfIndex(air.inst_index, ip));
+                    _ = dead.ref(isel);
+                    break :dead dead;
+                } };
                 defer res_vi.value.deref(isel);
 
                 const bin_op = air.data(air.inst_index).bin_op;
@@ -4784,8 +4792,13 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
             try call.finishReturn(isel);
 
             try call.prepareCallee(isel);
-            if (air_call.callee.toInterned()) |ct_callee| {
-                try isel.nav_relocs.append(gpa, switch (ip.indexToKey(ct_callee)) {
+            const ct_callee: ?InternPool.Index = if (air_call.callee.toInterned()) |callee| switch (ip.indexToKey(callee)) {
+                // A number as the address.
+                .ptr => |ptr| if (ptr.base_addr == .nav) callee else null,
+                else => callee,
+            } else null;
+            if (ct_callee) |known_callee| {
+                try isel.nav_relocs.append(gpa, switch (ip.indexToKey(known_callee)) {
                     else => unreachable,
                     inline .@"extern", .func => |func| .{
                         .nav = func.owner_nav,
@@ -9080,6 +9093,36 @@ fn emitLoop(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
     }
 }
 
+/// A branch to code selected before (behind this place in the function), at any distance: one that is
+/// too far for the instruction is done by an unconditional branch, which the opposite test skips.
+fn branchIf(isel: *Select, test_: union(enum) {
+    bit_set: Register,
+    zero: Register,
+    not_zero: Register,
+    cond: codegen.aarch64.encoding.ConditionCode,
+}, label: usize) !void {
+    const Instruction = codegen.aarch64.encoding.Instruction;
+    const distance = (isel.instructions.items.len + 1 - label) << 2;
+    const near = switch (test_) {
+        .bit_set => distance <= std.math.maxInt(i16) & ~@as(usize, 3),
+        else => distance <= std.math.maxInt(i21) & ~@as(usize, 3),
+    };
+    if (near) return isel.emit(switch (test_) {
+        .bit_set => |ra| Instruction.tbnz(ra, 0, @intCast(distance)),
+        .zero => |ra| .cbz(ra, @intCast(distance)),
+        .not_zero => |ra| .cbnz(ra, @intCast(distance)),
+        .cond => |cond| .@"b."(cond, @intCast(distance)),
+    });
+    if (distance > std.math.maxInt(i28)) return isel.fail("function too big", .{});
+    try isel.emit(.b(@intCast(distance)));
+    try isel.emit(switch (test_) {
+        .bit_set => |ra| Instruction.tbz(ra, 0, 8),
+        .zero => |ra| .cbnz(ra, 8),
+        .not_zero => |ra| .cbz(ra, 8),
+        .cond => |cond| .@"b."(.invert(cond), 8),
+    });
+}
+
 fn emitCondBr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
     const cond_br = isel.air.unwrapCondBr(air_inst_index);
 
@@ -9093,11 +9136,7 @@ fn emitCondBr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
 
     const cond_vi = try isel.use(cond_br.condition);
     const cond_mat = try cond_vi.matReg(isel);
-    try isel.emit(.tbnz(
-        cond_mat.ra.x(),
-        0,
-        @intCast((isel.instructions.items.len + 1 - else_label) << 2),
-    ));
+    try isel.branchIf(.{ .bit_set = cond_mat.ra.x() }, else_label);
     try cond_mat.finish(isel);
 }
 
@@ -9152,19 +9191,13 @@ fn emitSwitch(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
         if (case.ranges.len == 0 and case.items.len == 1 and Constant.fromInterned(
             case.items[0].toInterned().?,
         ).compareHetero(.eq, .zero_comptime_int, zcu)) {
-            try isel.emit(.cbnz(
-                cond_reg,
-                @intCast((isel.instructions.items.len + 1 - next_label) << 2),
-            ));
+            try isel.branchIf(.{ .not_zero = cond_reg }, next_label);
             continue;
         }
-        try isel.emit(.@"b."(
-            .invert(switch (case.ranges.len) {
-                0 => .eq,
-                else => .ls,
-            }),
-            @intCast((isel.instructions.items.len + 1 - next_label) << 2),
-        ));
+        try isel.branchIf(.{ .cond = .invert(switch (case.ranges.len) {
+            0 => .eq,
+            else => .ls,
+        }) }, next_label);
         var case_range_index = case.ranges.len;
         while (case_range_index > 0) {
             case_range_index -= 1;
@@ -9425,10 +9458,7 @@ fn emitTry(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void {
     );
     const error_set_part_vi = try error_set_part_it.only(isel);
     const error_set_part_mat = try error_set_part_vi.?.matReg(isel);
-    try isel.emit(.cbz(
-        error_set_part_mat.ra.w(),
-        @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
-    ));
+    try isel.branchIf(.{ .zero = error_set_part_mat.ra.w() }, cont_label);
     try error_set_part_mat.finish(isel);
 }
 
@@ -9465,10 +9495,7 @@ fn emitTryPtr(isel: *Select, air_inst_index: Air.Inst.Index) codegen.Error!void 
     // execute before CBZ, rather than only in the error branch. A
     // caller-clobbered register still holds an arbitrary call result
     // until this load executes.
-    try isel.emit(.cbz(
-        error_set_ra.w(),
-        @intCast((isel.instructions.items.len + 1 - cont_label) << 2),
-    ));
+    try isel.branchIf(.{ .zero = error_set_ra.w() }, cont_label);
     try isel.loadReg(
         error_set_ra,
         ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
