@@ -1757,7 +1757,7 @@ fn create(
             .emit = path,
 
             .file = null,
-            .gc_sections = false,
+            .gc_sections = options.gc_sections orelse (comp.root_mod.optimize_mode != .debug),
             .print_gc_sections = false,
             .build_id = .none,
             .allow_shlib_undefined = false,

@@ -2873,9 +2873,10 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             }
             try pt.populateCoverage();
 
-            link.updateErrorData(pt);
-
             try pt.processExports();
+            link.finishUnused(pt);
+            // Any of those functions can ask for the names.
+            link.updateErrorData(pt);
         }
 
         try zcu.dumpStats(arena);

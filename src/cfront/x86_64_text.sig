@@ -436,8 +436,7 @@ const Text = struct {
                 if (m.b == .imm) try t.p("\t{s}{c} ${d}, {s}\n", .{ name, letter(ty), m.b.imm & 63, gp(m.d, ty) }) else try t.p("\t{s}{c} %cl, {s}\n", .{ name, letter(ty), gp(m.d, ty) });
             },
             .ror => {
-                if (m.b != .imm) return error.Unsupported;
-                try t.p("\tror{c} ${d}, {s}\n", .{ letter(ty), m.b.imm, gp(m.d, ty) });
+                if (m.b == .imm) try t.p("\tror{c} ${d}, {s}\n", .{ letter(ty), m.b.imm, gp(m.d, ty) }) else try t.p("\tror{c} %cl, {s}\n", .{ letter(ty), gp(m.d, ty) });
             },
             .shlx, .shrx, .sarx => {
                 if (m.b != .reg) return error.Unsupported;

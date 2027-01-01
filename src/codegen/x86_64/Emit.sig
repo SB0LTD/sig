@@ -24,6 +24,8 @@ prev_di_pc: usize,
 
 code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
+/// How many bytes the instructions before each one take at most; empty: nobody asks (`measure`).
+most: std.ArrayList(u32) = .empty,
 table_relocs: std.ArrayList(TableReloc),
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
@@ -42,8 +44,13 @@ pub fn emitMir(emit: *Emit) Error!void {
     // One more for the end: a jump to code that is never reached can go there.
     try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len + 1);
     emit.relocs.clearRetainingCapacity();
+    emit.most.clearRetainingCapacity();
+    if (mod.optimize_mode != .debug and emit.reach == .near and emit.lower.mir.coverage.len == 0) try emit.measure();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
+    // Jumps right behind one through a register may be a table of them, which counts on their length.
+    var table = false;
+    var ends_in_call = false;
     const coverage_base: i32 = @intCast(emit.pt.zcu.fuzz_points.items.len);
     var coverage = emit.lower.mir.coverage;
     for (0..emit.lower.mir.instructions.len) |mir_i| {
@@ -489,9 +496,27 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            const jump = lowered_inst.encoding.mnemonic == .jmp;
+            if (!jump) table = false else if (reloc_info.len == 0) table = true;
+            if (!table and reloc_info.len == 1 and reloc_info[0].target == .inst and emit.near(mir_index, reloc_info[0].target.inst, reloc_info[0].off)) {
+                if (shortJump(lowered_inst.encoding.mnemonic)) |opcode| {
+                    const at: u32 = @intCast(emit.w.end);
+                    emit.w.writeAll(&.{ opcode, 0 }) catch return error.OutOfMemory;
+                    try emit.relocs.append(emit.lower.allocator, .{
+                        .inst_offset = at,
+                        .inst_length = 2,
+                        .source_offset = 1,
+                        .source_length = 1,
+                        .target = reloc_info[0].target.inst,
+                        .target_offset = reloc_info[0].off,
+                    });
+                    continue;
+                }
+            }
             try emit.encodeInst(lowered_inst, reloc_info);
         }
         assert(lowered_relocs.len == 0);
+        if (lowered.insts.len != 0) ends_in_call = lowered.insts[lowered.insts.len - 1].encoding.mnemonic == .call;
 
         if (lowered.insts.len == 0) {
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
@@ -773,6 +798,9 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    // A call that does not come back: Windows looks for the unwind information of its return address,
+    // which has to be in this function still.
+    if (ends_in_call and emit.lower.target.os.tag == .windows) try emit.w.writeByte(0xcc);
     emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
     const places = &emit.lower.mir.places;
     if (places.vars.len != 0) {
@@ -803,7 +831,7 @@ pub fn emitMir(emit: *Emit) Error!void {
             inline 1, 4 => |source_length| std.mem.writeInt(
                 @Int(.signed, @as(u16, 8) * source_length),
                 inst_bytes[reloc.source_offset..][0..source_length],
-                @intCast(disp),
+                std.math.cast(@Int(.signed, @as(u16, 8) * source_length), disp) orelse return emit.fail("a jump of {d} bytes does not fit its instruction", .{disp}),
                 .little,
             ),
         }
@@ -853,6 +881,7 @@ pub fn emitMir(emit: *Emit) Error!void {
 
 pub fn deinit(emit: *Emit) void {
     const gpa = emit.bin_file.comp.gpa;
+    emit.most.deinit(gpa);
     emit.code_offset_mapping.deinit(gpa);
     emit.relocs.deinit(gpa);
     emit.table_relocs.deinit(gpa);
@@ -903,6 +932,66 @@ fn loadFar(emit: *Emit, reg: bits.Register, target: RelocInfo.Target.Symbol, off
         // Too large for any shorter form; the relocation replaces it.
         .{ .imm = .u(std.math.maxInt(u63)) },
     }, emit.lower.target), &.{.{ .op_index = 1, .off = off, .target = .{ .far = target } }});
+}
+
+/// What every instruction takes at most, with long jumps: those to code not written yet can then be
+/// short where that is enough.
+fn measure(emit: *Emit) Error!void {
+    const n = emit.lower.mir.instructions.len;
+    try emit.most.ensureTotalCapacity(emit.lower.allocator, n + 1);
+    var sum: u32 = 0;
+    for (0..n) |i| {
+        emit.most.appendAssumeCapacity(sum);
+        const lowered = try emit.lower.lowerMir(@intCast(i));
+        insts: for (lowered.insts, 0..) |inst, k| {
+            if (inst.prefix == .directive) continue;
+            // Names of other things may need an address first, or a call for a variable of the
+            // thread: these get their form later.
+            for (lowered.relocs) |reloc| if (reloc.lowered_inst_index == k) switch (reloc.target) {
+                .inst, .table => {},
+                else => {
+                    sum += if (inst.encoding.mnemonic == .call) 16 else 48;
+                    continue :insts;
+                },
+            };
+            var buf: [64]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            inst.encode(&w, .{}) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => |e| return e,
+            };
+            sum += @intCast(w.end);
+        }
+    }
+    emit.most.appendAssumeCapacity(sum);
+}
+/// Whether a jump in `from` reaches `to` with one byte.
+fn near(emit: *const Emit, from: Mir.Inst.Index, to: Mir.Inst.Index, off: i32) bool {
+    if (emit.most.items.len == 0 or off != 0) return false;
+    if (to <= from) return emit.w.end + 2 - emit.code_offset_mapping.items[to] <= 128;
+    return emit.most.items[to] - emit.most.items[from] <= 127;
+}
+fn shortJump(m: encoder.Instruction.Mnemonic) ?u8 {
+    return switch (m) {
+        .jmp => 0xeb,
+        .jo => 0x70,
+        .jno => 0x71,
+        .jb, .jc, .jnae => 0x72,
+        .jae, .jnb, .jnc => 0x73,
+        .je, .jz => 0x74,
+        .jne, .jnz => 0x75,
+        .jbe, .jna => 0x76,
+        .ja, .jnbe => 0x77,
+        .js => 0x78,
+        .jns => 0x79,
+        .jp, .jpe => 0x7a,
+        .jnp, .jpo => 0x7b,
+        .jl, .jnge => 0x7c,
+        .jge, .jnl => 0x7d,
+        .jle, .jng => 0x7e,
+        .jg, .jnle => 0x7f,
+        else => null,
+    };
 }
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {

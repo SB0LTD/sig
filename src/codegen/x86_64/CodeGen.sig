@@ -60,6 +60,7 @@ pub const vector_features: *const Air.Legalize.Features = features: {
         .scalarize_shr_exact,
         .scalarize_shl,
         .scalarize_shl_exact,
+        .scalarize_bit_cast_padded_elems,
     }) |x| set.remove(x);
     const final = set;
     break :features &final;
@@ -1165,6 +1166,7 @@ pub fn generate(
     }
     var optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
     errdefer function.mir_places.deinit(gpa);
+    const first_why = if (Zcu.have_optimizer) @import("../opt.sig").why else "";
     var split: ?struct { air: Air, liveness: Air.Liveness } = null;
     defer if (split) |*x| {
         x.air.deinit(gpa);
@@ -1200,6 +1202,9 @@ pub fn generate(
         return function.fail("-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").mustJump(air))
         return function.fail("this tail call cannot be made here: {s}", .{@import("../opt.sig").why});
+    // SIG_OPTIMIZER_WHY: for whoever looks for release code that is slow.
+    if (Zcu.have_optimizer and !optimized and @import("../opt.sig").Inliner.usable(mod) and zcu.comp.environ_map.get("SIG_OPTIMIZER_WHY") != null)
+        std.debug.print("not optimized: {f}: {s}, {s}\n", .{ ip.getNav(func.owner_nav).fqn.fmt(ip), first_why, @import("../opt.sig").why });
     if (!optimized) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,

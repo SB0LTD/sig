@@ -22,6 +22,7 @@ const Type = @import("Type.sig");
 const Value = @import("Value.sig");
 const dev = @import("dev.sig");
 const target_util = @import("target.sig");
+const Unused = @import("link/Unused.sig");
 const codegen = @import("codegen.sig");
 const crash_report = @import("crash_report.sig");
 
@@ -343,6 +344,8 @@ pub const File = struct {
     build_id: std.sig.BuildId,
     allow_shlib_undefined: bool,
     stack_size: u64,
+    /// Functions nothing has referred to yet.
+    unused: Unused = .{},
     post_prelink: bool = false,
     /// Hash of the assembly outside of functions that the output has (link/global_asm.sig).
     global_asm: ?u64 = null,
@@ -782,7 +785,7 @@ pub const File = struct {
     }
 
     /// The active tag of `mir` is determined by the backend used for the module this function is in.
-    fn updateFunc(
+    pub fn updateFunc(
         base: *File,
         pt: Zcu.PerThread,
         func_index: InternPool.Index,
@@ -865,6 +868,7 @@ pub const File = struct {
         const io = base.comp.io;
         base.releaseLock();
         if (base.file) |f| f.close(io);
+        base.unused.deinit(base.comp.zcu, base.comp.gpa);
         switch (base.tag) {
             .plan9 => unreachable,
             inline else => |tag| {
@@ -947,13 +951,19 @@ pub const File = struct {
         crash_report.LinkerOp.start(base);
         defer crash_report.LinkerOp.stop(base);
 
+        for (export_indices) |index| switch (index.ptr(pt.zcu).exported) {
+            .nav => |nav| try Unused.want(base, nav),
+            .uav => {},
+        };
+        try Unused.release(base, pt);
         switch (base.tag) {
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
-                return @as(*tag.Type(), @fieldParentPtr("base", base)).updateExports(pt, export_indices);
+                try @as(*tag.Type(), @fieldParentPtr("base", base)).updateExports(pt, export_indices);
             },
         }
+        try Unused.release(base, pt);
     }
 
     pub const RelocInfo = struct {
@@ -1003,6 +1013,7 @@ pub const File = struct {
     }
 
     pub fn navSymbol(base: *File, nav: InternPool.Nav.Index) Error!SymbolId {
+        try Unused.want(base, nav);
         switch (base.tag) {
             .c => unreachable,
             .spirv => unreachable,
@@ -1771,7 +1782,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
                     return;
                 },
             };
-            defer mir.deinit(zcu);
+            var held = false;
+            defer if (!held) mir.deinit(zcu);
             timer.@"resume"(io);
 
             const nav = zcu.funcInfo(func).owner_nav;
@@ -1781,7 +1793,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             defer nav_prog_node.end();
 
             if (comp.bin_file) |lf| {
-                lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
+                held = Unused.hold(lf, func, nav, mir) catch return diags.setAllocFailure();
+                if (!held) lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
                     error.AlreadyReported => return,
                     error.OutOfMemory => return diags.setAllocFailure(),
@@ -1826,6 +1839,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         },
     };
 
+    releaseUnused(comp, pt);
+
     if (timer.finish(io)) |ns_link| report_time: {
         comp.mutex.lockUncancelable(io);
         defer comp.mutex.unlock(io);
@@ -1844,8 +1859,32 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         }
     }
 }
+fn releaseUnused(comp: *Compilation, pt: Zcu.PerThread) void {
+    const lf = comp.bin_file orelse return;
+    Unused.release(lf, pt) catch |err| switch (err) {
+        error.Canceled => comp.io.recancel(),
+        error.AlreadyReported => {},
+        error.OutOfMemory => comp.link_diags.setAllocFailure(),
+    };
+}
 pub fn doIdleTask(comp: *Compilation) Error!bool {
     return if (comp.bin_file) |lf| lf.idle() else false;
+}
+/// Constants that are written only now can name functions as well. The linker thread is done.
+pub fn finishUnused(pt: Zcu.PerThread) void {
+    const comp = pt.zcu.comp;
+    const lf = comp.bin_file orelse return;
+    if (!Unused.applies(lf)) return;
+    while (true) {
+        releaseUnused(comp, pt);
+        const more = lf.idle() catch |err| switch (err) {
+            error.Canceled => return comp.io.recancel(),
+            error.AlreadyReported => return,
+            error.OutOfMemory => return comp.link_diags.setAllocFailure(),
+        };
+        if (!more and lf.unused.seen == lf.unused.wanted.count()) break;
+    }
+    Unused.finish(lf) catch comp.link_diags.setAllocFailure();
 }
 /// After the main pipeline is done, but before flush, the compilation may need to link one final
 /// `Nav` into the binary: the `builtin.test_functions` value. Since the link thread isn't running

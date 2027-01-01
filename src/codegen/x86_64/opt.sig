@@ -633,7 +633,10 @@ const Sink = struct {
                     else => try cg.asmRegisterRegister(tag, r(m.d, ty), .cl),
                 }
             },
-            .ror => try cg.asmRegisterImmediate(.{ ._r, .ro }, r(m.d, ty), .u(@intCast(m.b.imm))),
+            .ror => switch (m.b) {
+                .imm => |x| try cg.asmRegisterImmediate(.{ ._r, .ro }, r(m.d, ty), .u(@intCast(x))),
+                else => try cg.asmRegisterRegister(.{ ._r, .ro }, r(m.d, ty), .cl),
+            },
             .shlx => try cg.asmRegisterRegisterRegister(.{ ._lx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .shrx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sh }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),
             .sarx => try cg.asmRegisterRegisterRegister(.{ ._rx, .sa }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty)),

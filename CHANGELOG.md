@@ -21,11 +21,15 @@ reproduces itself.
   `-fno-new-linker` picks the older one.
 - M68k: `long double` has 80 bits (an ABI change).
 - Linker options that Sig does not implement are errors. They were ignored before.
+- Optimized programs no longer contain functions that nothing refers to, mostly those that were copied
+  into all their callers. `--no-gc-sections` keeps them.
+- x86-64: jumps take two bytes where that is enough.
 
 ### Added
 - An optimizer of our own, written in Sig and free of allocators, for every processor Sig has. It lives in
   zpm (`src/opt`), and release builds take it from the commit in `ci/zpm.commit`. `SIG_OPTIMIZER=off` in
-  the environment turns it off, `SIG_OPT_OFF` leaves out passes by name.
+  the environment turns it off, `SIG_OPT_OFF` leaves out passes by name, `SIG_OPTIMIZER_WHY=1` prints
+  the functions it left alone and why.
 - Code for x86 and x86-64, ARM, Thumb and ARM64, RISC-V, LoongArch, PowerPC, MIPS, s390x, SPARC, 68000,
   AVR, WebAssembly, Solana sBPF v0 to v3 and Linux eBPF v1 to v4 (with BTF, maps and ksyms).
 - C, C++, Objective-C and Objective-C++ (macOS, with ARC and blocks) in a front end of our own. It builds
@@ -53,6 +57,8 @@ reproduces itself.
 - Vectors are arguments and results of C functions on every processor, in C, C++ and Sig.
 
 ### Fixed
+- Windows: stack traces went wrong after a function that ends in a call which does not return, such as a
+  panic.
 - Inline assembly for ARM64 in debug builds takes symbols next to operands, `adrp %[x], name`.
 - ELF linker: `--icf` also folds functions on ARM.
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
