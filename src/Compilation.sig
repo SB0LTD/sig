@@ -5669,6 +5669,11 @@ fn updateCObject(
     };
 
     if (comp.c_lto == .collecting) return;
+    switch (comp.clang_preprocessor_mode) {
+        // What was made is no object: `link.File.flush` only copies it.
+        .yes, .pch => return,
+        else => {},
+    }
     try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
 }
 

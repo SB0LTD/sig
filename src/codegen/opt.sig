@@ -733,6 +733,7 @@ pub const Inliner = struct {
         if (b.fp0) return no("a result in fp0");
         const k = try gpa.create(Kept);
         errdefer gpa.destroy(k);
+        f.copiers = b.copiers();
         const made = try opt.compact.run(&f, &s);
         const mark = s.pos;
         const small = if (made) try opt.compact.body(&f, &s) else opt.inliner.body(&f);
@@ -775,6 +776,8 @@ pub const Inliner = struct {
     const Call = struct { v: V, depth: u8, again: u8 };
 
     pub fn run(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
+        // The calls that copies bring along count, too.
+        defer b.f.copiers = b.copiers();
         try in.copy(b, self, s);
         try b.guardEdges(s);
     }
@@ -1163,6 +1166,16 @@ pub const Build = struct {
     }
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
         return b.add(.{ .op = .sym, .ty = b.ptr, .aux = try b.number(x), .imm = off });
+    }
+    /// The symbols of what copies and fills memory, where they have been asked for.
+    fn copiers(b: *const Build) ir.Copiers {
+        var r: ir.Copiers = .{};
+        for (b.syms[0..b.nsym], 0..) |x, i| if (x == .name) {
+            if (std.mem.eql(u8, x.name, "memcpy")) r.copy[0] = @intCast(i);
+            if (std.mem.eql(u8, x.name, "memmove")) r.copy[1] = @intCast(i);
+            if (std.mem.eql(u8, x.name, "memset")) r.fill[0] = @intCast(i);
+        };
+        return r;
     }
     pub fn number(b: *Build, x: Sym) Error!u32 {
         for (b.syms[0..b.nsym], 0..) |y, i| {
