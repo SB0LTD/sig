@@ -602,7 +602,7 @@ fn hasLocks(cpu: *const std.Target.Cpu) bool {
 // One file.
 
 /// A computer of 32 bits has no room for more.
-const most_parts = if (@sizeOf(usize) == 8) 64 else 8;
+const most_parts = if (@sizeOf(usize) == 8) 256 else 8;
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
@@ -634,9 +634,11 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const stamp = try cpp_modules.stamp(job, x, &s.o);
     if (x.modules.only and (s.o.c or s.o.standard < 20)) return job.fail("modules need C++20: --precompile goes with -std=c++20 or later", .{});
     // Tables of numbers take room by the size of the source, which is known of what was read before.
-    _ = try files.load(source);
-    // Eighths of what the front end thinks is plenty.
+    const main = try files.load(source);
+    // Eighths of what the front end thinks is plenty. Few files have a token in every eight bytes only:
+    // for the largest the first attempts are left out.
     var part: u64 = 1;
+    while (part < most_parts and part * 4_000_000 < (if (main) |t| t.len else 0)) part *= 2;
     while (part <= most_parts) {
         var read: usize = 0;
         for (files.known.values()) |t| read +|= if (t) |b| b.len else 0;
@@ -672,12 +674,15 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
 
 /// Memory of which a file needs only a part, but nobody knows which. Windows counts all of it as used
 /// unless it is reserved and then committed piece by piece; with a file for every processor that is more
-/// than a computer has. Other systems do that by themselves.
+/// than a computer has. Other systems do that by themselves; Linux has to be told that this is no mistake.
 const Reserved = struct {
     const on = @import("builtin").os.tag == .windows;
     const windows = std.os.windows;
 
+    const linux = @import("builtin").os.tag == .linux;
+
     fn take(gpa: Allocator, size: usize) error{OutOfMemory}![]align(16) u8 {
+        if (linux) return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0) catch error.OutOfMemory;
         if (!on) return gpa.alignedAlloc(u8, .@"16", size);
         var at: ?*anyopaque = null;
         var n: windows.SIZE_T = size;
@@ -686,6 +691,7 @@ const Reserved = struct {
         return p[0..size];
     }
     fn free(gpa: Allocator, mem: []align(16) u8) void {
+        if (linux) return std.posix.munmap(@alignCast(mem));
         if (!on) return gpa.free(mem);
         var at: ?*anyopaque = mem.ptr;
         var n: windows.SIZE_T = 0;
