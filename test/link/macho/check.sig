@@ -448,6 +448,8 @@ const Checker = struct {
             // The names of the image itself.
             if (mem.startsWith(u8, name, "__mh_") or mem.eql(u8, name, "___dso_handle")) {
                 if (c.header.filetype == macho.MH_OBJECT) continue;
+                // Only a program has this one; `std.c` has another in its place elsewhere.
+                if (c.header.filetype != macho.MH_EXECUTE and mem.eql(u8, name, "__mh_execute_header")) continue;
                 const text = c.findSegment("__TEXT") orelse continue;
                 if (sym.n_value != text.vmaddr) c.fail("symbol '{s}' is 0x{x} and not the header, 0x{x}", .{ name, sym.n_value, text.vmaddr });
                 const is_exported = sym.n_type.bits.ext and !sym.n_type.bits.pext;
