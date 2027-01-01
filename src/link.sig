@@ -22,7 +22,7 @@ const Type = @import("Type.sig");
 const Value = @import("Value.sig");
 const dev = @import("dev.sig");
 const target_util = @import("target.sig");
-const Unused = @import("link/Unused.sig");
+pub const Unused = @import("link/Unused.sig");
 const codegen = @import("codegen.sig");
 const crash_report = @import("crash_report.sig");
 

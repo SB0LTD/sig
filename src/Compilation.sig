@@ -2873,10 +2873,14 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             }
             try pt.populateCoverage();
 
+            const waits = if (comp.bin_file) |lf| link.Unused.applies(lf) else false;
+            if (!waits) link.updateErrorData(pt);
             try pt.processExports();
-            link.finishUnused(pt);
-            // Any of those functions can ask for the names.
-            link.updateErrorData(pt);
+            if (waits) {
+                link.finishUnused(pt);
+                // Any of those functions can ask for the names.
+                link.updateErrorData(pt);
+            }
         }
 
         try zcu.dumpStats(arena);

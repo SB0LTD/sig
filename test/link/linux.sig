@@ -274,6 +274,7 @@ pub fn addCases(ctx: *LinkContext) void {
             "--sort=name",
             "--filter=is_dynsym and name ~ \"do_stuff\"",
             "--symbol-versions",
+            "--sort=ver_name",
             "--filter=sym_name ~ \"do_stuff\"",
         }, .{ .sub_name = "lib" });
 
