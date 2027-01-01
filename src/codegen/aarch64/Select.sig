@@ -5525,13 +5525,16 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                         const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                         const src_vi = try isel.use(ty_op.operand);
                         const src_mat = try src_vi.matReg(isel);
-                        try isel.emit(if (isel.target.cpu.has(.aarch64, .fullfp16))
-                            .fabs(res_ra.h(), src_mat.ra.h())
-                        else
-                            .bic(res_ra.@"4h"(), res_ra.@"4h"(), .{ .shifted_immediate = .{
+                        if (isel.target.cpu.has(.aarch64, .fullfp16)) {
+                            try isel.emit(.fabs(res_ra.h(), src_mat.ra.h()));
+                        } else {
+                            // With a constant it only changes its own register.
+                            try isel.emit(.bic(res_ra.@"4h"(), res_ra.@"4h"(), .{ .shifted_immediate = .{
                                 .immediate = 0b10000000,
                                 .lsl = 8,
                             } }));
+                            if (res_ra != src_mat.ra) try isel.emit(.orr(res_ra.@"8b"(), src_mat.ra.@"8b"(), .{ .register = src_mat.ra.@"8b"() }));
+                        }
                         try src_mat.finish(isel);
                     },
                     32 => {

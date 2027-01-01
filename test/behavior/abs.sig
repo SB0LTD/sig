@@ -471,3 +471,17 @@ fn testAbsFloatVectors(comptime T: type, comptime len: comptime_int) !void {
         try expect(std.mem.eql(T, &@as([len]T, y), &@as([len]T, @abs(x))));
     }
 }
+
+test "@abs of a float that is used again" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn both(comptime T: type, x: T) T {
+            return (10.0 - @abs(x)) * 2.0 + x;
+        }
+    };
+    inline for (.{ f16, f32, f64, f80, f128 }) |T| {
+        try expect(S.both(T, -3.0) == 11.0);
+        try expect(S.both(T, 3.0) == 17.0);
+    }
+}
