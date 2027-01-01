@@ -338,6 +338,39 @@ fn cAbi(target: *const std.Target, cc: Cc) vector_calls.cabi.Abi {
     });
 }
 
+/// What a struct is that has one float in it and nothing else, also as an array of one.
+fn onlyFloat(b: *front.Build, whole: Type) ?Ty {
+    const zcu = b.cg.pt.zcu;
+    var ty = whole;
+    while (true) switch (ty.zigTypeTag(zcu)) {
+        .float => {
+            if (ty.abiSize(zcu) != whole.abiSize(zcu)) return null;
+            return switch (ty.floatBits(b.cg.target)) {
+                32 => .f32,
+                64 => .f64,
+                else => null,
+            };
+        },
+        .array => {
+            if (ty.arrayLenIncludingSentinel(zcu) != 1) return null;
+            ty = ty.childType(zcu);
+        },
+        .@"struct", .@"union" => {
+            if (ty.containerLayout(zcu) == .@"bitpack") return null;
+            const n = if (ty.zigTypeTag(zcu) == .@"union") zcu.typeToUnion(ty).?.field_types.len else ty.structFieldCount(zcu);
+            var found: ?Type = null;
+            for (0..n) |i| {
+                const x = ty.fieldType(i, zcu);
+                if (!x.hasRuntimeBits(zcu)) continue;
+                if (found != null) return null;
+                found = x;
+            }
+            ty = found orelse return null;
+        },
+        else => return null,
+    };
+}
+
 /// Where a C function gives back its result; null: in memory whose address the caller passes.
 fn cBack(b: *front.Build, r: *const Rules, ty: Type) Error!?front.Conv.Ret {
     const zcu = b.cg.pt.zcu;
@@ -369,8 +402,8 @@ fn cBack(b: *front.Build, r: *const Rules, ty: Type) Error!?front.Conv.Ret {
             try p.pieces.add(eax, 0, if (size > 4) .i64 else .i32);
         } else {
             if (r.small == .never) return null;
-            if (r.small == .sizes_and_floats) if (b.flat(ty)) |fl| if (fl.n == 1 and fl.ty[0].isFloat()) {
-                try p.pieces.add(x86.top, 0, fl.ty[0]);
+            if (r.small == .sizes_and_floats) if (onlyFloat(b, ty)) |x| {
+                try p.pieces.add(x86.top, 0, x);
                 return .{ .value = p };
             };
             switch (size) {

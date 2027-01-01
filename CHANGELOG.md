@@ -56,7 +56,8 @@ reproduces itself.
   `-ffuzz` and the checks for undefined behavior work on C, C++ and Sig code.
 - Debuggers see the types, variables and blocks of C and C++, find variables in registers on x86-64 and
   ARM64, and stack traces of optimized programs show inlined calls. `-gz` and `-gsplit-dwarf` work.
-- Vectors are arguments and results of C functions on every processor, in C, C++ and Sig.
+- Vectors are arguments and results of C functions on every processor, in C, C++ and Sig. On Windows the
+  C convention test passes on x86-64 and x86, with vectors of every size and with AVX.
 - `sig build` has steps for the other test suites: `test-standalone`, `test-cli`, `test-compiler`,
   `test-errors`, `test-incremental`, `test-safety`, `test-stack-traces`, `test-error-traces` and
   `test-debugger`.
