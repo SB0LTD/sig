@@ -4735,6 +4735,18 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     const comp = dwarf.bin_file.comp;
     const io = comp.io;
 
+    // Functions that are only in the places of their calls (`link.Unused`): what describes those
+    // places refers to them. This may add more at the end.
+    var nav_i: usize = 0;
+    while (nav_i < dwarf.navs.count()) : (nav_i += 1) {
+        const nav = dwarf.navs.keys()[nav_i];
+        const resolved = ip.getNav(nav).resolved orelse continue;
+        if (resolved.value == .none or ip.indexToKey(resolved.value) != .func) continue;
+        const unit = try dwarf.getUnit(zcu.fileByIndex(ip.getNav(nav).srcInst(ip).resolveFile(ip)).mod.?);
+        if (dwarf.debug_info.section.getUnit(unit).getEntry(dwarf.navs.values()[nav_i]).len != 0) continue;
+        try dwarf.updateComptimeNavInner(pt, nav);
+    }
+
     // Update `anyerror` based on the finished global error set.
     {
         const index = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), .anyerror_type);

@@ -218,7 +218,10 @@ pub const ElfLinkers = enum {
 
 pub fn elfLinkers(target: *const std.Target) ElfLinkers {
     return switch (target.cpu.arch) {
-        .x86_64, .aarch64, .x86, .arm, .thumb, .riscv32, .riscv64 => .both,
+        .x86_64, .aarch64, .riscv32, .riscv64 => .both,
+        .x86,
+        .arm,
+        .thumb,
         .riscv32be,
         .riscv64be,
         .aarch64be,

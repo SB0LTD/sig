@@ -66,6 +66,8 @@ reproduces itself.
   not find the functions of the compiler's library.
 - WebAssembly: an object made with `nontrapping_bulk_memory_len0` could not be linked.
 - `translate-c`: a member of an unnamed struct or union could be read from the wrong field.
+- Optimized programs for macOS with debug information made the compiler crash, as did `-fno-new-linker`:
+  functions that are only in the places of their calls had no entry.
 - WebAssembly: slices travel as two values, so that a tail call can pass one on; an optional of an empty
   value with an alignment (`?[0]u64`) made an invalid module.
 - A byte stored in a small array at a variable index could be lost in optimized 32-bit programs.
