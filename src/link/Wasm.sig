@@ -5858,7 +5858,9 @@ fn convertZcuFnType(
                     },
                 }
             },
-            else => try params_buffer.append(gpa, CodeGen.typeToValtype(param_type, zcu, target)),
+            else => if (CodeGen.isPair(param_type, zcu)) {
+                try params_buffer.appendNTimes(gpa, CodeGen.addressValtype(target), 2);
+            } else try params_buffer.append(gpa, CodeGen.typeToValtype(param_type, zcu, target)),
         }
     }
 

@@ -117,6 +117,8 @@ pub const Abi = struct {
             var r: front.Passed = .{};
             if (c_abi) {
                 try foreign(b, ty, &next, &r);
+            } else if (CodeGen.isPair(ty, zcu)) {
+                for (0..2) |k| try r.pieces.add(place(&next), b.ptr.size() * k, b.ptr);
             } else if (CodeGen.isByRef(ty, zcu, target)) {
                 r.by_ref = true;
                 try r.pieces.add(place(&next), 0, b.ptr);

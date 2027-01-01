@@ -1065,8 +1065,10 @@ fn resolveCallingConventionValues(
                     continue;
                 }
 
-                try args.append(gpa, .{ .local = result.local_index });
-                result.local_index += 1;
+                for (0..if (isPair(.fromInterned(ty), zcu)) 2 else 1) |_| {
+                    try args.append(gpa, .{ .local = result.local_index });
+                    result.local_index += 1;
+                }
             }
         },
         .wasm_mvp => {
@@ -1126,14 +1128,22 @@ pub fn firstParamSRet(
     }
 }
 
+/// Parameters that `.auto` has as two values instead of a pointer to them: slices, the address first.
+/// Most functions with one only need the two, and the memory of a tail call's caller is gone.
+pub fn isPair(ty: Type, zcu: *const Zcu) bool {
+    return ty.zigTypeTag(zcu) == .pointer and ty.isSlice(zcu);
+}
+
 /// Lowers a Sig type and its value based on a given calling convention to ensure
 /// it matches the ABI.
 fn lowerArg(cg: *CodeGen, cc: std.lang.CallingConvention, ty: Type, value: WValue) !void {
-    if (cc != .wasm_mvp) {
-        return cg.emitWValue(value);
-    }
-
     const zcu = cg.zcu;
+    if (cc != .wasm_mvp) {
+        if (!isPair(ty, zcu)) return cg.emitWValue(value);
+        _ = try cg.load(value, .usize, .{});
+        _ = try cg.load(value, .usize, .{ .offset = @divExact(ty.abiSize(zcu), 2) });
+        return;
+    }
 
     switch (abi.classifyType(ty, zcu, cg.target)) {
         .direct => |scalar_ty| {
@@ -2428,14 +2438,32 @@ const MemArg = struct {
     alignment: Alignment = .none,
 };
 
+/// An optional or error union around an empty value with an alignment, like `?[0]u64`: bytes that say
+/// nothing follow what it is.
+const Scalar = struct {
+    size: u64,
+    alignment: Alignment,
+
+    fn of(ty: Type, zcu: *const Zcu) Scalar {
+        const inner: ?Type = switch (ty.zigTypeTag(zcu)) {
+            .optional => if (!ty.optionalReprIsPayload(zcu) and !ty.optionalChild(zcu).hasRuntimeBits(zcu)) .bool else null,
+            .error_union => if (!ty.errorUnionPayload(zcu).hasRuntimeBits(zcu)) .anyerror else null,
+            else => null,
+        };
+        const t = inner orelse ty;
+        return .{ .size = t.abiSize(zcu), .alignment = t.abiAlignment(zcu) };
+    }
+};
+
 fn store(cg: *CodeGen, lhs: WValue, rhs: WValue, ty: Type, memarg: MemArg) InnerError!void {
     assert(!(lhs != .stack and rhs == .stack));
     const zcu = cg.zcu;
-    const abi_size = ty.abiSize(zcu);
 
     if (!ty.hasRuntimeBits(zcu)) return;
 
-    const natural_alignment = ty.abiAlignment(zcu);
+    const scalar: Scalar = .of(ty, zcu);
+    const abi_size = scalar.size;
+    const natural_alignment = scalar.alignment;
     // wasm memory instruction alignment is <= access width
     const alignment = if (memarg.alignment == .none)
         natural_alignment
@@ -2523,7 +2551,8 @@ fn airLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 fn load(cg: *CodeGen, operand: WValue, ty: Type, memarg: MemArg) InnerError!WValue {
     const zcu = cg.zcu;
 
-    const natural_alignment = ty.abiAlignment(zcu);
+    const scalar: Scalar = .of(ty, zcu);
+    const natural_alignment = scalar.alignment;
     // wasm memory instruction alignment is <= access width
     const alignment = if (memarg.alignment == .none)
         natural_alignment
@@ -2558,7 +2587,7 @@ fn load(cg: *CodeGen, operand: WValue, ty: Type, memarg: MemArg) InnerError!WVal
         return .stack;
     }
 
-    const abi_size = ty.abiSize(zcu);
+    const abi_size = scalar.size;
     const load_opcode: Mir.Inst.Tag = opcode: {
         if (ty.isAnyFloat()) {
             break :opcode switch (abi_size) {
@@ -2634,6 +2663,13 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         }
     } else {
         cg.arg_index += 1;
+        if (isPair(arg_ty, zcu)) {
+            cg.arg_index += 1;
+            const result = try cg.allocStack(arg_ty);
+            try cg.store(result, arg, .usize, .{});
+            try cg.store(result, cg.args[arg_index + 1], .usize, .{ .offset = @divExact(arg_ty.abiSize(zcu), 2) });
+            return cg.finishAir(inst, result, &.{});
+        }
     }
 
     return cg.finishAir(inst, arg, &.{});
