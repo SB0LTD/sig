@@ -5,7 +5,7 @@ pub const Env = enum {
     /// - no `@setRuntimeSafety(true)`
     bootstrap,
 
-    /// zig2 features
+    /// zig2 features: what makes the compiler for the computer that zig2 runs on
     core,
 
     /// stage3 features
@@ -101,35 +101,36 @@ pub const Env = enum {
                 .legalize,
                 .c_compiler,
                 .c_backend,
-                .wasm_backend,
-                .arm_backend,
-                .x86_64_backend,
-                .aarch64_backend,
-                .x86_backend,
-                .powerpc_backend,
-                .riscv64_backend,
-                .s390x_backend,
-                .mips_backend,
-                .avr_backend,
-                .m68k_backend,
-                .sparc64_backend,
-                .spirv_backend,
-                .loongarch_backend,
-                .bpf_backend,
-                .spork8_backend,
-                .coff_linker,
-                .elf_linker,
-                .elf2_linker,
-                .macho_linker,
-                .macho2_linker,
                 .c_linker,
-                .wasm_linker,
-                .spirv_linker,
-                .plan9_linker,
-                .spork8_linker,
-                .sb0_linker,
                 .jit_command,
                 => true,
+                // zig2 makes the compiler for its own computer, and that one all others: a third of
+                // the C source that somebody else's compiler has to get through.
+                .x86_64_backend => cpu == .x86_64,
+                .x86_backend => cpu == .x86,
+                .aarch64_backend => cpu.isAarch64(),
+                .arm_backend => cpu.isArm(),
+                .powerpc_backend => cpu.isPowerpc(),
+                .riscv64_backend => cpu.isRiscv(),
+                .s390x_backend => cpu == .s390x,
+                .mips_backend => cpu.isMips(),
+                .m68k_backend => cpu == .m68k,
+                .sparc64_backend => cpu.isSparc(),
+                .loongarch_backend => cpu.isLoongarch(),
+                .coff_linker => format == .coff,
+                .macho_linker, .macho2_linker => format == .macho,
+                .elf_linker, .elf2_linker => format == .elf,
+                .plan9_linker => format == .plan9,
+                .avr_backend,
+                .wasm_backend,
+                .spirv_backend,
+                .bpf_backend,
+                .spork8_backend,
+                .wasm_linker,
+                .spirv_linker,
+                .spork8_linker,
+                .sb0_linker,
+                => false,
                 .cc_command,
                 .translate_c_command,
                 .init_command,
@@ -381,6 +382,10 @@ pub fn checkAll(comptime features: []const Feature) if (env.supportsAll(features
 }
 
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const cpu = builtin.cpu.arch;
+/// Of the files that the system runs; `builtin.object_format` is C's here.
+const format = @import("std").Target.ObjectFormat.default(builtin.os.tag, cpu);
 
 pub const env: Env = if (@hasDecl(build_options, "dev"))
     @field(Env, @tagName(build_options.dev))

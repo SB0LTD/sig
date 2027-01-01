@@ -17,6 +17,8 @@ reproduces itself.
 
 ### Changed
 - C files no longer go through Aro: C is a mode of the C++ front end in zpm (`src/cxx`).
+- The C source of the bootstrap is half as large: `zig2` has the code generator and the linker of its own
+  computer only. GCC gets through it with 5 GB of memory.
 - The newer ELF linker is the default for every ELF target. It links about three times as fast.
   `-fno-new-linker` picks the older one.
 - M68k: `long double` has 80 bits (an ABI change).
