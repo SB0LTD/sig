@@ -13517,6 +13517,8 @@ pub const Value = struct {
             var part_it = vi.parts(isel);
             if (part_it.only()) |part_vi| only: {
                 const part_size = part_vi.size(isel);
+                // Such as the padding that a structure does not have.
+                if (part_size == 0) return false;
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return false;

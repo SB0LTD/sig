@@ -69,6 +69,8 @@ reproduces itself.
 - Linux programs with glibc: a variable of the C library that has several names, such as `environ`, was a
   different one in the program than in the library, so the programs it started got no environment.
 - Calls with more than four results, such as vectors of six elements on SPARC, did not compile.
+- M68k: a struct with an array of one float comes back in `fp0`, as in C.
+- ARM64 without the optimizer: a result with a part of no bytes made the compiler crash.
 - Windows: writing one byte many times to a file made a system call for each of them.
 - ARM64 Windows: functions with 64 KB and more of variables did not compile in C, nor in Sig with a tail call.
 - ARM64 without the optimizer: an optional of an empty array as the result of a block made the compiler crash.

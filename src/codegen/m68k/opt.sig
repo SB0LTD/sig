@@ -318,13 +318,39 @@ pub const Abi = struct {
             if ((ty.abiAlignment(zcu).toByteUnits() orelse 1) < @min(size, 2)) return null;
         }
         // A struct with nothing but a float is one.
-        if (x.float) if (b.flat(ty)) |fl| if (fl.n == 1 and fl.ty[0].isFloat()) {
+        if (x.float) if (b.flat(element(b, ty))) |fl| if (fl.n == 1 and fl.ty[0].isFloat()) {
             try r.pieces.add(ir.Loc.sse(0), 0, fl.ty[0]);
             return r;
         };
         r.extend = false;
         try r.pieces.add(ir.Loc.gp(0), 0, Ty.int(@intCast(size)));
         return r;
+    }
+
+    /// What a struct with one field, or an array of one element, consists of.
+    fn element(b: *front.Build, ty: Type) Type {
+        const zcu = b.cg.pt.zcu;
+        var t = ty;
+        while (true) switch (t.zigTypeTag(zcu)) {
+            .array => {
+                if (t.arrayLenIncludingSentinel(zcu) != 1) return t;
+                t = t.childType(zcu);
+            },
+            .@"struct" => {
+                if (t.containerLayout(zcu) != .@"extern") return t;
+                var inner: ?Type = null;
+                for (0..t.structFieldCount(zcu)) |i| {
+                    const field = t.fieldType(i, zcu);
+                    if (!field.hasRuntimeBits(zcu)) continue;
+                    if (inner != null) return t;
+                    inner = field;
+                }
+                // More alignment makes it larger than what it consists of.
+                if (b.tySize(inner orelse return t) != b.tySize(t)) return t;
+                t = inner.?;
+            },
+            else => return t,
+        };
     }
 
     pub fn clobbers(_: Abi, cc: std.lang.CallingConvention.Tag) front.Clobbers {

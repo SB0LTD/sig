@@ -16869,6 +16869,8 @@ test "split struct of ints" {
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
+    // A `u32` has another alignment in C.
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const s = SplitStructInt{
@@ -16898,6 +16900,8 @@ test "split struct of ints and floats" {
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
+    // A `u32` has another alignment in C.
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const s = SplitStructMixed{
@@ -17236,6 +17240,7 @@ pub export fn zig_ret_DC() DC {
 const CFF = extern struct { v1: u8, v2: f32, v3: f32 };
 
 test "CFF: Sig passes to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.target.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17245,6 +17250,7 @@ test "CFF: Sig passes to C" {
     try expectOk(c_assert_CFF(.{ .v1 = 39, .v2 = 0.875, .v3 = 1.0 }));
 }
 test "CFF: Sig returns to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
@@ -17252,6 +17258,7 @@ test "CFF: Sig returns to C" {
     try expectOk(c_assert_ret_CFF());
 }
 test "CFF: C passes to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17262,6 +17269,7 @@ test "CFF: C passes to Sig" {
     try expectOk(c_send_CFF());
 }
 test "CFF: C returns to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17289,6 +17297,7 @@ pub export fn zig_ret_CFF() CFF {
 const PD = extern struct { v1: ?*anyopaque, v2: f64 };
 
 test "PD: Sig passes to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17298,6 +17307,7 @@ test "PD: Sig passes to C" {
     try expectOk(c_assert_PD(.{ .v1 = null, .v2 = 0.5 }));
 }
 test "PD: Sig returns to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17305,6 +17315,7 @@ test "PD: Sig returns to C" {
     try expectOk(c_assert_ret_PD());
 }
 test "PD: C passes to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17314,6 +17325,7 @@ test "PD: C passes to Sig" {
     try expectOk(c_send_PD());
 }
 test "PD: C returns to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;

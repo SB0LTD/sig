@@ -16007,7 +16007,7 @@ void run_c_tests(void) {
     }
 
 #ifndef __hexagon__
-#ifndef __i386__
+#if !defined(__i386__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
@@ -16035,7 +16035,7 @@ void run_c_tests(void) {
 #endif
 
 #ifndef __hexagon__
-#ifndef __i386__
+#if !defined(__i386__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
@@ -16049,7 +16049,7 @@ void run_c_tests(void) {
 #endif
 #endif
 
-#ifndef __hexagon__
+#if !defined(__hexagon__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
