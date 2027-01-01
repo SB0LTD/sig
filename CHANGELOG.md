@@ -57,6 +57,8 @@ reproduces itself.
 - Vectors are arguments and results of C functions on every processor, in C, C++ and Sig.
 
 ### Fixed
+- ELF linker: the compiler could crash while it wrote the debug information of an empty block or inlined
+  function, when that made the file grow.
 - Windows: stack traces went wrong after a function that ends in a call which does not return, such as a
   panic.
 - Inline assembly for ARM64 in debug builds takes symbols next to operands, `adrp %[x], name`.
