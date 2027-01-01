@@ -2631,13 +2631,14 @@ fn emitFeaturesSection(
     }
 
     var safety_count = cpu_feature_count;
-    for (target.cpu.arch.allFeaturesList(), 0..) |*feature, i| {
-        if (!target.cpu.has(.wasm, @as(std.Target.wasm.Feature, @fromBackingInt(@intCast(i))))) continue;
+    for (0..target.cpu.arch.allFeaturesList().len) |i| {
+        const feature: std.Target.wasm.Feature = @fromBackingInt(@intCast(i));
+        if (!target.cpu.has(.wasm, feature)) continue;
         safety_count -= 1;
 
         try appendLeb128(gpa, binary_bytes, @as(u32, '+'));
-        // Depends on llvm_name for the hyphenated version that matches wasm tooling conventions.
-        const name = feature.llvm_name.?;
+        // The hyphenated name, as wasm tooling has it.
+        const name = @tagName(Wasm.Feature.Tag.fromCpuFeature(feature));
         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
         try binary_bytes.appendSlice(gpa, name);
     }

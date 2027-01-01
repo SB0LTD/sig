@@ -1529,11 +1529,11 @@ pub const CreateDiagnostic = union(enum) {
                 cache.which,
                 cache.err,
             }),
-            .open_output_bin => |err| switch (err) {
+            .open_output_bin => |err| if (@as(anyerror, err) == error.AlreadyReported)
                 // See `failOpen`.
-                error.AlreadyReported => try w.writeAll("the output binary cannot be made"),
-                else => try w.print("failed to open output binary: {t}", .{err}),
-            },
+                try w.writeAll("the output binary cannot be made")
+            else
+                try w.print("failed to open output binary: {t}", .{err}),
         }
     }
 

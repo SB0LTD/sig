@@ -32,7 +32,7 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
         &step_cache_path_buf,
         &.{ cache_dir, "wasm-compiler" },
     );
-    std.Io.Dir.cwd().createDirPath(io, step_cache_path) catch
+    sig_build.sig_io.Dir.cwd().createDirPath(io, step_cache_path) catch
         return error.BufferTooSmall;
 
     var root_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
@@ -51,8 +51,6 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     var cmd: sig_build.Command_Buffer = .{};
     try cmd.appendArg(compiler);
     try cmd.appendArg("build-exe");
-    try cmd.appendArg("-fno-llvm");
-    try cmd.appendArg("-fno-lld");
     // Target, CPU, optimization and threading are per-module CLI options;
     // they must precede the root -M declaration or they silently apply to no
     // module and a host executable is emitted instead.
@@ -62,6 +60,10 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     try cmd.appendArg("baseline+nontrapping_bulk_memory_len0");
     try cmd.appendArg("-OReleaseSmall");
     try cmd.appendArg("-fsingle-threaded");
+    try cmd.appendArg("-fstrip");
+    // As `thread_stack_size` in src/main.sig.
+    try cmd.appendArg("--stack");
+    try cmd.appendArg("62914560");
     try cmd.appendArg("--dep");
     try cmd.appendArg("build_options");
     try cmd.appendArg("--dep");
@@ -69,7 +71,6 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     try cmd.appendArg(root_module);
     try cmd.appendArg(options_module);
     try cmd.appendArg("-Mstd=lib/std/std.sig");
-    try cmd.appendArg("-lc");
     try cmd.appendArg("--cache-dir");
     try cmd.appendArg(step_cache_path);
     if (ctx.global_cache_dir_len > 0) {
@@ -91,11 +92,11 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
         return error.BufferTooSmall;
     }
 
-    var file = std.Io.Dir.cwd().openFile(io, wasm_output, .{}) catch
+    var file = sig_build.sig_io.Dir.cwd().openFile(io, wasm_output, .{}) catch
         return error.BufferTooSmall;
     defer file.close(io);
     var magic: [4]u8 = undefined;
-    var reader = file.readerStreaming(io, &.{});
+    var reader = file.reader(io, &.{});
     const count = reader.interface.readSliceShort(&magic) catch
         return error.BufferTooSmall;
     if (count != magic.len or !std.mem.eql(u8, &magic, "\x00asm")) {

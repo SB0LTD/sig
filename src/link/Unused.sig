@@ -36,7 +36,7 @@ pub fn applies(lf: *const link.File) bool {
     if (comp.config.incremental or lf.gc_sections == false or comp.config.any_fuzz) return false;
     if (comp.root_mod.optimize_mode == .debug) return false;
     return switch (lf.tag) {
-        .elf, .elf2, .coff, .macho => true,
+        .elf, .elf2, .coff, .macho, .wasm => true,
         else => false,
     };
 }

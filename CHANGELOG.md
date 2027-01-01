@@ -59,6 +59,12 @@ reproduces itself.
 ### Fixed
 - ELF linker: the compiler could crash while it wrote the debug information of an empty block or inlined
   function, when that made the file grow.
+- ELF linker: constants with addresses in object files (`.data.rel.ro`) stayed writable in the program.
+- Solana: objects with a section for each function had nothing in these sections, so that C programs did
+  not find the functions of the compiler's library.
+- WebAssembly: an object made with `nontrapping_bulk_memory_len0` could not be linked.
+- `translate-c`: a member of an unnamed struct or union could be read from the wrong field.
+- `stage1/zig1.wasm` is made by Sig alone, and a compiler without zpm's packages compiles again.
 - Windows: stack traces went wrong after a function that ends in a call which does not return, such as a
   panic.
 - Inline assembly for ARM64 in debug builds takes symbols next to operands, `adrp %[x], name`.

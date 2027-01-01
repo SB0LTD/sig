@@ -1196,7 +1196,7 @@ pub fn generate(
         function.liveness = split.?.liveness;
         // Nothing was a vector: it would be refused again.
         if (split.?.air.instructions.len != air.instructions.len)
-            optimized = try @import("opt.sig").generate(&function, &func, &call_info);
+            optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
     }
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
         return function.fail("-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});

@@ -118,7 +118,7 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
-    mir.emitAll(lf, pt, func_index, atom_index, w, debug_output) catch |err| switch (err) {
+    mir.emitAll(lf, pt, func_index, atom_index, w, debug_output) catch |err| switch (@as(anyerror, err)) {
         error.AlreadyReported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
         else => return pt.zcu.codegenFail(pt.zcu.funcInfo(func_index).owner_nav, "machine code: {t}", .{err}),
     };

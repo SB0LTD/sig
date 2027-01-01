@@ -4139,6 +4139,11 @@ pub fn updateFunc(
     // We also need to populate some global state from `mir`.
     try wasm.zcu_indirect_function_set.ensureUnusedCapacity(gpa, mir.indirect_function_set.count());
     for (mir.indirect_function_set.keys()) |nav| wasm.zcu_indirect_function_set.putAssumeCapacity(nav, {});
+    for (mir.indirect_function_set.keys()) |nav| try link.Unused.want(&wasm.base, nav);
+    for (mir.instructions.items(.tag), mir.instructions.items(.data)) |tag, data| switch (tag) {
+        .call_nav, .return_call_nav, .func_ref => try link.Unused.want(&wasm.base, data.nav_index),
+        else => {},
+    };
     for (mir.func_tys.keys()) |func_ty| {
         const fn_info = zcu.typeToFunc(.fromInterned(func_ty)).?;
         _ = try wasm.internFunctionType(fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target);
@@ -5532,6 +5537,7 @@ pub fn addNavReloc(
     const is_obj = wasm.base.isRelocatable();
 
     if (nav_ty.zigTypeTag(zcu) == .@"fn") {
+        try link.Unused.want(&wasm.base, nav_index);
         const gop = try wasm.zcu_indirect_function_set.getOrPut(gpa, nav_index);
         if (!gop.found_existing) gop.value_ptr.* = {};
         if (is_obj) {
