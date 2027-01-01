@@ -2115,7 +2115,7 @@ pub fn generateBuildOptions(
 
     // The packages of zpm are part of every compiler but the bootstrap snapshot (build_wasm.sig),
     // whose compile command does not name them.
-    const have_zpm = boolStr(!sig_mem.eql(u8, ctx.options.getValue("without-zpm") orelse "false", "true"));
+    const have_zpm = boolStr(!sig_mem.eql(u8, build_ctx.options.getValue("without-zpm") orelse "false", "true"));
 
     // 5. Format all declarations into the stack buffer
     var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
