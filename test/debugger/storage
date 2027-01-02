@@ -1,9 +1,9 @@
 #sig build-exe {
 --name storage
--Mroot=storage.zig
+-Mroot=storage.sig
 #}
 
-#write storage.zig {
+#write storage.sig {
 comptime {
     _ = @import("externs.sig");
 }
@@ -46,7 +46,7 @@ pub fn main() void {
     );
 }
 #}
-#write externs.zig {
+#write externs.sig {
 export const extern_const: u64 = 0x1b0c91ea0470b0b2;
 export var extern_var: u64 = 0x19bc17b3f0b61ebc;
 export threadlocal var extern_threadlocal1: u64 = 0x3034c4ce967ed64d;
@@ -54,13 +54,13 @@ export threadlocal var extern_threadlocal2: u64 = 0xfd330ab00b4bc5eb;
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file storage.zig --source-pattern-regexp 'local_var = local_var;'
-Breakpoint 1: where = storage`storage.testStorage + ? at storage.zig:28:5, address = 0x?
+(lldb) breakpoint set --file storage.sig --source-pattern-regexp 'local_var = local_var;'
+Breakpoint 1: where = storage`storage.testStorage + ? at storage.sig:28:5, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'storage', stop reason = breakpoint 1.1
-       frame #0: storage`storage.testStorage(param1=7665265138917473792, param2=10994496920463510353, param3=11754622696676058875, param4=7574723978257576564, param5=7163272523887770015, param6=10238440135580477426, param7=17988030864880782342, param8=14449011544845051009) at storage.zig:28:5
+       frame #0: storage`storage.testStorage(param1=7665265138917473792, param2=10994496920463510353, param3=11754622696676058875, param4=7574723978257576564, param5=7163272523887770015, param6=10238440135580477426, param7=17988030864880782342, param8=14449011544845051009) at storage.sig:28:5
 (lldb) target variable --show-types --format hex -- global_const global_var global_threadlocal1 global_threadlocal2 extern_const extern_var extern_threadlocal1 extern_threadlocal2
 global_const: u64 = 0x19e50dc8d6002077
 global_var: u64 = 0xcc423cec08622e32

@@ -1,9 +1,9 @@
 #sig build-exe {
 --name pointers
--Mroot=pointers.zig
+-Mroot=pointers.sig
 #}
 
-#write pointers.zig {
+#write pointers.sig {
 var array: [7]u32 = .{
     3010,
     3014,
@@ -61,13 +61,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file pointers.zig --source-pattern-regexp '_ = access;'
-Breakpoint 1: where = pointers`pointers.testPointers + ? at pointers.zig:51:1, address = 0x?
+(lldb) breakpoint set --file pointers.sig --source-pattern-regexp '_ = access;'
+Breakpoint 1: where = pointers`pointers.testPointers + ? at pointers.sig:51:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'pointers', stop reason = breakpoint 1.1
-       frame #0: pointers`pointers.testPointers(pointers=Pointers @ 0x?, access=Access @ 0x?) at pointers.zig:51:1
+       frame #0: pointers`pointers.testPointers(pointers=Pointers @ 0x?, access=Access @ 0x?) at pointers.sig:51:1
 (lldb) frame variable --show-all-children --show-types -- pointers access.single.* access.many[0] access.many[1] access.slice[0] access.slice[1] access.c.* access.c[0] access.c[1]
 pointers: root.pointers.Pointers = .{
   .single: *u32 = 0x0000000000001010

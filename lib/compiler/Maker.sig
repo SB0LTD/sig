@@ -3108,10 +3108,6 @@ fn makeSteps(
         }
     }
 
-    // This can re-arm steps so it must not be moved above the loop that inspects Step state.
-    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
-    defer cleanup_task.await(io);
-
     if (fuzz) |mode| blk: {
         switch (native_os) {
             // Current implementation depends on two things that need to be ported to Windows:
@@ -3243,6 +3239,11 @@ fn makeSteps(
         }
         w.writeByte('\n') catch {};
     }
+
+    // This can re-arm steps, so it comes behind everything that looks at their states: the counts, the
+    // fuzzer and the summary's tree.
+    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
+    defer cleanup_task.await(io);
 
     if (maker.watch or maker.web_server != null or maker.protocol_server != null) return;
 

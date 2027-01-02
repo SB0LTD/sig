@@ -72,6 +72,7 @@ reproduces itself.
 - C++: what `if (x) Lock l(m);` declares without braces is destroyed with the branch, not behind it.
 - C and C++: a directory for headers that is named twice is searched once, which `#include_next` needs.
 - ThreadSanitizer's library is built without Clang; `-fsanitize-coverage-trace-pc-guard` on Linux.
+- `sig build --summary all` no longer crashes now and then at the end of a build with temporary files.
 - Shared libraries without libc: thread-local variables come from the program's loader.
 - `std.DynLib` finds symbols without a version in a library with a table of versions.
 - M68k: a struct with an array of one float comes back in `fp0`, as in C.

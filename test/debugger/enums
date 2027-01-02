@@ -1,9 +1,9 @@
 #sig build-exe {
 --name enums
--Mroot=enums.zig
+-Mroot=enums.sig
 #}
 
-#write enums.zig {
+#write enums.sig {
 const Enums = struct {
     const Zero = enum(u4) { _ };
     const One = enum { first };
@@ -24,13 +24,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file enums.zig --source-pattern-regexp '_ = enums;'
-Breakpoint 1: where = enums`enums.testEnums + ? at enums.zig:14:1, address = 0x?
+(lldb) breakpoint set --file enums.sig --source-pattern-regexp '_ = enums;'
+Breakpoint 1: where = enums`enums.testEnums + ? at enums.sig:14:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'enums', stop reason = breakpoint 1.1
-       frame #0: enums`enums.testEnums(enums=(.zero = @fromBackingInt(13), .one = .first, .two = @fromBackingInt(-1234), .three = .second)) at enums.zig:14:1
+       frame #0: enums`enums.testEnums(enums=(.zero = @fromBackingInt(13), .one = .first, .two = @fromBackingInt(-1234), .three = .second)) at enums.sig:14:1
 (lldb) expression --show-types -- Enums
 $0: type = struct {
   Zero: type = enum {}
