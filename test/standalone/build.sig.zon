@@ -168,6 +168,9 @@
         .run_args = .{
             .path = "run_args",
         },
+        .mixed_modes = .{
+            .path = "mixed_modes",
+        },
     },
     .paths = .{
         "build.sig",

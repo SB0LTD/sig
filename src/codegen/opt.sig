@@ -305,7 +305,14 @@ pub const Assembly = struct {
         sym: struct { id: u32, off: i64 },
     };
 };
-pub const Piece = struct { loc: u32, off: u32, ty: Ty };
+pub const Piece = struct {
+    loc: u32,
+    off: u32,
+    ty: Ty,
+    /// Not 0: only so many bytes are the value's, and the rest of the register has to be zero. ARM64's
+    /// other code generation counts on it where it takes an error or a flag out of a register.
+    clean: u8 = 0,
+};
 pub const Pieces = struct {
     /// More of them follow each other on the stack as the last two do: use `at`.
     p: [40]Piece = undefined,
@@ -1938,6 +1945,20 @@ pub const Build = struct {
     }
     /// A value as the pieces want it.
     fn split(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
+        try b.pieced(ty, x, ps, room, extend);
+        for (room[0..ps.n], 0..) |*o, k| {
+            const bytes = ps.at(k).clean;
+            if (bytes == 0) continue;
+            const is = b.f.insts[o.*].ty;
+            if (is.size() <= bytes) {
+                if (is.size() < 4) o.* = try b.resize(o.*, is, false, .i32);
+            } else if (std.math.isPowerOfTwo(bytes)) {
+                const few = Ty.int(bytes);
+                o.* = try b.resize(try b.resize(o.*, is, false, few), few, false, is);
+            } else o.* = try b.imm(.@"and", is, o.*, ones(8 * @as(u32, bytes)));
+        }
+    }
+    fn pieced(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
         const out = room[0..ps.n];
         if (ps.lanes.n != 0 or ps.turned) return vector_calls.split(b, ty, x, ps, out);
         if (b.flat(ty)) |fl| {

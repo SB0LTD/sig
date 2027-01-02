@@ -357,6 +357,13 @@ pub const Abi = struct {
             else => false,
         };
     }
+    /// Whether `Select` reads an error or a flag of it in the register.
+    fn isWhole(b: *front.Build, ty: Type) bool {
+        return switch (ty.zigTypeTag(b.cg.pt.zcu)) {
+            .error_union, .optional => true,
+            else => isAggregate(b, ty),
+        };
+    }
     fn param(it: *Select.CallAbiIterator, isel: *Select, ty: Type, ret: bool) !?Select.Value.Index {
         return if (ret) it.ret(isel, ty) else it.param(isel, ty);
     }
@@ -391,6 +398,7 @@ pub const Abi = struct {
                     const off, const size = if (p == vi) .{ 0, b.tySize(ty) } else p.position(isel);
                     if (!x.isVector()) {
                         try r.pieces.add(ir.Loc.gp(number(x)), off, .i64);
+                        if (size < 8 and !r.pieces.left and isWhole(b, ty)) r.pieces.p[r.pieces.n - 1].clean = @intCast(size);
                         continue;
                     }
                     try r.pieces.add(ir.Loc.sse(number(x)), off, switch (size) {
