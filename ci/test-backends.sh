@@ -2,7 +2,7 @@
 # One suite of language tests with Sig's own backends and linker, in every mode.
 #
 # Usage: test-backends.sh SIG SUITE TARGET WORK
-#   SUITE    behavior, compiler-rt, c-abi (against C code that Sig compiles) or std
+#   SUITE    behavior, compiler-rt, libc (our C library), c-abi (against C code that Sig compiles) or std
 #   TARGET   native or a Linux target, which runs in QEMU's user mode (qemu-user), for example
 #            riscv64-linux-musl
 # Environment: MODES, default "Debug ReleaseSafe ReleaseFast ReleaseSmall"; SIG_OPTIMIZER=off leaves out
@@ -40,6 +40,10 @@ case "$SUITE" in
   behavior) inputs=(test/behavior.sig) ;;
   compiler-rt) inputs=(lib/compiler_rt.sig) ;;
   std) inputs=(lib/std/std.sig) ;;
+  libc)
+    inputs=(lib/c.sig -lc)
+    [[ "$TARGET" != native ]] || arguments+=(-target "$c_target")
+    ;;
   c-abi)
     inputs=(test/c_abi/main.sig -cflags -std=c99 -- test/c_abi/cfuncs.c -lc)
     [[ "$TARGET" != native ]] || arguments+=(-target "$c_target")

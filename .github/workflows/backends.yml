@@ -1,4 +1,4 @@
-# The language, compiler_rt, C ABI and standard library tests with Sig's own backends, linker and C front
+# The language, compiler_rt, C library, C ABI and standard library tests with Sig's own backends, linker and C front
 # end, by a compiler that they built: natively on x86-64 and, in QEMU, for the other Linux processors.
 # ARM64 runs on real machines in arm64-systems.yml.
 name: Backends
@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [behavior, compiler-rt, c-abi, std]
+        suite: [behavior, compiler-rt, libc, c-abi, std]
         optimizer: ['on', 'off']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,6 +98,12 @@ jobs:
           TARGET: ${{ matrix.target }}
           MODES: Debug ReleaseFast
         run: bash ci/test-backends.sh "$SIG" compiler-rt "$TARGET" "$RUNNER_TEMP/work"
+      - name: C library
+        if: ${{ !cancelled() && matrix.target != 'sparc64-linux-gnu' }} # that one has glibc
+        env:
+          TARGET: ${{ matrix.target }}
+          MODES: Debug ReleaseFast
+        run: bash ci/test-backends.sh "$SIG" libc "$TARGET" "$RUNNER_TEMP/work"
       - name: C ABI
         if: ${{ !cancelled() && matrix.target != 'sparc64-linux-gnu' }} # glibc cannot be linked statically
         env:
