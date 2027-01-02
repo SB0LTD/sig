@@ -110,7 +110,7 @@ test "crypt picks the kind of hash" {
         .{ "*", "x" },
     };
     for (cases) |case| {
-        const hash: [*:0]const u8 = @ptrCast(crypt_r("key", @ptrCast(case[0]), &buf));
+        const hash: [*:0]const u8 = @ptrCast(crypt_r(@ptrCast("key"), @ptrCast(case[0]), &buf));
         try std.testing.expectStringStartsWith(std.mem.span(hash), std.mem.span(case[1]));
     }
 }

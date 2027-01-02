@@ -12,9 +12,8 @@ comptime {
         symbol(&initstate, "initstate");
         symbol(&setstate, "setstate");
 
-        // fork() takes this lock. It has a weak null pointer of this name for programs without
-        // random(), which has to lose against this one.
-        @export(&lock_pointer, .{ .name = "__random_lockptr", .linkage = .strong, .visibility = .hidden });
+        // fork() takes this lock.
+        symbol(&lock_pointer, "__random_lockptr");
     }
 }
 

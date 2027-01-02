@@ -17,7 +17,7 @@ comptime {
         symbol(&__tzname, "tzname");
         symbol(&tzset, "__tzset");
         symbol(&tzset, "tzset");
-        locale_impl.strongSymbol(&lock_ptr, "__timezone_lockptr");
+        locale_impl.lockSymbol(&lock_ptr, "__timezone_lockptr");
     }
 }
 

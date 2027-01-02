@@ -23,7 +23,7 @@ comptime {
         symbol(&impl.c_dot_utf8, "__c_dot_utf8");
         symbol(&impl.utf8_locale, "__c_dot_utf8_locale");
         symbol(&lock, "__locale_lock");
-        impl.strongSymbol(&lock_ptr, "__locale_lockptr");
+        impl.lockSymbol(&lock_ptr, "__locale_lockptr");
 
         symbol(&setlocale, "setlocale");
         symbol(&newlocale, "__newlocale");

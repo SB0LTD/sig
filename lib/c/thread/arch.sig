@@ -359,7 +359,7 @@ const head = (if (arch.isArm()) ".syntax unified\n" else "") ++
     "__syscall_cp_asm:\n";
 
 fn hidden(comptime name: []const u8) []const u8 {
-    return ".global " ++ name ++ "\n.hidden " ++ name ++ "\n";
+    return ".weak " ++ name ++ "\n.hidden " ++ name ++ "\n";
 }
 
 const body = switch (arch) {

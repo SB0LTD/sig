@@ -359,7 +359,7 @@ fn sendmmsg(fd: c_int, msgs: [*]MMsgHdr, count: c_uint, flags: c_uint) callconv(
 test "control messages" {
     // Two messages, one with a length that is not a multiple of a word.
     var control: [64]u8 align(@alignOf(usize)) = @splat(0);
-    var msg: MsgHdr = .{ .control = &control, .controllen = 2 * cmsgSpace(5) + 1 };
+    var msg: MsgHdr = .{ .control = &control, .controllen = @intCast(2 * cmsgSpace(5) + 1) };
     const first = firstCmsg(&msg).?;
     first.len = @sizeOf(CmsgHdr) + 5;
     const second = nextCmsg(&msg, first).?;

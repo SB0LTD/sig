@@ -19,9 +19,9 @@ comptime {
     }
 }
 
-/// For names that musl's C files also define as weak dummies: there a second weak symbol could lose.
+/// `symbol` of `c.sig`, for names that the files of this folder share.
 pub inline fn strong(comptime item: anytype, comptime name: []const u8) void {
-    @export(item, .{ .name = name, .linkage = .strong, .visibility = .hidden });
+    @export(item, .{ .name = name, .linkage = .weak, .visibility = .hidden });
 }
 
 /// Room in front of each buffer for characters that are put back.

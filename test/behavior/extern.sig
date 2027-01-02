@@ -83,3 +83,24 @@ test "@extern binds to strong @export over weak @export" {
     const extern_ptr = @extern(*const u8, .{ .name = sym_name });
     try expect(extern_ptr.* == strong);
 }
+
+test "weak @extern of a symbol that nothing defines is null" {
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+    if (builtin.target.ofmt != .elf) return error.SkipZigTest;
+
+    const Function = *const fn () callconv(.c) c_int;
+    const S = struct {
+        fn seven() callconv(.c) c_int {
+            return 7;
+        }
+    };
+    @export(&S.seven, .{ .name = "weak_extern_that_is_there" });
+
+    if (@extern(?Function, .{ .name = "weak_extern_that_is_missing", .linkage = .weak })) |f| {
+        _ = f();
+        return error.TestUnexpectedResult;
+    }
+    try expect(@extern(?Function, .{ .name = "weak_extern_that_is_missing", .linkage = .weak }) == null);
+    const there = @extern(?Function, .{ .name = "weak_extern_that_is_there", .linkage = .weak }) orelse return error.TestUnexpectedResult;
+    try expect(there() == 7);
+}

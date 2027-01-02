@@ -999,6 +999,26 @@ pub fn isNull(val: Value, zcu: *Zcu) bool {
     };
 }
 
+/// The address of a weak symbol from elsewhere: null if nothing defines the symbol.
+pub fn isWeakExtern(val: Value, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    const ptr = switch (ip.indexToKey(val.toIntern())) {
+        .ptr => |ptr| ptr,
+        .opt => |opt| if (opt.val == .none) return false else switch (ip.indexToKey(opt.val)) {
+            .ptr => |ptr| ptr,
+            else => return false,
+        },
+        else => return false,
+    };
+    if (ptr.byte_offset != 0) return false;
+    const nav = switch (ptr.base_addr) {
+        .nav => |nav| nav,
+        else => return false,
+    };
+    const e = ip.getNav(nav).getExtern(ip) orelse return false;
+    return e.linkage == .weak;
+}
+
 /// Valid only for error (union) types. Asserts the value is not undefined and not unreachable.
 pub fn getErrorName(val: Value, zcu: *const Zcu) InternPool.OptionalNullTerminatedString {
     return switch (zcu.intern_pool.indexToKey(val.toIntern())) {

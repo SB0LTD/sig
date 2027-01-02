@@ -19,7 +19,7 @@ comptime {
         symbol(&dgettext, "dgettext");
         symbol(&gettext, "gettext");
         symbol(&ngettext, "ngettext");
-        impl.strongSymbol(&lock_ptr, "__gettext_lockptr");
+        impl.lockSymbol(&lock_ptr, "__gettext_lockptr");
     }
 }
 

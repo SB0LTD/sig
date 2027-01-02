@@ -88,8 +88,7 @@ pub fn unmapFile(file: []const u8) void {
     _ = sys.call(.munmap, .{ file.ptr, file.len });
 }
 
-/// Like `symbol` of `c.sig`, but strong: musl's `fork` has weak, empty definitions of these names,
-/// which must lose whatever the order of the objects.
-pub inline fn strongSymbol(comptime ptr: anytype, comptime name: []const u8) void {
-    @export(ptr, .{ .name = name, .linkage = .strong, .visibility = .hidden });
+/// `symbol` of `c.sig`, for the locks that `fork` takes.
+pub inline fn lockSymbol(comptime ptr: anytype, comptime name: []const u8) void {
+    @export(ptr, .{ .name = name, .linkage = .weak, .visibility = .hidden });
 }
