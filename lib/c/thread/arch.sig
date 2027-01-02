@@ -372,7 +372,7 @@ const body = switch (arch) {
     \\__cp_begin:
     \\ movl (%ecx), %eax
     \\ testl %eax, %eax
-    \\ jnz __cp_cancel
+    \\ jnz .Lcancel
     \\ movl 24(%esp), %eax
     \\ movl 28(%esp), %ebx
     \\ movl 32(%esp), %ecx
@@ -388,6 +388,7 @@ const body = switch (arch) {
     \\ popl %ebx
     \\ ret
     \\__cp_cancel:
+    \\.Lcancel:
     \\ popl %ebp
     \\ popl %edi
     \\ popl %esi
@@ -399,7 +400,7 @@ const body = switch (arch) {
     \\__cp_begin:
     \\ mov (%rdi), %eax
     \\ test %eax, %eax
-    \\ jnz __cp_cancel
+    \\ jnz .Lcancel
     \\ mov %rdi, %r11
     \\ mov %rsi, %rax
     \\ mov %rdx, %rdi
@@ -413,13 +414,14 @@ const body = switch (arch) {
     \\__cp_end:
     \\ ret
     \\__cp_cancel:
+    \\.Lcancel:
     \\ jmp __cancel
     ,
     .aarch64, .aarch64be =>
     \\ hint #34
     \\__cp_begin:
     \\ ldr w0, [x0]
-    \\ cbnz w0, __cp_cancel
+    \\ cbnz w0, .Lcancel
     \\ mov x8, x1
     \\ mov x0, x2
     \\ mov x1, x3
@@ -431,6 +433,7 @@ const body = switch (arch) {
     \\__cp_end:
     \\ ret
     \\__cp_cancel:
+    \\.Lcancel:
     \\ b __cancel
     ,
     .arm, .armeb, .thumb, .thumbeb =>
@@ -450,6 +453,7 @@ const body = switch (arch) {
     \\ bx lr
     \\1:
     \\__cp_cancel:
+    \\.Lcancel:
     \\ ldmfd sp!, {r4,r5,r6,r7}
     \\ b __cancel
     ,
@@ -468,12 +472,13 @@ const body = switch (arch) {
     \\__cp_end:
     \\ jumpr r31
     \\__cp_cancel:
+    \\.Lcancel:
     \\ jump __cancel
     ,
     .loongarch32, .loongarch64 =>
     \\__cp_begin:
     \\ ld.w $a0, $a0, 0
-    \\ bnez $a0, __cp_cancel
+    \\ bnez $a0, .Lcancel
     \\ move $t8, $a1
     \\ move $a0, $a2
     \\ move $a1, $a3
@@ -486,6 +491,7 @@ const body = switch (arch) {
     \\__cp_end:
     \\ jr $ra
     \\__cp_cancel:
+    \\.Lcancel:
     \\ la.local $t8, __cancel
     \\ jr $t8
     ,
@@ -494,13 +500,14 @@ const body = switch (arch) {
     \\ movea.l 20(%sp),%a0
     \\__cp_begin:
     \\ move.l (%a0),%d0
-    \\ bne __cp_cancel
+    \\ bne .Lcancel
     \\ movem.l 24(%sp),%d0-%d5/%a0
     \\ trap #0
     \\__cp_end:
     \\ movem.l (%sp)+,%d2-%d5
     \\ rts
     \\__cp_cancel:
+    \\.Lcancel:
     \\ movem.l (%sp)+,%d2-%d5
     \\ move.l __cancel-.-8,%a1
     \\ jmp (%pc,%a1)
@@ -510,7 +517,7 @@ const body = switch (arch) {
     \\ lwz 0, 0(3)
     \\ cmpwi cr7, 0, 0
     \\ beq+ cr7, 1f
-    \\ b __cp_cancel
+    \\ b .Lcancel
     \\1:
     \\ mr 0, 4
     \\ mr 3, 5
@@ -525,13 +532,14 @@ const body = switch (arch) {
     \\ neg 3, 3
     \\ blr
     \\__cp_cancel:
+    \\.Lcancel:
     \\ b __cancel
     ,
     .powerpc64, .powerpc64le =>
     \\__cp_begin:
     \\ lwz 0, 0(3)
     \\ cmpwi cr7, 0, 0
-    \\ bne- cr7, __cp_cancel
+    \\ bne- cr7, .Lcancel
     \\ mr 0, 4
     \\ mr 3, 5
     \\ mr 4, 6
@@ -545,6 +553,7 @@ const body = switch (arch) {
     \\ neg 3, 3
     \\ blr
     \\__cp_cancel:
+    \\.Lcancel:
     \\ mflr 0
     \\ bl 1f
     \\ .long .TOC.-.
@@ -557,7 +566,7 @@ const body = switch (arch) {
     ,
     .riscv32, .riscv64 => "__cp_begin:\n" ++
         \\ lw t0, 0(a0)
-        \\ bnez t0, __cp_cancel
+        \\ bnez t0, .Lcancel
         \\ mv t0, a1
         \\ mv a0, a2
         \\ mv a1, a3
@@ -573,12 +582,13 @@ const body = switch (arch) {
         \\__cp_end:
         \\ ret
         \\__cp_cancel:
+        \\.Lcancel:
         \\ tail __cancel
     ,
     .s390x =>
     \\__cp_begin:
     \\ icm %r2, 15, 0(%r2)
-    \\ jne __cp_cancel
+    \\ jne .Lcancel
     \\ stg %r6, 48(%r15)
     \\ stg %r7, 56(%r15)
     \\ lgr %r1, %r3
@@ -594,13 +604,14 @@ const body = switch (arch) {
     \\ lg %r6, 48(%r15)
     \\ br %r14
     \\__cp_cancel:
+    \\.Lcancel:
     \\ jg __cancel
     ,
     else => if (arch.isMips32())
     \\ subu $sp, $sp, 32
     \\__cp_begin:
     \\ lw $4, 0($4)
-    \\ bne $4, $0, __cp_cancel
+    \\ bne $4, $0, .Lcancel
     \\ move $2, $5
     \\ move $4, $6
     \\ move $5, $7
@@ -623,6 +634,7 @@ const body = switch (arch) {
     \\ jr $ra
     \\ nop
     \\__cp_cancel:
+    \\.Lcancel:
     \\ move $2, $ra
     \\ bal 1f
     \\ addu $sp, $sp, 32
@@ -641,7 +653,7 @@ const body = switch (arch) {
 /// N64 and N32: these differ in the length of an address.
 const mips64 = "__cp_begin:\n" ++
     \\ lw $4, 0($4)
-    \\ bne $4, $0, __cp_cancel
+    \\ bne $4, $0, .Lcancel
     \\ move $2, $5
     \\ move $4, $6
     \\ move $5, $7
@@ -663,6 +675,7 @@ const mips64 = "__cp_begin:\n" ++
     \\ jr $ra
     \\ nop
     \\__cp_cancel:
+    \\.Lcancel:
     \\ move $2, $ra
     \\ .balign 8
     \\ bal 1f

@@ -175,7 +175,7 @@ fn inet_ntoa(in: InAddr) callconv(.c) [*:0]u8 {
     const static = struct {
         var buf: [16]u8 = undefined;
     };
-    const bytes: [4]u8 = @bitCast(in.addr);
+    const bytes = std.mem.toBytes(in.addr);
     var t: Text = .{ .buf = &static.buf };
     write4(&t, &bytes);
     return t.finish().ptr;

@@ -36,6 +36,9 @@ jobs:
       - name: Install the Sig bootstrap
         run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
       - name: Build the compiler
+        # All of it: some of the tests are C and C++.
+        env:
+          SIG_DEV: full
         run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/compiler-cache"
       - name: Build the tests
         run: bash ci/test-arm64-systems.sh build "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/tests"

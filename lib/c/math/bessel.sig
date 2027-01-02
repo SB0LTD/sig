@@ -277,12 +277,13 @@ const q0 = [4]Ratio{
 /// cos(x-pi/4) = (sin(x) + cos(x))/sqrt(2)
 /// sin(x) +- cos(x) = -cos(2x)/(sin(x) -+ cos(x)), where that cancels less
 fn largeZero(comptime T: type, x: T, kind: enum { first, second }) T {
-    const s = @sin(x);
-    const c = if (kind == .second) -@cos(x) else @cos(x);
+    // f64 for f32 too: these sums cancel.
+    const s: f64 = @sin(@as(f64, x));
+    const c: f64 = if (kind == .second) -@cos(@as(f64, x)) else @cos(@as(f64, x));
     var cc = s + c;
     if (x < doubleEnd(T)) {
         var ss = s - c;
-        const z = -@cos(2.0 * x);
+        const z = -@cos(2.0 * @as(f64, x));
         if (s * c < 0.0) {
             cc = z / ss;
         } else {
@@ -295,7 +296,7 @@ fn largeZero(comptime T: type, x: T, kind: enum { first, second }) T {
             cc = p * cc - q * ss;
         }
     }
-    return inv_sqrt_pi * cc / @sqrt(x);
+    return @floatCast(@as(T, inv_sqrt_pi) * cc / @sqrt(x));
 }
 
 fn firstZero(comptime T: type, x: T) T {
@@ -526,12 +527,13 @@ const q1 = [4]Ratio{
 /// sin(x-3pi/4) = -(sin(x) + cos(x))/sqrt(2)
 /// cos(x-3pi/4) = (sin(x) - cos(x))/sqrt(2)
 fn largeOne(comptime T: type, x: T, kind: enum { first, second }) T {
-    const s: f64 = if (kind == .second) -@sin(x) else @sin(x);
-    const c: f64 = @cos(x);
+    // f64 for f32 too: these sums cancel.
+    const s: f64 = if (kind == .second) -@sin(@as(f64, x)) else @sin(@as(f64, x));
+    const c: f64 = @cos(@as(f64, x));
     var cc = s - c;
     if (x < doubleEnd(T)) {
         var ss = -s - c;
-        const z: f64 = @cos(2.0 * x);
+        const z: f64 = @cos(2.0 * @as(f64, x));
         if (s * c > 0.0) {
             cc = z / ss;
         } else {

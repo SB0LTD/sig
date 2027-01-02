@@ -55,12 +55,12 @@ const Layout = struct {
             new_at = std.mem.alignForward(usize, new_at + len, if (layout.aligned) 8 else time_align);
             switch (direction) {
                 .to_old => {
-                    const time: i64 = @bitCast(new[new_at..][0..8].*);
-                    old[old_at..][0..4].* = @bitCast(@as(i32, @truncate(time)));
+                    const time = std.mem.bytesToValue(i64, new[new_at..][0..8]);
+                    old[old_at..][0..4].* = std.mem.toBytes(@as(i32, @truncate(time)));
                 },
                 .to_new => {
-                    const time: i32 = @bitCast(old[old_at..][0..4].*);
-                    new[new_at..][0..8].* = @bitCast(@as(i64, time));
+                    const time = std.mem.bytesToValue(i32, old[old_at..][0..4]);
+                    new[new_at..][0..8].* = std.mem.toBytes(@as(i64, time));
                 },
             }
             old_at += 4;

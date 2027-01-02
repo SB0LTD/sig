@@ -197,7 +197,7 @@ inline fn pairOf(z: anytype) Pair(@TypeOf(z.re)) {
         return first | (@as(u64, @as(u32, @bitCast(if (big) z.re else z.im))) << 32);
     }
     if (builtin.abi.float() == .soft) {
-        const words: [2]u32 = @bitCast(z.im);
+        const words = @as(*const [2]u32, @ptrCast(&z.im)).*;
         asm volatile (""
             :
             : [a] "{$4}" (words[0]),
