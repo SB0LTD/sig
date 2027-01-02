@@ -68,6 +68,14 @@ for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos-none x86_64-mac
   fi
 done
 
+# The C library: that of the source, or that of an installed compiler.
+has x86_64-linux-musl "$(cd "$TMP/source" && pwd)/lib"
+mkdir -p "$TMP/lib/std"
+touch "$TMP/lib/c.sig" "$TMP/lib/std/std.sig"
+build x86_64-linux-musl
+has x86_64-linux-musl "$(cd "$TMP/lib" && pwd)"
+rm -r "$TMP/lib"
+
 options="$TMP/cache/x86_64-linux-musl/build_options.sig"
 grep -qFx 'pub const sig_version: [:0]const u8 = "0.3.1";' "$options"
 grep -qFx 'pub const version: [:0]const u8 = "0.18.2";' "$options"
