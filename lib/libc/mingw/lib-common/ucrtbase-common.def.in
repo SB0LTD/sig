@@ -2293,7 +2293,7 @@ F_LD64(conjl) ; Can't use long double functions from the CRT on x86
 copysign
 copysignf
 F_LD64(copysignl) ; Can't use long double functions from the CRT on x86
-cos
+F_NON_I386(cos) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(cosf)
 cosh
 F_NON_I386(coshf)
@@ -2551,7 +2551,7 @@ F_X64(setjmp)
 setlocale
 setvbuf
 signal
-sin
+F_NON_I386(sin) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(sinf)
 ; if we implement sinh, we can set it DATA only.
 sinh
@@ -2594,7 +2594,7 @@ strtoull
 strtoumax
 strxfrm
 system
-tan
+F_NON_I386(tan) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(tanf)
 ; if we implement tanh, we can set it to DATA only.
 tanh

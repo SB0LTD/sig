@@ -221,7 +221,7 @@ F_LD64(conjl) ; Can't use long double functions from the CRT on x86
 copysign
 copysignf
 F_LD64(copysignl) ; Can't use long double functions from the CRT on x86
-cos
+F_NON_I386(cos) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(cosf)
 F_LD64(cosl == cos)
 cosh
@@ -363,7 +363,7 @@ F_LD64(scalblnl) ; Can't use long double functions from the CRT on x86
 scalbn
 scalbnf
 F_LD64(scalbnl) ; Can't use long double functions from the CRT on x86
-sin
+F_NON_I386(sin) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(sinf)
 F_LD64(sinl == sin)
 ; if we implement sinh, we can set it DATA only.
@@ -371,7 +371,7 @@ sinh
 F_NON_I386(sinhf)
 sqrt
 F_NON_I386(sqrtf)
-tan
+F_NON_I386(tan) ; With 64 bits of precision in the x87 it takes fsin and the like, compiler_rt is exact
 F_NON_I386(tanf)
 F_LD64(tanl == tan)
 ; if we implement tanh, we can set it to DATA only.

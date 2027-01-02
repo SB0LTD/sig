@@ -5,12 +5,14 @@ const assert = std.safety.assert;
 const div_t = std.c.div_t;
 const ldiv_t = std.c.ldiv_t;
 const lldiv_t = std.c.lldiv_t;
+const wchar_t = std.c.wchar_t;
 
 const symbol = @import("../c.sig").symbol;
 
 comptime {
     _ = @import("stdlib/rand.sig");
     _ = @import("stdlib/drand48.sig");
+    _ = @import("stdlib/strtod.sig");
 
     if (builtin.target.isMuslLibC()) {
         // Functions specific to musl.
@@ -32,6 +34,13 @@ comptime {
         symbol(&strtoull, "strtoull");
         symbol(&strtoimax, "strtoimax");
         symbol(&strtoumax, "strtoumax");
+
+        symbol(&wcstol, "wcstol");
+        symbol(&wcstoll, "wcstoll");
+        symbol(&wcstoul, "wcstoul");
+        symbol(&wcstoull, "wcstoull");
+        symbol(&wcstoimax, "wcstoimax");
+        symbol(&wcstoumax, "wcstoumax");
 
         symbol(&strtol, "__strtol_internal");
         symbol(&strtoll, "__strtoll_internal");
@@ -106,31 +115,60 @@ fn asciiToInteger(comptime T: type, buf: [*:0]const u8) T {
 }
 
 fn strtol(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) c_long {
-    return stringToInteger(c_long, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(c_long, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
 fn strtoll(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) c_longlong {
-    return stringToInteger(c_longlong, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(c_longlong, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
 fn strtoul(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) c_ulong {
-    return stringToInteger(c_ulong, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(c_ulong, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
 fn strtoull(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) c_ulonglong {
-    return stringToInteger(c_ulonglong, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(c_ulonglong, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
 // XXX: These belong in inttypes.sig but we'd have to make stringToInteger pub or move it somewhere else.
 fn strtoimax(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) std.c.intmax_t {
-    return stringToInteger(std.c.intmax_t, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(std.c.intmax_t, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
 fn strtoumax(noalias str: [*:0]const c_char, noalias str_end: ?*[*:0]const c_char, base: c_int) callconv(.c) std.c.uintmax_t {
-    return stringToInteger(std.c.uintmax_t, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
+    return stringToInteger(std.c.uintmax_t, u8, @ptrCast(str), if (str_end) |end| @ptrCast(end) else null, base);
 }
 
-fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_end: ?*[*:0]const u8, base: c_int) T {
+fn wcstol(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) c_long {
+    return stringToInteger(c_long, wchar_t, str, str_end, base);
+}
+
+fn wcstoll(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) c_longlong {
+    return stringToInteger(c_longlong, wchar_t, str, str_end, base);
+}
+
+fn wcstoul(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) c_ulong {
+    return stringToInteger(c_ulong, wchar_t, str, str_end, base);
+}
+
+fn wcstoull(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) c_ulonglong {
+    return stringToInteger(c_ulonglong, wchar_t, str, str_end, base);
+}
+
+fn wcstoimax(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) std.c.intmax_t {
+    return stringToInteger(std.c.intmax_t, wchar_t, str, str_end, base);
+}
+
+fn wcstoumax(noalias str: [*:0]const wchar_t, noalias str_end: ?*[*:0]const wchar_t, base: c_int) callconv(.c) std.c.uintmax_t {
+    return stringToInteger(std.c.uintmax_t, wchar_t, str, str_end, base);
+}
+
+fn isSpace(comptime Char: type, char: Char) bool {
+    if (Char != u8) return std.c.iswspace(@bitCast(char)) != 0;
+    return std.ascii.isWhitespace(char);
+}
+
+fn stringToInteger(comptime T: type, comptime Char: type, noalias buf: [*:0]const Char, noalias maybe_end: ?*[*:0]const Char, base: c_int) T {
     comptime assert(std.math.isPowerOfTwo(@bitSizeOf(T)));
 
     if (base < 0 or base == 1 or base > 36) {
@@ -143,7 +181,7 @@ fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_e
     }
 
     var current = buf;
-    while (std.ascii.isWhitespace(current[0])) : (current += 1) {}
+    while (isSpace(Char, current[0])) : (current += 1) {}
 
     const negative: bool = switch (current[0]) {
         '-' => blk: {
@@ -160,7 +198,7 @@ fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_e
     // The prefix is allowed iff base == 0 or base == base of the prefix
     const real_base: u6, const digits = blk: {
         if (current[0] == '0') {
-            if ((base == 0 or base == 16) and std.ascii.toLower(current[1]) == 'x' and std.ascii.isHex(current[2])) {
+            if ((base == 0 or base == 16) and (current[1] == 'x' or current[1] == 'X') and std.ascii.isHex(std.math.cast(u8, current[2]) orelse 0)) {
                 break :blk .{ 16, current[2..] };
             } else if (base == 0) {
                 break :blk .{ 8, current };
@@ -179,7 +217,7 @@ fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_e
                 else => @intCast(base),
             };
 
-            _ = std.fmt.charToDigit(current[0], real_base) catch {
+            _ = std.fmt.charToDigit(std.math.cast(u8, current[0]) orelse 0, real_base) catch {
                 // No digits to parse. Setting errno to .INVAL is optional in this case.
                 if (maybe_end) |end| {
                     end.* = buf;
@@ -191,7 +229,7 @@ fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_e
     };
 
     if (@typeInfo(T).int.signedness == .unsigned) {
-        const result = parseDigitsWithSignGenericCharacter(T, u8, digits, maybe_end, real_base, .pos) catch {
+        const result = parseDigitsWithSignGenericCharacter(T, Char, digits, maybe_end, real_base, .pos) catch {
             std.c._errno().* = @backingInt(std.c.E.RANGE);
             return std.math.maxInt(T);
         };
@@ -199,12 +237,12 @@ fn stringToInteger(comptime T: type, noalias buf: [*:0]const u8, noalias maybe_e
         return if (negative) -%result else result;
     }
 
-    if (negative) return parseDigitsWithSignGenericCharacter(T, u8, digits, maybe_end, real_base, .neg) catch blk: {
+    if (negative) return parseDigitsWithSignGenericCharacter(T, Char, digits, maybe_end, real_base, .neg) catch blk: {
         std.c._errno().* = @backingInt(std.c.E.RANGE);
         break :blk std.math.minInt(T);
     };
 
-    return parseDigitsWithSignGenericCharacter(T, u8, digits, maybe_end, real_base, .pos) catch blk: {
+    return parseDigitsWithSignGenericCharacter(T, Char, digits, maybe_end, real_base, .pos) catch blk: {
         std.c._errno().* = @backingInt(std.c.E.RANGE);
         break :blk std.math.maxInt(T);
     };
@@ -315,4 +353,19 @@ fn bsearch(key: *const anyopaque, base: *const anyopaque, n: usize, size: usize,
         }
     }
     return null;
+}
+
+test "wide and narrow integers" {
+    if (!builtin.link_libc) return error.SkipZigTest;
+    var end: [*:0]const wchar_t = undefined;
+    const wide = [_:0]wchar_t{ ' ', '-', '0', 'x', '1', 'F', 'g' };
+    try std.testing.expectEqual(-31, stringToInteger(c_longlong, wchar_t, &wide, &end, 0));
+    try std.testing.expectEqual(@as(wchar_t, 'g'), end[0]);
+    const other = [_:0]wchar_t{ '7', 0x667 };
+    try std.testing.expectEqual(7, stringToInteger(c_longlong, wchar_t, &other, &end, 10));
+    try std.testing.expectEqual(@as(wchar_t, 0x667), end[0]);
+
+    var byte_end: [*:0]const u8 = undefined;
+    try std.testing.expectEqual(0, stringToInteger(c_longlong, u8, "0xg", &byte_end, 16));
+    try std.testing.expectEqual('x', byte_end[0]);
 }

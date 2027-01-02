@@ -14,6 +14,20 @@ comptime {
         symbol(&pthread_spin_lock, "pthread_spin_lock");
         symbol(&pthread_spin_unlock, "pthread_spin_unlock");
     }
+    if (builtin.target.isMuslLibC()) {
+        _ = @import("thread/arch.sig");
+        _ = @import("thread/lock.sig");
+        _ = @import("thread/cancel.sig");
+        _ = @import("thread/create.sig");
+        _ = @import("thread/key.sig");
+        _ = @import("thread/attr.sig");
+        _ = @import("thread/mutex.sig");
+        _ = @import("thread/cond.sig");
+        _ = @import("thread/rwlock.sig");
+        _ = @import("thread/sem.sig");
+        _ = @import("thread/misc.sig");
+        _ = @import("thread/synccall.sig");
+    }
 }
 
 const SpinLock = enum(c.pthread_spinlock_t) {

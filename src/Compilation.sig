@@ -1726,7 +1726,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (options.skip_linker_dependencies) break :s .none;
             if (target.ofmt == .c) break :s .none;
             if (!link_libc or !is_exe_or_dyn_lib) break :s .none;
-            if (!target_util.wantsZigC(target, options.config.link_mode)) break :s .none;
+            if (!target_util.wantsZigC(target)) break :s .none;
+            // `sig test lib/c.sig` has it as its main module.
+            const main = (options.main_mod orelse options.root_mod);
+            if (have_zcu and main.root.root == .sig_lib and main.root.sub_path.len == 0 and
+                mem.eql(u8, main.root_src_path, "c.sig")) break :s .none;
             if (have_zcu) break :s .zcu;
             break :s .lib;
         };

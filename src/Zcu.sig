@@ -1937,8 +1937,10 @@ pub const SrcLoc = struct {
                 const tree = try src_loc.file_scope.getTree(zcu);
                 const parent_node = node_off.toAbsolute(src_loc.base_node);
                 var buf: [1]Ast.Node.Index = undefined;
-                const full = tree.fullFnProto(&buf, parent_node).?;
-                const tok_index = full.lib_name.?;
+                const tok_index = if (tree.fullVarDecl(parent_node)) |full|
+                    full.lib_name.?
+                else
+                    tree.fullFnProto(&buf, parent_node).?.lib_name.?;
                 const start = tree.tokenStart(tok_index);
                 const end = start + @as(u32, @intCast(tree.tokenSlice(tok_index).len));
                 return Span{ .start = start, .end = end, .main = start };

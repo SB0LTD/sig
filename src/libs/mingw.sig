@@ -101,28 +101,7 @@ pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progre
                             .owner = undefined,
                         });
                     }
-                    if (target.cpu.arch == .x86) {
-                        for (mingw32_x86_32_src) |dep| {
-                            try c_source_files.append(arena, .{
-                                .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                                    "libc", "mingw", dep,
-                                }),
-                                .extra_flags = crt_args.items,
-                                .owner = undefined,
-                            });
-                        }
-                    }
-                } else if (target.cpu.arch == .thumb or target.cpu.arch == .aarch64) {
-                    for (mingw32_arm_src) |dep| {
-                        try c_source_files.append(arena, .{
-                            .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                                "libc", "mingw", dep,
-                            }),
-                            .extra_flags = crt_args.items,
-                            .owner = undefined,
-                        });
-                    }
-                } else {
+                } else if (target.cpu.arch != .thumb and target.cpu.arch != .aarch64) {
                     @panic("unsupported arch");
                 }
             }
@@ -502,7 +481,6 @@ const mingw32_generic_src = [_][]const u8{
     "intrincs" ++ path.sep_str ++ "RtlSecureZeroMemory.c",
     // mingwex
     "cfguard" ++ path.sep_str ++ "mingw_cfguard_support.c",
-    "complex" ++ path.sep_str ++ "_cabs.c",
     "gdtoa" ++ path.sep_str ++ "arithchk.c",
     "gdtoa" ++ path.sep_str ++ "dmisc.c",
     "gdtoa" ++ path.sep_str ++ "dtoa.c",
@@ -524,44 +502,6 @@ const mingw32_generic_src = [_][]const u8{
     "gdtoa" ++ path.sep_str ++ "strtopx.c",
     "gdtoa" ++ path.sep_str ++ "sum.c",
     "gdtoa" ++ path.sep_str ++ "ulp.c",
-    "math" ++ path.sep_str ++ "acospi.c",
-    "math" ++ path.sep_str ++ "acospif.c",
-    "math" ++ path.sep_str ++ "acospil.c",
-    "math" ++ path.sep_str ++ "asinpi.c",
-    "math" ++ path.sep_str ++ "asinpif.c",
-    "math" ++ path.sep_str ++ "asinpil.c",
-    "math" ++ path.sep_str ++ "atanpi.c",
-    "math" ++ path.sep_str ++ "atanpif.c",
-    "math" ++ path.sep_str ++ "atanpil.c",
-    "math" ++ path.sep_str ++ "atan2pi.c",
-    "math" ++ path.sep_str ++ "atan2pif.c",
-    "math" ++ path.sep_str ++ "atan2pil.c",
-    "math" ++ path.sep_str ++ "coshl.c",
-    "math" ++ path.sep_str ++ "cospi.c",
-    "math" ++ path.sep_str ++ "cospif.c",
-    "math" ++ path.sep_str ++ "cospil.c",
-    "math" ++ path.sep_str ++ "fpclassify.c",
-    "math" ++ path.sep_str ++ "fpclassifyf.c",
-    "math" ++ path.sep_str ++ "fpclassifyl.c",
-    "math" ++ path.sep_str ++ "ldexpf.c",
-    "math" ++ path.sep_str ++ "lgamma.c",
-    "math" ++ path.sep_str ++ "lgammaf.c",
-    "math" ++ path.sep_str ++ "lgammal.c",
-    "math" ++ path.sep_str ++ "powi.c",
-    "math" ++ path.sep_str ++ "powif.c",
-    "math" ++ path.sep_str ++ "powil.c",
-    "math" ++ path.sep_str ++ "signbit.c",
-    "math" ++ path.sep_str ++ "signbitf.c",
-    "math" ++ path.sep_str ++ "signbitl.c",
-    "math" ++ path.sep_str ++ "signgam.c",
-    "math" ++ path.sep_str ++ "sinhl.c",
-    "math" ++ path.sep_str ++ "sinpi.c",
-    "math" ++ path.sep_str ++ "sinpif.c",
-    "math" ++ path.sep_str ++ "sinpil.c",
-    "math" ++ path.sep_str ++ "tanhl.c",
-    "math" ++ path.sep_str ++ "tanpi.c",
-    "math" ++ path.sep_str ++ "tanpif.c",
-    "math" ++ path.sep_str ++ "tanpil.c",
     "misc" ++ path.sep_str ++ "__mingw_filename_cp.c",
     "misc" ++ path.sep_str ++ "__mingw_isleadbyte_cp.c",
     "misc" ++ path.sep_str ++ "_assert.c",
@@ -681,7 +621,6 @@ const mingw32_generic_src = [_][]const u8{
     "ctype" ++ path.sep_str ++ "_iscsymf_l.c",
     "ctype" ++ path.sep_str ++ "iswctype.c",
     "ctype" ++ path.sep_str ++ "towctrans.c",
-    "math" ++ path.sep_str ++ "_huge.c",
     "misc" ++ path.sep_str ++ "__initenv.c",
     "misc" ++ path.sep_str ++ "__winitenv.c",
     "misc" ++ path.sep_str ++ "__p___initenv.c",
@@ -861,68 +800,8 @@ const mingw32_x86_src = [_][]const u8{
     // mingw32
     "crt" ++ path.sep_str ++ "CRT_fp10.c",
     // mingwex
-    "complex" ++ path.sep_str ++ "cabsl.c",
-    "complex" ++ path.sep_str ++ "cacosl.c",
-    "complex" ++ path.sep_str ++ "cargl.c",
-    "complex" ++ path.sep_str ++ "casinl.c",
-    "complex" ++ path.sep_str ++ "catanl.c",
-    "complex" ++ path.sep_str ++ "ccosl.c",
-    "complex" ++ path.sep_str ++ "cexpl.c",
-    "complex" ++ path.sep_str ++ "cimagl.c",
-    "complex" ++ path.sep_str ++ "clog10l.c",
-    "complex" ++ path.sep_str ++ "clogl.c",
-    "complex" ++ path.sep_str ++ "conjl.c",
-    "complex" ++ path.sep_str ++ "cpowl.c",
-    "complex" ++ path.sep_str ++ "cprojl.c",
-    "complex" ++ path.sep_str ++ "creall.c",
-    "complex" ++ path.sep_str ++ "csinl.c",
-    "complex" ++ path.sep_str ++ "csqrtl.c",
-    "complex" ++ path.sep_str ++ "ctanl.c",
-    "math" ++ path.sep_str ++ "cbrtl.c",
-    "math" ++ path.sep_str ++ "erfl.c",
-    "math" ++ path.sep_str ++ "fmal.c",
-    "math" ++ path.sep_str ++ "llrintl.c",
-    "math" ++ path.sep_str ++ "llroundl.c",
-    "math" ++ path.sep_str ++ "tgammal.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "_chgsignl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "acoshl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "acosl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "asinhl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "asinl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "atan2l.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "atanhl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "cossinl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "exp2l.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "expm1l.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "fucom.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "ilogbl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "internal_logl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "ldexpl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "log1pl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "logbl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "nearbyintl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "powl.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "remainderl.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "remquol.S",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "scalbnl.S",
     "misc" ++ path.sep_str ++ "wcstold.c",
     // ucrtbase
-    "math" ++ path.sep_str ++ "nextafterl.c",
-    "math" ++ path.sep_str ++ "nexttoward.c",
-    "math" ++ path.sep_str ++ "nexttowardf.c",
-};
-
-const mingw32_x86_32_src = [_][]const u8{
-    // ucrtbase
-    "math" ++ path.sep_str ++ "powf.c",
-    "math" ++ path.sep_str ++ "sinhf.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "asinf.c",
-    "math" ++ path.sep_str ++ "x86" ++ path.sep_str ++ "atan2f.c",
-};
-
-const mingw32_arm_src = [_][]const u8{
-    // mingwex
-    "math" ++ path.sep_str ++ "arm-common" ++ path.sep_str ++ "ldexpl.c",
 };
 
 const mingw32_winpthreads_src = [_][]const u8{

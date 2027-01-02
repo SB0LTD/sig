@@ -97,6 +97,19 @@ const Thread = struct {
     }
 };
 
+/// For a C library's `fork`. In the child only the calling thread is left, and the state that
+/// another one was changing would stay locked and half changed. So `fork` happens between
+/// `lockAll` and `unlockAll`, which the child calls as well.
+pub fn lockAll() void {
+    for (&global.threads) |*t| {
+        while (!t.mutex.tryLock()) std.Thread.yield() catch {};
+    }
+}
+
+pub fn unlockAll() void {
+    for (&global.threads) |*t| t.unlock();
+}
+
 fn getCpuCount() u32 {
     const cpu_count = @atomicLoad(u32, &global.cpu_count, .unordered);
     if (cpu_count != 0) return cpu_count;

@@ -36,6 +36,8 @@ comptime {
 
         symbol(&valloc, "valloc");
         symbol(&memalign, "memalign");
+
+        if (builtin.target.isMuslLibC()) symbol(&__malloc_atfork, "__malloc_atfork");
     }
 }
 
@@ -45,6 +47,12 @@ const vtable = switch (builtin.cpu.arch) {
     .wasm32, .wasm64 => std.heap.WasmAllocator.vtable,
     else => if (builtin.single_threaded) std.heap.BrkAllocator.vtable else std.heap.SmpAllocator.vtable,
 };
+
+/// `who` is -1 before a fork, then 0 in the parent and 1 in the child.
+fn __malloc_atfork(who: c_int) callconv(.c) void {
+    if (builtin.single_threaded) return;
+    if (who < 0) std.heap.SmpAllocator.lockAll() else std.heap.SmpAllocator.unlockAll();
+}
 
 /// Needed because libc memory allocators don't provide old alignment and size
 /// which are required by Sig memory allocators.
