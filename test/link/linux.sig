@@ -49,6 +49,46 @@ pub fn addCases(ctx: *LinkContext) void {
         }, .{ .sub_name = "lib" });
     }
 
+    // A library of one object file with a section for each function: nobody misses what an unused one
+    // needs, and the unwind data of the others still is right.
+    if (ctx.includeTest("unused-functions")) |case| {
+        const lib = case.addLibrary(.static, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\extern fn missing() void;
+            \\var calls: u32 = 0;
+            \\export fn used(x: u32) u32 {
+            \\    calls += 1;
+            \\    return @call(.never_inline, helper, .{x}) + calls;
+            \\}
+            \\fn helper(x: u32) u32 {
+            \\    var list: [64]u32 = @splat(x);
+            \\    const p: *volatile [64]u32 = &list;
+            \\    p[x % 64] += 1;
+            \\    return p[x % 64];
+            \\}
+            \\export fn unused() [*:0]const u8 {
+            \\    missing();
+            \\    return "never in the program";
+            \\}
+            ,
+        });
+        lib.function_sections = true;
+        lib.data_sections = true;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn used(x: u32) u32;
+            \\pub fn main() u8 {
+            \\    return @intFromBool(used(41) != 43);
+            \\}
+            ,
+        });
+        exe.link_gc_sections = true;
+        exe.root_module.linkLibrary(lib);
+        case.addRunArtifact(exe).addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("copy_reloc")) |case| case: {
         if (!ctx.link_libc) break :case;
 

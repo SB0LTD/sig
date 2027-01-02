@@ -3155,6 +3155,7 @@ fn navSection(
     coff: *Coff,
     zcu: *Zcu,
     nav_resolved: @typeInfo(@FieldType(InternPool.Nav, "resolved")).optional.child,
+    fqn: InternPool.NullTerminatedString,
     /// It starts as zeros.
     zero: bool,
 ) !Symbol.Index {
@@ -3172,6 +3173,17 @@ fn navSection(
             .@".data", .{ .read = true, .write = true, .initialized = true },
         };
 
+    const config = &coff.base.comp.config;
+    if (nav_resolved.@"linksection" == .none and default != .@".tls$" and
+        (if (attributes.execute) config.function_sections else config.data_sections))
+    {
+        const alignment: Alignment = switch (nav_resolved.@"align") {
+            .none => if (attributes.execute) .@"1" else .fromIp(Type.fromInterned(nav_resolved.type).abiAlignment(zcu)),
+            else => |a| .fromIp(a),
+        };
+        if (try coff.ownSection(default, fqn.toSlice(ip), alignment, attributes)) |si| return si;
+    }
+
     return (try coff.objectSectionMapIndex(
         (try coff.getOrPutOptionalString(nav_resolved.@"linksection".toSlice(ip))).unwrap() orelse default,
         switch (nav_resolved.@"linksection") {
@@ -3187,6 +3199,38 @@ fn navSection(
         },
         attributes,
     )).symbol(coff);
+}
+/// A section `parent$name` in an object file, for which `-ffunction-sections` and `-fdata-sections`
+/// ask: the linker that gets the file can leave each of them out. Null if the file has no room for
+/// it, and in images, where this linker is the last.
+fn ownSection(
+    coff: *Coff,
+    parent: String,
+    name: []const u8,
+    alignment: Alignment,
+    attributes: ObjectSectionAttributes,
+) !?Symbol.Index {
+    if (coff.isImage() or !coff.hasCoffHeader()) return null;
+    // Section numbers have 16 bits, and the place of a long name has seven decimal digits.
+    if (coff.targetLoad(&coff.headerPtr().number_of_sections) >= 0xf000) return null;
+    if (coff.targetLoad(coff.symbolTableStringLenPtr()) + name.len >= 9_000_000) return null;
+    const gpa = coff.base.comp.gpa;
+    const full_name = try gpa.print("{s}${s}", .{ parent.toSlice(coff), name });
+    defer gpa.free(full_name);
+    const si = (try coff.objectSectionMapIndex(try coff.getOrPutString(full_name), alignment, attributes)).symbol(coff);
+    // Linkers for Windows only leave out sections that are marked like this.
+    const header = si.get(coff).section_number.header(coff);
+    var flags = coff.targetLoad(&header.flags);
+    flags.LNK_COMDAT = true;
+    coff.targetStore(&header.flags, flags);
+    return si;
+}
+/// Whether something in an object file has to be in the table of symbols. A section that can be left
+/// out is known by the first symbol in it.
+fn needsSymbol(coff: *Coff, si: Symbol.Index) bool {
+    if (coff.isImage()) return false;
+    const sym = si.get(coff);
+    return sym.target_relocs != .none or coff.targetLoad(&sym.section_number.header(coff).flags).LNK_COMDAT;
 }
 fn navMapIndex(coff: *Coff, zcu: *Zcu, nav_index: InternPool.Nav.Index) !Node.NavMapIndex {
     const gpa = zcu.gpa;
@@ -3568,7 +3612,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                         .number_of_linenumbers = header.number_of_linenumbers,
                         .checksum = 0,
                         .number = 0,
-                        .selection = .NONE,
+                        .selection = if (coff.targetLoad(&header.flags).LNK_COMDAT) .NODUPLICATES else .NONE,
                         .unused = @splat(0),
                     };
                     if (coff.targetEndian() != native_endian)
@@ -3655,6 +3699,10 @@ fn flushInputSection(coff: *Coff, isi: Node.InputSection.Index) !void {
 }
 
 fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !Symbol.Index {
+    return coff.addAlignedSection(name, flags, coff.mf.flags.block_size);
+}
+
+fn addAlignedSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags, alignment: Alignment) !Symbol.Index {
     assert(coff.hasCoffHeader());
 
     const gpa = coff.base.comp.gpa;
@@ -3670,11 +3718,11 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
     try Node.known.section_table.resizeLeaf(
         gpa,
         &coff.mf,
-        @sizeOf(std.coff.SectionHeader) * section_table_len,
+        @sizeOf(std.coff.SectionHeader) * @as(u64, section_table_len),
     );
 
     const ni = try coff.sectionParent().addFloatingChild(gpa, &coff.mf, .{
-        .alignment = coff.mf.flags.block_size,
+        .alignment = alignment,
         .moved = true,
         .bubbles_moved = false,
     });
@@ -3817,7 +3865,7 @@ fn pseudoSectionMapIndex(
                 .rdata;
 
             break :parent parent;
-        } else try coff.addSection(effective_name, attributes.asFlags());
+        } else try coff.addAlignedSection(effective_name, attributes.asFlags(), alignment);
 
         try coff.nodes.ensureUnusedCapacity(gpa, 1);
         try coff.symbols.ensureUnusedCapacity(gpa, 1);
@@ -5798,7 +5846,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?, zero);
+                const sec_si = try coff.navSection(zcu, nav.resolved.?, nav.fqn, zero);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
@@ -5815,8 +5863,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
-        if (!isImage(coff) and sym.target_relocs != .none)
-            try coff.pendingSymbolTableEntry(si);
+        if (coff.needsSymbol(si)) try coff.pendingSymbolTableEntry(si);
 
         break :ni sym.ni.unwrap().?;
     };
@@ -5935,7 +5982,7 @@ fn updateFuncInner(
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?, false);
+                const sec_si = try coff.navSection(zcu, nav.resolved.?, nav.fqn, false);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const mod = zcu.navFileScope(func.owner_nav).mod.?;
@@ -5963,8 +6010,7 @@ fn updateFuncInner(
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
-        if (!isImage(coff) and sym.target_relocs != .none)
-            try coff.pendingSymbolTableEntry(si);
+        if (coff.needsSymbol(si)) try coff.pendingSymbolTableEntry(si);
         break :ni sym.ni.unwrap().?;
     };
 
@@ -7006,11 +7052,14 @@ fn genUav(
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = (try coff.objectSectionMapIndex(
-                    .@".rdata",
-                    coff.mf.flags.block_size,
-                    .{ .read = true, .initialized = true },
-                )).symbol(coff);
+                const attributes: ObjectSectionAttributes = .{ .read = true, .initialized = true };
+                const own_si = if (coff.base.comp.config.data_sections) own: {
+                    var name_buf: [std.fmt.count("__anon_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
+                    const name = std.mem.print(&name_buf, "__anon_{d}", .{umi}) catch unreachable;
+                    break :own try coff.ownSection(.@".rdata", name, .fromIp(uav_align), attributes);
+                } else null;
+                const sec_si = own_si orelse
+                    (try coff.objectSectionMapIndex(.@".rdata", coff.mf.flags.block_size, attributes)).symbol(coff);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const sym = si.get(coff);
@@ -7038,8 +7087,7 @@ fn genUav(
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
-        if (!isImage(coff) and sym.target_relocs != .none)
-            try coff.pendingSymbolTableEntry(si);
+        if (coff.needsSymbol(si)) try coff.pendingSymbolTableEntry(si);
 
         break :ni sym.ni.unwrap().?;
     };
@@ -7755,8 +7803,7 @@ fn genLazyInner(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
-        if (!isImage(coff) and sym.target_relocs != .none)
-            try coff.pendingSymbolTableEntry(si);
+        if (coff.needsSymbol(si)) try coff.pendingSymbolTableEntry(si);
 
         break :ni sym.ni.unwrap().?;
     };

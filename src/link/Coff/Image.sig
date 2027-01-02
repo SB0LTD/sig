@@ -242,7 +242,7 @@ pub fn finish(
     } else if (target.os.tag == .uefi) 10 else null;
     const is_efi = if (subsystem) |value| value >= 10 else false;
     const stripped = comp.config.debug_format == .strip;
-    const optimize = options.gc_sections orelse (stripped or is_efi);
+    const optimize = options.gc_sections orelse (stripped or is_efi or comp.root_mod.optimize_mode != .debug);
 
     const gnu_names = [1][2][]const u8{
         .{ "__image_base__", if (machine == .x86) "___ImageBase" else "__ImageBase" },

@@ -882,7 +882,69 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
     }
     // Whoever links the new object gets them.
     if (l.options.makes_object) return;
+    for (first_section..l.sections.items.len) |index| try l.splitUnwindTable(@intCast(index));
     for (option_texts.items) |text| try l.addDirectives(name, text);
+}
+
+/// Gives each function its own part of the table with the places of all unwind data, if the object
+/// has its functions in different sections: otherwise all of them would stay because of the table.
+fn splitUnwindTable(l: *Linker, index: u32) Error!void {
+    const table = l.sections.items[index];
+    const entry_size: u32 = switch (l.options.machine) {
+        .x86_64 => 12,
+        .aarch64 => 8,
+        .x86 => return,
+    };
+    if (table.state != .active or table.comdat != .no or table.parent != none) return;
+    if (!std.mem.eql(u8, table.name, ".pdata")) return;
+    if (table.size % entry_size != 0 or table.data.len != table.size) return;
+    const count = table.size / entry_size;
+    if (count < 2) return;
+
+    // The functions, and where the relocations of each entry end. Nothing changes unless all are known.
+    const symbols = l.objects.items[table.object].symbols;
+    const parents = try l.arena.alloc(u32, count);
+    const ends = try l.arena.alloc(usize, count);
+    var at: usize = 0;
+    var is_same = true;
+    for (parents, ends, 0..) |*parent, *end, i| {
+        const start: u32 = @intCast(i * entry_size);
+        parent.* = none;
+        while (at < relocCount(table)) : (at += 1) {
+            const reloc = relocAt(table, at);
+            if (reloc.offset < start) return;
+            if (reloc.offset >= start + entry_size) break;
+            if (reloc.offset != start) continue;
+            const symbol = l.symbols.items[symbols[reloc.symbol]];
+            if (symbol.kind != .defined or symbol.section == none) return;
+            const section = l.sections.items[symbol.section];
+            if (section.object != table.object or section.state != .active) return;
+            parent.* = symbol.section;
+        }
+        if (parent.* == none) return;
+        if (parent.* != parents[0]) is_same = false;
+        end.* = at;
+    }
+    if (at != relocCount(table) or is_same) return;
+
+    try l.sections.ensureUnusedCapacity(l.arena, count);
+    var begin: usize = 0;
+    for (parents, ends, 0..) |parent, end, i| {
+        const start: u32 = @intCast(i * entry_size);
+        var part = table;
+        part.data = table.data[start..][0..entry_size];
+        part.size = entry_size;
+        part.alignment = 4;
+        part.relocs = table.relocs[10 * begin .. 10 * end];
+        part.address = table.address + start;
+        part.root = false;
+        part.parent = parent;
+        part.next_child = l.sections.items[parent].first_child;
+        l.sections.items[parent].first_child = @intCast(l.sections.items.len);
+        l.sections.appendAssumeCapacity(part);
+        begin = end;
+    }
+    l.sections.items[index].state = .dropped;
 }
 
 fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32) Error!void {
@@ -5758,6 +5820,46 @@ test "thread-local variables without a C runtime, and sorted unwind data" {
     try testing.expectEqual(@as(u32, 24), pdata_size);
     try testing.expectEqual(@as(u32, 0x1000), read32(image.at(pdata), 0));
     try testing.expectEqual(@as(u32, 0x1001), read32(image.at(pdata), 12));
+}
+
+test "unwind data of functions that are not used" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const object: TestObject = .{
+        .sections = &.{
+            .{ .name = ".text$a", .data = &.{0xc3}, .flags = text_flags, .selection = select.no_duplicates },
+            .{ .name = ".text$b", .data = &.{0xcc}, .flags = text_flags, .selection = select.no_duplicates },
+            .{ .name = ".text$c", .data = &.{ 0x90, 0xc3 }, .flags = text_flags, .selection = select.no_duplicates },
+            .{
+                .name = ".pdata",
+                .data = &@as([36]u8, @splat(0)),
+                .relocs = &.{
+                    .{ .offset = 0, .symbol = 8, .type = 3 },
+                    .{ .offset = 12, .symbol = 9, .type = 3 },
+                    .{ .offset = 24, .symbol = 10, .type = 3 },
+                },
+            },
+        },
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 }, // 8
+            .{ .name = "unused", .section = 2 }, // 9
+            .{ .name = "used", .section = 3 }, // 10
+        },
+    };
+    var options = test_options;
+    options.gc_sections = true;
+    options.include = &.{"used"};
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    const image = try linkTest(&l);
+    const pdata, const size = image.directoryAt(directory.exception);
+    try testing.expectEqual(@as(u32, 24), size);
+    const used = l.symbolRva(l.find("used").?);
+    const start = l.symbolRva(l.find("mainCRTStartup").?);
+    try testing.expectEqual(@min(used, start), read32(image.at(pdata), 0));
+    try testing.expectEqual(@max(used, start), read32(image.at(pdata), 12));
 }
 
 test "ARM64 relocations" {

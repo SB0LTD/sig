@@ -644,6 +644,53 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    // A library of one object file with a section for each function: nobody misses what an unused one
+    // needs, and the unwind data of the others still is right.
+    if (ctx.includeTest("unused-functions")) |case| {
+        const lib = case.addLibrary(.static, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\extern fn missing() void;
+            \\var calls: u32 = 0;
+            \\export fn used(x: u32) u32 {
+            \\    calls += 1;
+            \\    return @call(.never_inline, helper, .{x}) + calls;
+            \\}
+            \\fn helper(x: u32) u32 {
+            \\    var list: [64]u32 = @splat(x);
+            \\    const p: *volatile [64]u32 = &list;
+            \\    p[x % 64] += 1;
+            \\    return p[x % 64];
+            \\}
+            \\export fn unused() [*:0]const u8 {
+            \\    missing();
+            \\    return "never in the program";
+            \\}
+            ,
+        });
+        lib.function_sections = true;
+        lib.data_sections = true;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\const std = @import("std");
+            \\const builtin = @import("builtin");
+            \\extern fn used(x: u32) u32;
+            \\pub fn main() u8 {
+            \\    if (used(41) != 43) return 1;
+            \\    if (builtin.cpu.arch == .x86) return 0;
+            \\    var base: usize = undefined;
+            \\    var history: std.os.windows.UNWIND_HISTORY_TABLE = std.mem.zeroes(std.os.windows.UNWIND_HISTORY_TABLE);
+            \\    const entry = std.os.windows.ntdll.RtlLookupFunctionEntry(@intFromPtr(&used), &base, &history) orelse return 2;
+            \\    return @intFromBool(base + entry.BeginAddress != @intFromPtr(&used));
+            \\}
+            ,
+        });
+        exe.link_gc_sections = true;
+        exe.root_module.linkLibrary(lib);
+        case.addRunArtifact(exe).addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     // Equal functions are one where that is asked for.
     if (ctx.includeTest("identical-functions")) |case| {
         const obj = case.addObject(.{
