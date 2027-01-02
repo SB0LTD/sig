@@ -300,7 +300,7 @@ retryable_failures: std.ArrayList(AnalUnit),
 
 /// These are the modules which we initially queue for analysis in `Compilation.update`.
 /// `resolveReferences` will use these as the root of its reachability traversal.
-analysis_roots_buffer: [5]*Module,
+analysis_roots_buffer: [4]*Module,
 analysis_roots_len: usize,
 /// This is the cached result of `Zcu.resolveReferences`. It is computed on-demand, and
 /// reset to `null` when any semantic analysis occurs (since this invalidates the data).
@@ -3017,10 +3017,6 @@ pub fn reset(zcu: *Zcu) Allocator.Error!void {
     }
     if (zcu.root_mod.deps.get("ubsan_rt")) |ubsan_rt_mod| {
         zcu.analysis_roots_buffer[zcu.analysis_roots_len] = ubsan_rt_mod;
-        zcu.analysis_roots_len += 1;
-    }
-    if (zcu.root_mod.deps.get("zigc")) |zigc_mod| {
-        zcu.analysis_roots_buffer[zcu.analysis_roots_len] = zigc_mod;
         zcu.analysis_roots_len += 1;
     }
     zcu.clearCachedResolvedReferences();

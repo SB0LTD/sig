@@ -22,163 +22,54 @@ test {
     _ = Preprocessor;
 }
 
+/// Of the files written in Sig, in the library directory.
+const sig_dir = "c" ++ path.sep_str ++ "mingw" ++ path.sep_str;
+
 pub const CrtFile = enum {
     crt2_o,
     dllcrt2_o,
     libmingw32_lib,
+    /// The identifiers of interfaces, classes and properties.
+    guid_lib,
 };
 
 /// TODO replace anyerror with explicit error set, recording user-friendly errors with
 /// lockAndSetMiscFailure and returning error.AlreadyReported. see libcxx.sig for example.
 pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progress.Node) anyerror!void {
-    if (!Compilation.canCompileC(comp.getTarget())) {
-        return error.NoCCompilerForTarget;
-    }
-    var arena_allocator = std.heap.ArenaAllocator.init(comp.gpa);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
-    const target = comp.getTarget();
-
     switch (crt_file) {
-        .crt2_o => {
-            var args: std.ArrayList([]const u8) = .empty;
-            try addCrtCcArgs(comp, arena, &args);
-            if (comp.mingw_unicode_entry_point) {
-                try args.appendSlice(arena, &.{ "-DUNICODE", "-D_UNICODE" });
-            }
-            var files = [_]Compilation.CSourceFile{
-                .{
-                    .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                        "libc", "mingw", "crt", "crtexe.c",
-                    }),
-                    .extra_flags = args.items,
-                    .owner = undefined,
-                },
-            };
-            return comp.build_crt_file("crt2", .Obj, .@"mingw-w64 crt2.o", prog_node, &files, .{
-                .function_sections = false, // https://codeberg.org/ziglang/Sig/issues/30702
-            });
-        },
+        .crt2_o => return comp.buildCrtFileFromSig(
+            if (comp.mingw_unicode_entry_point) sig_dir ++ "crt2w.sig" else sig_dir ++ "crt2.sig",
+            "crt2",
+            .Obj,
+            .@"mingw-w64 crt2.o",
+            prog_node,
+        ),
 
-        .dllcrt2_o => {
-            var args: std.ArrayList([]const u8) = .empty;
-            try addCrtCcArgs(comp, arena, &args);
-            var files = [_]Compilation.CSourceFile{
-                .{
-                    .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                        "libc", "mingw", "crt", "crtdll.c",
-                    }),
-                    .extra_flags = args.items,
-                    .owner = undefined,
-                },
-            };
-            return comp.build_crt_file("dllcrt2", .Obj, .@"mingw-w64 dllcrt2.o", prog_node, &files, .{});
-        },
+        .dllcrt2_o => return comp.buildCrtFileFromSig(
+            sig_dir ++ "dllcrt2.sig",
+            "dllcrt2",
+            .Obj,
+            .@"mingw-w64 dllcrt2.o",
+            prog_node,
+        ),
 
-        .libmingw32_lib => {
-            var c_source_files: std.ArrayList(Compilation.CSourceFile) = .empty;
+        .libmingw32_lib => return comp.buildCrtFileFromSig(
+            "c.sig",
+            "libmingw32",
+            .Lib,
+            .@"mingw-w64 libmingw32.lib",
+            prog_node,
+        ),
 
-            {
-                var crt_args: std.ArrayList([]const u8) = .empty;
-                try addCrtCcArgs(comp, arena, &crt_args);
-
-                for (mingw32_generic_src) |dep| {
-                    try c_source_files.append(arena, .{
-                        .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                            "libc", "mingw", dep,
-                        }),
-                        .extra_flags = crt_args.items,
-                        .owner = undefined,
-                    });
-                }
-                if (target.cpu.arch.isX86()) {
-                    for (mingw32_x86_src) |dep| {
-                        try c_source_files.append(arena, .{
-                            .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                                "libc", "mingw", dep,
-                            }),
-                            .extra_flags = crt_args.items,
-                            .owner = undefined,
-                        });
-                    }
-                } else if (target.cpu.arch != .thumb and target.cpu.arch != .aarch64) {
-                    @panic("unsupported arch");
-                }
-            }
-
-            {
-                var winpthreads_args: std.ArrayList([]const u8) = .empty;
-                try addCcArgs(comp, arena, &winpthreads_args);
-                try winpthreads_args.appendSlice(arena, &[_][]const u8{
-                    "-DIN_WINPTHREAD",
-                });
-
-                switch (comp.compilerRtOptMode()) {
-                    .debug, .safe => try winpthreads_args.append(arena, "-DWINPTHREAD_DBG"),
-                    .fast, .small => {},
-                }
-
-                for (mingw32_winpthreads_src) |dep| {
-                    try c_source_files.append(arena, .{
-                        .src_path = try comp.dirs.sig_lib.join(arena, &.{
-                            "libc", "mingw", dep,
-                        }),
-                        .extra_flags = winpthreads_args.items,
-                        .owner = undefined,
-                    });
-                }
-            }
-
-            return comp.build_crt_file("libmingw32", .Lib, .@"mingw-w64 libmingw32.lib", prog_node, c_source_files.items, .{
-                // https://github.com/llvm/llvm-project/issues/43698#issuecomment-2542660611
-                .allow_lto = false,
-            });
-        },
+        // Apart from the rest, so that only a program that uses one of the names loads them.
+        .guid_lib => return comp.buildCrtFileFromSig(
+            sig_dir ++ "guid.sig",
+            "libguid",
+            .Lib,
+            .@"mingw-w64 libguid.lib",
+            prog_node,
+        ),
     }
-}
-
-fn addCcArgs(
-    comp: *Compilation,
-    arena: Allocator,
-    /// uses `arena` as its allocator
-    args: *std.ArrayList([]const u8),
-) error{OutOfMemory}!void {
-    try args.appendSlice(arena, &[_][]const u8{
-        "-w", // Disable all warnings.
-        "-std=gnu11",
-        "-D__USE_MINGW_ANSI_STDIO=0",
-
-        "-isystem",
-        try comp.dirs.sig_lib.join(arena, &.{ "libc", "include", "any-windows-any" }),
-    });
-}
-
-fn addCrtCcArgs(
-    comp: *Compilation,
-    arena: Allocator,
-    /// uses `arena` as its allocator
-    args: *std.ArrayList([]const u8),
-) error{OutOfMemory}!void {
-    try addCcArgs(comp, arena, args);
-
-    if (comp.getTarget().cpu.arch == .thumb) {
-        try args.append(arena, "-mfpu=vfp");
-    }
-
-    try args.appendSlice(arena, &[_][]const u8{
-        // According to Martin Storsjö,
-        // > the files under mingw-w64-crt are designed to always
-        // be built with __MSVCRT_VERSION__=0x700
-        "-D__MSVCRT_VERSION__=0x700",
-        "-D_CRTBLD",
-        "-D_SYSCRT=1",
-        "-D_WIN32_WINNT=0x0f00",
-        "-DCRTDLL=1",
-        "-DHAVE_CONFIG_H",
-
-        "-I",
-        try comp.dirs.sig_lib.join(arena, &.{ "libc", "mingw", "include" }),
-    });
 }
 
 pub fn buildImportLib(comp: *Compilation, lib_name: []const u8, prog_node: std.Progress.Node) !Cache.Path {
@@ -446,377 +337,6 @@ fn findDef(
 
     return error.FileNotFound;
 }
-
-const mingw32_generic_src = [_][]const u8{
-    // mingw32
-    "crt" ++ path.sep_str ++ "crtexewin.c",
-    "crt" ++ path.sep_str ++ "dll_argv.c",
-    "crt" ++ path.sep_str ++ "gccmain.c",
-    "crt" ++ path.sep_str ++ "natstart.c",
-    "crt" ++ path.sep_str ++ "pseudo-reloc-list.c",
-    "crt" ++ path.sep_str ++ "wildcard.c",
-    "crt" ++ path.sep_str ++ "charmax.c",
-    "crt" ++ path.sep_str ++ "ucrtexewin.c",
-    "crt" ++ path.sep_str ++ "dllargv.c",
-    "crt" ++ path.sep_str ++ "_newmode.c",
-    "crt" ++ path.sep_str ++ "tlssup.c",
-    "crt" ++ path.sep_str ++ "xncommod.c",
-    "crt" ++ path.sep_str ++ "cinitexe.c",
-    "crt" ++ path.sep_str ++ "merr.c",
-    "crt" ++ path.sep_str ++ "usermatherr.c",
-    "crt" ++ path.sep_str ++ "pesect.c",
-    "crt" ++ path.sep_str ++ "udllargc.c",
-    "crt" ++ path.sep_str ++ "xthdloc.c",
-    "crt" ++ path.sep_str ++ "mingw_helpers.c",
-    "crt" ++ path.sep_str ++ "pseudo-reloc.c",
-    "crt" ++ path.sep_str ++ "udll_argv.c",
-    "crt" ++ path.sep_str ++ "xtxtmode.c",
-    "crt" ++ path.sep_str ++ "crt_handler.c",
-    "crt" ++ path.sep_str ++ "tlsthrd.c",
-    "crt" ++ path.sep_str ++ "tlsmthread.c",
-    "crt" ++ path.sep_str ++ "tlsmcrt.c",
-    "crt" ++ path.sep_str ++ "cxa_atexit.c",
-    "crt" ++ path.sep_str ++ "cxa_thread_atexit.c",
-    "crt" ++ path.sep_str ++ "tls_atexit.c",
-    "intrincs" ++ path.sep_str ++ "RtlSecureZeroMemory.c",
-    // mingwex
-    "cfguard" ++ path.sep_str ++ "mingw_cfguard_support.c",
-    "gdtoa" ++ path.sep_str ++ "arithchk.c",
-    "gdtoa" ++ path.sep_str ++ "dmisc.c",
-    "gdtoa" ++ path.sep_str ++ "dtoa.c",
-    "gdtoa" ++ path.sep_str ++ "g__fmt.c",
-    "gdtoa" ++ path.sep_str ++ "g_dfmt.c",
-    "gdtoa" ++ path.sep_str ++ "g_ffmt.c",
-    "gdtoa" ++ path.sep_str ++ "g_xfmt.c",
-    "gdtoa" ++ path.sep_str ++ "gdtoa.c",
-    "gdtoa" ++ path.sep_str ++ "gethex.c",
-    "gdtoa" ++ path.sep_str ++ "gmisc.c",
-    "gdtoa" ++ path.sep_str ++ "hd_init.c",
-    "gdtoa" ++ path.sep_str ++ "hexnan.c",
-    "gdtoa" ++ path.sep_str ++ "misc.c",
-    "gdtoa" ++ path.sep_str ++ "qnan.c",
-    "gdtoa" ++ path.sep_str ++ "smisc.c",
-    "gdtoa" ++ path.sep_str ++ "strtodg.c",
-    "gdtoa" ++ path.sep_str ++ "strtodnrp.c",
-    "gdtoa" ++ path.sep_str ++ "strtof.c",
-    "gdtoa" ++ path.sep_str ++ "strtopx.c",
-    "gdtoa" ++ path.sep_str ++ "sum.c",
-    "gdtoa" ++ path.sep_str ++ "ulp.c",
-    "misc" ++ path.sep_str ++ "__mingw_filename_cp.c",
-    "misc" ++ path.sep_str ++ "__mingw_isleadbyte_cp.c",
-    "misc" ++ path.sep_str ++ "_assert.c",
-    "misc" ++ path.sep_str ++ "alarm.c",
-    "misc" ++ path.sep_str ++ "btowc.c",
-    "misc" ++ path.sep_str ++ "delay-f.c",
-    "misc" ++ path.sep_str ++ "delay-n.c",
-    "misc" ++ path.sep_str ++ "delayimp.c",
-    "misc" ++ path.sep_str ++ "dirent.c",
-    "misc" ++ path.sep_str ++ "dirname.c",
-    "misc" ++ path.sep_str ++ "dllmain.c",
-    "misc" ++ path.sep_str ++ "feclearexcept.c",
-    "misc" ++ path.sep_str ++ "fedisableexcept.c",
-    "misc" ++ path.sep_str ++ "feenableexcept.c",
-    "misc" ++ path.sep_str ++ "fegetenv.c",
-    "misc" ++ path.sep_str ++ "fegetexcept.c",
-    "misc" ++ path.sep_str ++ "fegetexceptflag.c",
-    "misc" ++ path.sep_str ++ "fegetround.c",
-    "misc" ++ path.sep_str ++ "feholdexcept.c",
-    "misc" ++ path.sep_str ++ "feraiseexcept.c",
-    "misc" ++ path.sep_str ++ "fesetenv.c",
-    "misc" ++ path.sep_str ++ "fesetexceptflag.c",
-    "misc" ++ path.sep_str ++ "fesetround.c",
-    "misc" ++ path.sep_str ++ "fetestexcept.c",
-    "misc" ++ path.sep_str ++ "mingw_controlfp.c",
-    "misc" ++ path.sep_str ++ "mingw_setfp.c",
-    "misc" ++ path.sep_str ++ "feupdateenv.c",
-    "misc" ++ path.sep_str ++ "ftime32.c",
-    "misc" ++ path.sep_str ++ "ftime64.c",
-    "misc" ++ path.sep_str ++ "ftw32.c",
-    "misc" ++ path.sep_str ++ "ftw32i64.c",
-    "misc" ++ path.sep_str ++ "ftw64.c",
-    "misc" ++ path.sep_str ++ "ftw64i32.c",
-    "misc" ++ path.sep_str ++ "fwide.c",
-    "misc" ++ path.sep_str ++ "getlogin.c",
-    "misc" ++ path.sep_str ++ "getopt.c",
-    "misc" ++ path.sep_str ++ "gettimeofday.c",
-    "misc" ++ path.sep_str ++ "memalignment.c",
-    "misc" ++ path.sep_str ++ "memset_explicit.c",
-    "misc" ++ path.sep_str ++ "mingw-access.c",
-    "misc" ++ path.sep_str ++ "mingw-aligned-malloc.c",
-    "misc" ++ path.sep_str ++ "mingw_getsp.S",
-    "misc" ++ path.sep_str ++ "mingw_longjmp.S",
-    "misc" ++ path.sep_str ++ "mingw_matherr.c",
-    "misc" ++ path.sep_str ++ "mingw_mbwc_convert.c",
-    "misc" ++ path.sep_str ++ "mingw_usleep.c",
-    "misc" ++ path.sep_str ++ "mingw_wcstod.c",
-    "misc" ++ path.sep_str ++ "mingw_wcstof.c",
-    "misc" ++ path.sep_str ++ "mingw_wcstold.c",
-    "misc" ++ path.sep_str ++ "mkdtemp.c",
-    "misc" ++ path.sep_str ++ "mkstemp.c",
-    "misc" ++ path.sep_str ++ "sleep.c",
-    "misc" ++ path.sep_str ++ "strsafe.c",
-    "misc" ++ path.sep_str ++ "tdelete.c",
-    "misc" ++ path.sep_str ++ "tdestroy.c",
-    "misc" ++ path.sep_str ++ "tfind.c",
-    "misc" ++ path.sep_str ++ "tsearch.c",
-    "misc" ++ path.sep_str ++ "twalk.c",
-    "misc" ++ path.sep_str ++ "wctob.c",
-    "misc" ++ path.sep_str ++ "wdirent.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_fstat_finish.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_stat_fallback_fd.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_stat_finish.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_stat_path.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_wstat_fallback_fd.c",
-    "stdio" ++ path.sep_str ++ "__mingw_fix_wstat_path.c",
-    "stdio" ++ path.sep_str ++ "asprintf.c",
-    "stdio" ++ path.sep_str ++ "lltoa.c",
-    "stdio" ++ path.sep_str ++ "lltow.c",
-    "stdio" ++ path.sep_str ++ "mingw_asprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_fprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_fwprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_fscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_ftruncate64.c",
-    "stdio" ++ path.sep_str ++ "mingw_fwscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_pformat.c",
-    "stdio" ++ path.sep_str ++ "mingw_sformat.c",
-    "stdio" ++ path.sep_str ++ "mingw_swformat.c",
-    "stdio" ++ path.sep_str ++ "mingw_wpformat.c",
-    "stdio" ++ path.sep_str ++ "mingw_printf.c",
-    "stdio" ++ path.sep_str ++ "mingw_wprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_scanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_snprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_snwprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_sprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_swprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_sscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_swscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vasprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vfprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vfwprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vfscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vsscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vwprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vsnprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vsnwprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vsprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vswprintf.c",
-    "stdio" ++ path.sep_str ++ "mingw_wscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vfwscanf.c",
-    "stdio" ++ path.sep_str ++ "mingw_vswscanf.c",
-    "stdio" ++ path.sep_str ++ "snprintf.c",
-    "stdio" ++ path.sep_str ++ "snwprintf.c",
-    "stdio" ++ path.sep_str ++ "truncate.c",
-    "stdio" ++ path.sep_str ++ "truncate64.c",
-    "stdio" ++ path.sep_str ++ "ulltoa.c",
-    "stdio" ++ path.sep_str ++ "ulltow.c",
-    "stdio" ++ path.sep_str ++ "vasprintf.c",
-    "stdio" ++ path.sep_str ++ "vsnprintf.c",
-    "stdio" ++ path.sep_str ++ "vsnwprintf.c",
-    "stdio" ++ path.sep_str ++ "wtoll.c",
-    // mingwthrd
-    "libsrc" ++ path.sep_str ++ "mingwthrd_mt.c",
-    // ucrtbase
-    "ctype" ++ path.sep_str ++ "_iscsym_l.c",
-    "ctype" ++ path.sep_str ++ "_iscsymf_l.c",
-    "ctype" ++ path.sep_str ++ "iswctype.c",
-    "ctype" ++ path.sep_str ++ "towctrans.c",
-    "misc" ++ path.sep_str ++ "__initenv.c",
-    "misc" ++ path.sep_str ++ "__winitenv.c",
-    "misc" ++ path.sep_str ++ "__p___initenv.c",
-    "misc" ++ path.sep_str ++ "__p___winitenv.c",
-    "misc" ++ path.sep_str ++ "_onexit.c",
-    "misc" ++ path.sep_str ++ "ucrt-access.c",
-    "misc" ++ path.sep_str ++ "ucrt__getmainargs.c",
-    "misc" ++ path.sep_str ++ "ucrt__wgetmainargs.c",
-    "misc" ++ path.sep_str ++ "ucrt_amsg_exit.c",
-    "misc" ++ path.sep_str ++ "ucrt_at_quick_exit.c",
-    "misc" ++ path.sep_str ++ "ucrt_mbsinit.c",
-    "misc" ++ path.sep_str ++ "ucrt_tzset.c",
-    "stdio" ++ path.sep_str ++ "msvcr80plus_ftruncate64.c",
-    "stdio" ++ path.sep_str ++ "ucrt__scprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__scwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__snprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__snscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__snwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__swprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__vscprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__vscwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__vsnprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__vsnwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt__vswprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt___local_stdio_printf_options.c",
-    "stdio" ++ path.sep_str ++ "ucrt___local_stdio_scanf_options.c",
-    "stdio" ++ path.sep_str ++ "ucrt_fprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_fscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_fwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_fwscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_ms_fwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_printf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_scanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_snprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_snwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_sprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_sscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_swscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_swprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vfprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vfscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vfwscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vfwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vsnprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vsnwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vsprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vswprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vsscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vwscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_wscanf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_vwprintf.c",
-    "stdio" ++ path.sep_str ++ "ucrt_wprintf.c",
-    "string" ++ path.sep_str ++ "ucrt__wcstok.c",
-    // uuid
-    "libsrc" ++ path.sep_str ++ "atsmedia-uuid.c",
-    "libsrc" ++ path.sep_str ++ "bth-uuid.c",
-    "libsrc" ++ path.sep_str ++ "cguid-uuid.c",
-    "libsrc" ++ path.sep_str ++ "comcat-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ctxtcall-uuid.c",
-    "libsrc" ++ path.sep_str ++ "devguid.c",
-    "libsrc" ++ path.sep_str ++ "docobj-uuid.c",
-    "libsrc" ++ path.sep_str ++ "dxva-uuid.c",
-    "libsrc" ++ path.sep_str ++ "exdisp-uuid.c",
-    "libsrc" ++ path.sep_str ++ "extras-uuid.c",
-    "libsrc" ++ path.sep_str ++ "fwp-uuid.c",
-    "libsrc" ++ path.sep_str ++ "guid_nul.c",
-    "libsrc" ++ path.sep_str ++ "hlguids-uuid.c",
-    "libsrc" ++ path.sep_str ++ "hlink-uuid.c",
-    "libsrc" ++ path.sep_str ++ "mlang-uuid.c",
-    "libsrc" ++ path.sep_str ++ "msctf-uuid.c",
-    "libsrc" ++ path.sep_str ++ "mshtmhst-uuid.c",
-    "libsrc" ++ path.sep_str ++ "mshtml-uuid.c",
-    "libsrc" ++ path.sep_str ++ "msxml-uuid.c",
-    "libsrc" ++ path.sep_str ++ "netcfg-uuid.c",
-    "libsrc" ++ path.sep_str ++ "netcon-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddkbd-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddmou-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddpar-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddscsi-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddser-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddstor-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ntddvdeo-uuid.c",
-    "libsrc" ++ path.sep_str ++ "oaidl-uuid.c",
-    "libsrc" ++ path.sep_str ++ "objidl-uuid.c",
-    "libsrc" ++ path.sep_str ++ "objsafe-uuid.c",
-    "libsrc" ++ path.sep_str ++ "ocidl-uuid.c",
-    "libsrc" ++ path.sep_str ++ "oleacc-uuid.c",
-    "libsrc" ++ path.sep_str ++ "olectlid-uuid.c",
-    "libsrc" ++ path.sep_str ++ "oleidl-uuid.c",
-    "libsrc" ++ path.sep_str ++ "power-uuid.c",
-    "libsrc" ++ path.sep_str ++ "powrprof-uuid.c",
-    "libsrc" ++ path.sep_str ++ "uianimation-uuid.c",
-    "libsrc" ++ path.sep_str ++ "usbcamdi-uuid.c",
-    "libsrc" ++ path.sep_str ++ "usbiodef-uuid.c",
-    "libsrc" ++ path.sep_str ++ "uuid.c",
-    "libsrc" ++ path.sep_str ++ "vds-uuid.c",
-    "libsrc" ++ path.sep_str ++ "virtdisk-uuid.c",
-    "libsrc" ++ path.sep_str ++ "vss-uuid.c",
-    "libsrc" ++ path.sep_str ++ "wia-uuid.c",
-    "libsrc" ++ path.sep_str ++ "windowscodecs.c",
-    // ws2_32
-    "libsrc" ++ path.sep_str ++ "ws2_32.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_addr_equal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6addr_isany.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6addr_isloopback.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6addr_setany.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6addr_setloopback.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_linklocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_loopback.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_mc_global.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_mc_linklocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_mc_nodelocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_mc_orglocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_mc_sitelocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_multicast.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_sitelocal.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_unspecified.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_v4compat.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_is_addr_v4mapped.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_set_addr_loopback.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "in6_set_addr_unspecified.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "gai_strerrorA.c",
-    "libsrc" ++ path.sep_str ++ "ws2tcpip" ++ path.sep_str ++ "gai_strerrorW.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiStrdup.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiParseV4Address.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiNewAddrInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiQueryDNS.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiLookupNode.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiClone.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiLegacyFreeAddrInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiLegacyGetAddrInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiLegacyGetNameInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiLoad.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiGetAddrInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiGetNameInfo.c",
-    "libsrc" ++ path.sep_str ++ "wspiapi" ++ path.sep_str ++ "WspiapiFreeAddrInfo.c",
-    // dinput
-    "libsrc" ++ path.sep_str ++ "dinput_kbd.c",
-    "libsrc" ++ path.sep_str ++ "dinput_joy.c",
-    "libsrc" ++ path.sep_str ++ "dinput_joy2.c",
-    "libsrc" ++ path.sep_str ++ "dinput_mouse.c",
-    "libsrc" ++ path.sep_str ++ "dinput_mouse2.c",
-    // dloadhelper
-    "libsrc" ++ path.sep_str ++ "dloadhelper.c",
-    "misc" ++ path.sep_str ++ "delay-f.c",
-    // misc.
-    "libsrc" ++ path.sep_str ++ "bits.c",
-    "libsrc" ++ path.sep_str ++ "shell32.c",
-    "libsrc" ++ path.sep_str ++ "dmoguids.c",
-    "libsrc" ++ path.sep_str ++ "dxerr8.c",
-    "libsrc" ++ path.sep_str ++ "dxerr8w.c",
-    "libsrc" ++ path.sep_str ++ "dxerr9.c",
-    "libsrc" ++ path.sep_str ++ "dxerr9w.c",
-    "libsrc" ++ path.sep_str ++ "mfuuid.c",
-    "libsrc" ++ path.sep_str ++ "msxml2.c",
-    "libsrc" ++ path.sep_str ++ "msxml6.c",
-    "libsrc" ++ path.sep_str ++ "amstrmid.c",
-    "libsrc" ++ path.sep_str ++ "wbemuuid.c",
-    "libsrc" ++ path.sep_str ++ "wmcodecdspuuid.c",
-    "libsrc" ++ path.sep_str ++ "windowscodecs.c",
-    "libsrc" ++ path.sep_str ++ "dxguid.c",
-    "libsrc" ++ path.sep_str ++ "ksuser.c",
-    "libsrc" ++ path.sep_str ++ "largeint.c",
-    "libsrc" ++ path.sep_str ++ "locationapi.c",
-    "libsrc" ++ path.sep_str ++ "sapi.c",
-    "libsrc" ++ path.sep_str ++ "sensorsapi.c",
-    "libsrc" ++ path.sep_str ++ "portabledeviceguids.c",
-    "libsrc" ++ path.sep_str ++ "taskschd.c",
-    "libsrc" ++ path.sep_str ++ "strmiids.c",
-    "libsrc" ++ path.sep_str ++ "gdiplus.c",
-    "libsrc" ++ path.sep_str ++ "activeds-uuid.c",
-};
-
-const mingw32_x86_src = [_][]const u8{
-    // mingw32
-    "crt" ++ path.sep_str ++ "CRT_fp10.c",
-    // mingwex
-    "misc" ++ path.sep_str ++ "wcstold.c",
-    // ucrtbase
-};
-
-const mingw32_winpthreads_src = [_][]const u8{
-    // winpthreads
-    "winpthreads" ++ path.sep_str ++ "barrier.c",
-    "winpthreads" ++ path.sep_str ++ "clock.c",
-    "winpthreads" ++ path.sep_str ++ "cond.c",
-    "winpthreads" ++ path.sep_str ++ "misc.c",
-    "winpthreads" ++ path.sep_str ++ "mutex.c",
-    "winpthreads" ++ path.sep_str ++ "nanosleep.c",
-    "winpthreads" ++ path.sep_str ++ "rwlock.c",
-    "winpthreads" ++ path.sep_str ++ "sched.c",
-    "winpthreads" ++ path.sep_str ++ "sem.c",
-    "winpthreads" ++ path.sep_str ++ "thread.c",
-};
 
 pub const always_link_libs = [_][]const u8{
     "api-ms-win-crt-conio-l1-1-0",

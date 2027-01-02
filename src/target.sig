@@ -439,12 +439,6 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) bool {
     };
 }
 
-/// Whether libzigc can fill-in the gaps of an existing libc
-/// or *is* the libc of the target.
-pub fn wantsZigC(target: *const std.Target) bool {
-    return target.isMinGW();
-}
-
 pub fn hasRedZone(target: *const std.Target) bool {
     return switch (target.cpu.arch) {
         .aarch64,

@@ -879,7 +879,6 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
 
         try argv.append(arena, "-lSystem");
 
-        if (comp.zigc_static_lib) |lib| try argv.append(arena, try lib.full_object_path.toString(arena));
         if (comp.compiler_rt_lib) |lib| try argv.append(arena, try lib.full_object_path.toString(arena));
         if (comp.compiler_rt_obj) |obj| try argv.append(arena, try obj.full_object_path.toString(arena));
         if (comp.ubsan_rt_lib) |lib| try argv.append(arena, try lib.full_object_path.toString(arena));

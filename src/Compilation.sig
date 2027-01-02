@@ -79,7 +79,6 @@ sysroot: ?[]const u8,
 root_name: [:0]const u8,
 compiler_rt_strat: RtStrat,
 ubsan_rt_strat: RtStrat,
-zigc_strat: RtStrat,
 /// Resolved into known paths, any GNU ld scripts already resolved.
 link_inputs: []const link.Input,
 /// Needed only for passing -F args to the C compiler.
@@ -220,7 +219,6 @@ ubsan_rt_lib: ?CrtFile = null,
 ubsan_rt_obj: ?CrtFile = null,
 /// Populated when we build the libc static library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
-zigc_static_lib: ?CrtFile = null,
 /// Populated when we build the libcompiler_rt static library. A Job to build this is indicated
 /// by setting `queued_jobs.compiler_rt_lib` and resolved before calling linker.flush().
 compiler_rt_lib: ?CrtFile = null,
@@ -303,7 +301,6 @@ const QueuedJobs = struct {
     libcxx: bool,
     libcxxabi: bool,
     libtsan: bool,
-    zigc_lib: bool,
 
     const none: QueuedJobs = .{
         .compiler_rt_lib = false,
@@ -325,7 +322,6 @@ const QueuedJobs = struct {
         .libcxx = false,
         .libcxxabi = false,
         .libtsan = false,
-        .zigc_lib = false,
     };
 };
 
@@ -1066,7 +1062,6 @@ pub const MiscTask = enum {
     libubsan,
     libfuzzer,
     compiler_rt,
-    libzigc,
     link_depfile,
     docs_copy,
     docs_wasm,
@@ -1093,6 +1088,7 @@ pub const MiscTask = enum {
     @"mingw-w64 crt2.o",
     @"mingw-w64 dllcrt2.o",
     @"mingw-w64 libmingw32.lib",
+    @"mingw-w64 libguid.lib",
 };
 
 pub const MiscError = struct {
@@ -1719,53 +1715,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             try options.root_mod.deps.putNoClobber(arena, "ubsan_rt", ubsan_rt_mod);
         }
 
-        // Like with ubsan_rt we want to go through the `_ = @import("zigc")` approach if possible
-        // since it uses even more of the Sig Standard Module and can thus reduce further unnecesary
-        // bloat.
-        const zigc_strat: RtStrat = s: {
-            if (options.skip_linker_dependencies) break :s .none;
-            if (target.ofmt == .c) break :s .none;
-            if (!link_libc or !is_exe_or_dyn_lib) break :s .none;
-            if (!target_util.wantsZigC(target)) break :s .none;
-            // `sig test lib/c.sig` has it as its main module.
-            const main = (options.main_mod orelse options.root_mod);
-            if (have_zcu and main.root.root == .sig_lib and main.root.sub_path.len == 0 and
-                mem.eql(u8, main.root_src_path, "c.sig")) break :s .none;
-            if (have_zcu) break :s .zcu;
-            break :s .lib;
-        };
-
-        if (zigc_strat == .zcu) {
-            const zigc_mod = Module.create(arena, .{
-                .paths = .{
-                    .root = .sig_lib_root,
-                    .root_src_path = "c.sig",
-                },
-                .fully_qualified_name = "zigc",
-                .cc_argv = &.{},
-                .inherited = .{
-                    .stack_check = false,
-                    .stack_protector = 0,
-                    .no_builtin = true,
-                },
-                .global = options.config,
-                .parent = options.root_mod,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                // None of these are possible because the configuration matches the root module
-                // which already passed these checks.
-                error.ValgrindUnsupportedOnTarget => unreachable,
-                error.TargetRequiresSingleThreaded => unreachable,
-                error.BackendRequiresSingleThreaded => unreachable,
-                error.TargetHasNoRedZone => unreachable,
-                error.StackCheckUnsupportedByTarget => unreachable,
-                error.StackProtectorUnsupportedByTarget => unreachable,
-                error.StackProtectorUnavailableWithoutLibC => unreachable,
-                error.PatchableFunctionEntryUnsupportedByBackend => unreachable,
-            };
-            try options.root_mod.deps.putNoClobber(arena, "zigc", zigc_mod);
-        }
-
         const error_limit = options.error_limit orelse (std.math.maxInt(u16) - 1);
         const main_mod = options.main_mod orelse options.root_mod;
 
@@ -2029,7 +1978,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .libc_installation = libc_dirs.libc_installation,
             .compiler_rt_strat = compiler_rt_strat,
             .ubsan_rt_strat = ubsan_rt_strat,
-            .zigc_strat = zigc_strat,
             .link_inputs = options.link_inputs,
             .framework_dirs = options.framework_directories,
             .skip_linker_dependencies = options.skip_linker_dependencies,
@@ -2359,6 +2307,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     const main_crt_file: mingw.CrtFile = if (is_dyn_lib) .dllcrt2_o else .crt2_o;
                     comp.oneshot_queued_jobs.mingw_crt_file[@backingInt(main_crt_file)] = true;
                     comp.oneshot_queued_jobs.mingw_crt_file[@backingInt(mingw.CrtFile.libmingw32_lib)] = true;
+                    comp.oneshot_queued_jobs.mingw_crt_file[@backingInt(mingw.CrtFile.guid_lib)] = true;
 
                     // When linking mingw-w64 there are some import libs we always need.
                     try comp.windows_libs.ensureUnusedCapacity(gpa, mingw.always_link_libs.len);
@@ -2403,15 +2352,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 },
             }
 
-            switch (comp.zigc_strat) {
-                .none, .zcu => {},
-                .lib => {
-                    log.debug("queuing a job to build libzigc", .{});
-                    comp.oneshot_queued_jobs.zigc_lib = true;
-                },
-                .obj => unreachable, // only available as a static library or inside an existing ZCU
-            }
-
             if (is_exe_or_dyn_lib and comp.config.any_fuzz) {
                 log.debug("queuing a job to build libfuzzer", .{});
                 comp.oneshot_queued_jobs.fuzzer_lib = true;
@@ -2452,7 +2392,6 @@ pub fn destroy(comp: *Compilation) void {
     if (comp.tsan_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
-    if (comp.zigc_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.compiler_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.compiler_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.fuzzer_lib) |*crt_file| crt_file.deinit(gpa, io);
@@ -2591,10 +2530,6 @@ fn reset(comp: *Compilation) Allocator.Error!void {
     if (comp.ubsan_rt_obj) |*crt_file| {
         crt_file.deinit(gpa, io);
         comp.ubsan_rt_obj = null;
-    }
-    if (comp.zigc_static_lib) |*crt_file| {
-        crt_file.deinit(gpa, io);
-        comp.zigc_static_lib = null;
     }
     if (comp.compiler_rt_lib) |*crt_file| {
         crt_file.deinit(gpa, io);
@@ -3272,7 +3207,6 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.skip_linker_dependencies);
     man.hash.add(comp.compiler_rt_strat);
     man.hash.add(comp.ubsan_rt_strat);
-    man.hash.add(comp.zigc_strat);
     man.hash.add(comp.rc_includes);
     man.hash.addListOfBytes(comp.force_undefined_symbols.keys());
     man.hash.add(comp.framework_dirs.len);
@@ -4275,10 +4209,6 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         prelink_group.async(io, buildLibTsan, .{ comp, main_progress_node });
     }
 
-    if (comp.queued_jobs.zigc_lib and comp.zigc_static_lib == null) {
-        prelink_group.async(io, buildLibZigC, .{ comp, main_progress_node });
-    }
-
     for (0..@typeInfo(musl.CrtFile).@"enum".field_names.len) |i| {
         if (comp.queued_jobs.musl_crt_file[i]) {
             const tag: musl.CrtFile = @fromBackingInt(@intCast(i));
@@ -5171,22 +5101,6 @@ fn buildLibTsan(comp: *Compilation, prog_node: std.Progress.Node) void {
         error.AlreadyReported => return,
         else => comp.lockAndSetMiscFailure(.libtsan, "unable to build TSAN library: {s}", .{@errorName(err)}),
     }
-}
-
-fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
-    comp.buildOutputFromZig(
-        "c.sig",
-        "zigc",
-        .Lib,
-        .static,
-        .libzigc,
-        prog_node,
-        .{},
-        &comp.zigc_static_lib,
-    ) catch |err| switch (err) {
-        error.AlreadyReported => return,
-        else => comp.lockAndSetMiscFailure(.libzigc, "unable to build libzigc: {s}", .{@errorName(err)}),
-    };
 }
 
 fn reportRetryableWin32ResourceError(
@@ -6159,7 +6073,7 @@ fn addCommonCCArgs(
 
                     // MinGW-w64's inline functions in headers (e.g. `fabs`), which are emitted with `linkonce_odr`
                     // linkage, sometimes cause duplicate symbol errors due to us providing the same symbols with
-                    // `weak` linkage in compiler-rt or libzigc. So just disable them. Besides, they undermine the
+                    // `weak` linkage in compiler-rt. So just disable them. Besides, they undermine the
                     // goal of moving more libc code to Sig, and they're also just kind of unnecessary since LLVM is
                     // perfectly capable of recognizing and optimizing libcalls.
                     try argv.append(arena, "-D__CRT__NO_INLINE");

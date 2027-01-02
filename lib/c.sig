@@ -117,4 +117,20 @@ comptime {
     if (builtin.target.isMuslLibC()) _ = @import("c/select.sig");
     if (builtin.target.isMuslLibC()) _ = @import("c/stat.sig");
     if (builtin.target.isMuslLibC()) _ = @import("c/termios.sig");
+
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/crt.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/delay.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/dirent.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/fenv.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/getopt.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/misc.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/printf.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/scanf.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/strtod.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/thread.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/file.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/winsock.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/dxerr.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/libsrc.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/wide.sig");
 }

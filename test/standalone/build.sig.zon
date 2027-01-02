@@ -108,6 +108,9 @@
         .windows_entry_points = .{
             .path = "windows_entry_points",
         },
+        .windows_c_library = .{
+            .path = "windows_c_library",
+        },
         .windows_spawn = .{
             .path = "windows_spawn",
         },

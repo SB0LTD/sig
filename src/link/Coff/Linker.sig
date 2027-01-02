@@ -1971,7 +1971,8 @@ fn tryFallbacks(l: *Linker) Error!bool {
                     progress = true;
                     continue;
                 }
-                if (l.symbols.items[other].kind != .undefined) continue;
+                // The C library has such pointers for its own data, as weak symbols.
+                if (l.symbols.items[l.followed(other)].kind != .undefined) continue;
             }
         }
         if (l.options.machine == .x86 and l.options.is_mingw and l.options.stdcall_fixup and plain == null) {
@@ -2383,7 +2384,7 @@ fn defineMingw(l: *Linker) Error!void {
         if (symbol.kind != .undefined or !symbol.referenced or symbol.fallback != none) continue;
         if (!l.options.auto_import) break;
         const imp = l.find(try l.arena.print(imp_prefix ++ "{s}", .{symbol.name})) orelse continue;
-        const slot = l.symbols.items[imp];
+        const slot = l.symbols.items[l.followed(imp)];
         if (slot.kind != .defined) continue;
         // Compilers put the address of such data into `.refptr.name`. The slot is just that.
         if (l.find(try l.arena.print(".refptr.{s}", .{symbol.name}))) |refptr| {
@@ -2624,9 +2625,17 @@ pub fn toleratesMissing(l: *const Linker, section: Section) bool {
 
 fn mark(l: *Linker) Error!void {
     var work: std.ArrayList(u32) = .empty;
+    var last_object = none;
+    var is_runtime = false;
     for (l.sections.items, 0..) |section, i| {
-        const is_root = section.root or
-            (!l.options.gc_sections and section.object != none and section.parent == none);
+        if (!l.options.gc_sections and section.object != last_object) {
+            last_object = section.object;
+            is_runtime = last_object != none and isRuntimeFile(l.objects.items[last_object]);
+        }
+        // The functions of our libraries are all in one object. What is not used of them never gets
+        // into a program: it can need what the program does not have, such as `WinMain`.
+        const is_root = section.root or (!l.options.gc_sections and section.object != none and
+            section.parent == none and !(is_runtime and section.comdat == .kept));
         if (!is_root) continue;
         switch (section.state) {
             .active, .codeview => try l.keep(&work, @intCast(i)),

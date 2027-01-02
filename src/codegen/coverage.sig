@@ -72,7 +72,7 @@ pub fn supported(target: *const std.Target, backend: std.lang.CompilerBackend) b
 pub fn guarded(zcu: *const Zcu, mod: *const Module, func: *const InternPool.Key.Func) bool {
     if (zcu.coverage.guards == null or func.analysisUnordered(&zcu.intern_pool).disable_instrumentation) return false;
     // The library may call what is in there.
-    for ([_][]const u8{ "compiler_rt", "ubsan_rt", "zigc" }) |name| {
+    for ([_][]const u8{ "compiler_rt", "ubsan_rt" }) |name| {
         if (zcu.root_mod.deps.get(name)) |x| if (x == mod) return false;
     }
     return true;

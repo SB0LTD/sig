@@ -10,18 +10,19 @@ comptime {
         symbol(&lsearch, "lsearch");
         symbol(&lfind, "lfind");
 
-        symbol(&tsearch, "tsearch");
-        symbol(&tfind, "tfind");
-        symbol(&tdelete, "tdelete");
-        symbol(&tdestroy, "tdestroy");
-        symbol(&twalk, "twalk");
-
         symbol(&hcreate, "hcreate");
         symbol(&hdestroy, "hdestroy");
         symbol(&hsearch, "hsearch");
         symbol(&hcreate_r, "hcreate_r");
         symbol(&hdestroy_r, "hdestroy_r");
         symbol(&hsearch_r, "hsearch_r");
+    }
+    if (builtin.target.isMuslLibC() or builtin.target.isMinGW()) {
+        symbol(&tsearch, "tsearch");
+        symbol(&tfind, "tfind");
+        symbol(&tdelete, "tdelete");
+        symbol(&tdestroy, "tdestroy");
+        symbol(&twalk, "twalk");
     }
 }
 
