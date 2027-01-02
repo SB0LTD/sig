@@ -17,8 +17,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .fuzz = true,
         }),
-        .use_llvm = true, // #23423
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
 
     b.installArtifact(exe);

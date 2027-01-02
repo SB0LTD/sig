@@ -15,7 +15,6 @@ bld/
 build/
 crashdumps/
 graphify-out/
-llvm-23/
 sig-release-win/
 sig-out/
 sig-out-040/
@@ -24,13 +23,12 @@ stage2-out/
 stage3-out/
 tmp-build-context/
 tmp-bootstrap/
-cmake/
 .git/
 ci/
 doc/
 tools/
 
-# Vendored zig stdlib and LLVM bindings (very large)
+# Vendored zig stdlib and libc sources (very large)
 lib/c/
 lib/compiler_rt/
 lib/docs/

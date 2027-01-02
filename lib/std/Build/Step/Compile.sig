@@ -653,20 +653,14 @@ pub fn producesPdbFile(compile: *Compile) bool {
         else => return false,
     }
     if (target.ofmt == .c) return false;
-    if (compile.use_llvm == false) return false;
+    // A program with DWARF has it in the file itself.
+    if (compile.root_module.dwarf_format != null) return false;
     if (compile.root_module.strip == true or
         (compile.root_module.strip == null and compile.root_module.optimize == .small))
     {
         return false;
     }
     return compile.isDynamicLibrary() or compile.kind == .exe or compile.kind == .@"test";
-}
-
-pub fn producesCompilerRtDynLib(compile: *Compile) bool {
-    if (compile.rootModuleTarget().ofmt != .coff) return false;
-    if (compile.bundle_compiler_rt orelse (compile.kind == .exe or compile.isDynamicLibrary()))
-        return compile.use_llvm == false;
-    return false;
 }
 
 pub fn producesImplib(compile: *Compile) bool {
@@ -743,12 +737,12 @@ pub fn getEmittedAsm(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_asm);
 }
 
-/// Returns the path to the generated LLVM IR.
+/// LLVM is not part of Sig: a build that asks for this fails with an error of the compiler.
 pub fn getEmittedLlvmIr(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_llvm_ir);
 }
 
-/// Returns the path to the generated LLVM BC.
+/// LLVM is not part of Sig: a build that asks for this fails with an error of the compiler.
 pub fn getEmittedLlvmBc(compile: *Compile) LazyPath {
     return compile.getEmittedFileGeneric(&compile.generated_llvm_bc);
 }

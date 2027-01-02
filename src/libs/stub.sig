@@ -5,17 +5,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Cache = std.Build.Cache;
-const build_options = @import("build_options");
 
 const Compilation = @import("../Compilation.sig");
 const archive = @import("../link/archive.sig");
 
-/// Whether to write the files directly. `SIG_LIBC_STUBS=sig` asks for it in a compiler that also
-/// has LLVM.
+/// Whether to write the files directly.
 pub fn direct(comp: *const Compilation) bool {
-    if (!archive.have) return false;
-    if (!build_options.have_llvm or !comp.config.use_lib_llvm) return true;
-    return std.mem.eql(u8, comp.environ_map.get("SIG_LIBC_STUBS") orelse "", "sig");
+    _ = comp;
+    return archive.have;
 }
 
 /// Whether the shared objects can be made in one way or the other.
@@ -26,10 +23,9 @@ pub fn available(comp: *const Compilation) bool {
 /// `e_flags` that other linkers compare before they accept the file; null if we do not know them.
 fn elfFlags(target: *const std.Target) ?u32 {
     return switch (target.cpu.arch) {
-        .aarch64, .aarch64be, .x86, .x86_64, .s390x, .powerpc, .powerpcle, .sparc, .sparc64 => 0,
+        .aarch64, .aarch64be, .x86, .x86_64, .s390x, .powerpc, .powerpcle, .sparc, .sparc64, .m68k => 0,
         .arm, .armeb, .thumb, .thumbeb => 0x0500_0000 | @as(u32, if (isSoftFloat(target.abi)) 0x200 else 0x400),
-        // ELFv2
-        .powerpc64, .powerpc64le => 2,
+        .powerpc64, .powerpc64le => if (@import("../target.sig").isElfv1(target)) 1 else 2,
         .riscv32, .riscv64 => flags: {
             const float: u32 = if (target.cpu.has(.riscv, .d))
                 0x4
@@ -40,12 +36,14 @@ fn elfFlags(target: *const std.Target) ?u32 {
             break :flags if (isSoftFloat(target.abi)) 0 else float;
         },
         // Version 1 of the object format, and the float ABI.
-        .loongarch64 => 0x40 | @as(u32, if (isSoftFloat(target.abi))
+        .loongarch64, .loongarch32 => 0x40 | @as(u32, if (isSoftFloat(target.abi))
             1
         else if (target.abi == .gnuf32 or target.abi == .muslf32 or target.abi == .f32)
             2
         else
             3),
+        // The ABI N32 is a file of 32 bits for a processor of 64.
+        .mips, .mipsel, .mips64, .mips64el => if (target.abi.isN32()) null else @import("../link/mips.sig").flags(target, true),
         else => null,
     };
 }
@@ -72,7 +70,7 @@ pub fn build(
     const target = comp.getTarget();
 
     const flags = elfFlags(target) orelse {
-        comp.lockAndSetMiscFailure(misc_task, "stub libraries for {t} need a compiler built with LLVM", .{target.cpu.arch});
+        comp.lockAndSetMiscFailure(misc_task, "stub libraries for {t} are not supported", .{target.cpu.arch});
         return error.AlreadyReported;
     };
 

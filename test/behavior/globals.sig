@@ -5,7 +5,6 @@ const expect = std.testing.expect;
 var pos = [2]f32{ 0.0, 0.0 };
 test "store to global array" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     try expect(pos[1] == 0.0);
     pos = [2]f32{ 0.0, 1.0 };
@@ -15,7 +14,6 @@ test "store to global array" {
 var vpos = @Vector(2, f32){ 0.0, 0.0 };
 test "store to global vector" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     try expect(vpos[1] == 0.0);
     vpos = @Vector(2, f32){ 0.0, 1.0 };
@@ -23,7 +21,6 @@ test "store to global vector" {
 }
 
 test "slices pointing at the same address as global array." {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -42,7 +39,6 @@ test "slices pointing at the same address as global array." {
 
 test "global loads can affect liveness" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     const S = struct {
         const ByRef = struct {
@@ -193,4 +189,26 @@ test "function pointer field call on global extern struct" {
 
     callbacks = Callbacks{ .key_callback = S.keyCallback };
     try std.testing.expect(42 == callbacks.key_callback(42));
+}
+
+var large_zeros: [100_000]u8 align(4096) = @splat(0);
+var zero_struct: struct { a: ?u64, b: f64, c: [3]?[]const u8, d: union(enum) { x: void, y: u64 } } = .{
+    .a = null,
+    .b = 0,
+    .c = @splat(null),
+    .d = .x,
+};
+var negative_zero: f64 = -0.0;
+var after_zeros: u32 = 7;
+
+test "variables that start as zeros" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const index: *volatile u32 = &after_zeros;
+    for (&large_zeros) |x| try expect(x == 0);
+    try expect(@intFromPtr(&large_zeros) % 4096 == 0);
+    try expect(zero_struct.a == null and zero_struct.b == 0 and zero_struct.c[2] == null and zero_struct.d == .x);
+    try expect(@as(u64, @bitCast(negative_zero)) == 1 << 63);
+    large_zeros[index.*] = 5;
+    try expect(large_zeros[index.*] == 5 and large_zeros[index.* + 1] == 0 and index.* == 7);
 }

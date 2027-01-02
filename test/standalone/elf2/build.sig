@@ -7,18 +7,14 @@ pub fn build(b: *Build) void {
     b.setDefaultStep(test_step);
 
     if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux) {
-        addOne(b, test_step, b.graph.host, false, .static, false, false, false, "elf2-hello-native-selfhosted-static");
-        addOne(b, test_step, b.graph.host, false, .static, false, false, true, "elf2-hello-native-selfhosted-static-strip");
-        addOne(b, test_step, b.graph.host, false, .dynamic, false, false, false, "elf2-hello-native-selfhosted-dynamic");
-        addOne(b, test_step, b.graph.host, false, .dynamic, false, false, true, "elf2-hello-native-selfhosted-dynamic-strip");
-        addOne(b, test_step, b.graph.host, false, .static, true, false, false, "elf2-hello-native-selfhosted-static-pie");
-        addOne(b, test_step, b.graph.host, false, .static, true, false, true, "elf2-hello-native-selfhosted-static-pie-strip");
-        addOne(b, test_step, b.graph.host, false, .dynamic, true, false, false, "elf2-hello-native-selfhosted-dynamic-pie");
-        addOne(b, test_step, b.graph.host, false, .dynamic, true, false, true, "elf2-hello-native-selfhosted-dynamic-pie-strip");
-        addOne(b, test_step, b.graph.host, true, .static, false, false, false, "elf2-hello-native-llvm-static");
-        addOne(b, test_step, b.graph.host, true, .static, false, false, true, "elf2-hello-native-llvm-static-strip");
-        addOne(b, test_step, b.graph.host, true, .dynamic, false, false, false, "elf2-hello-native-llvm-dynamic");
-        addOne(b, test_step, b.graph.host, true, .dynamic, false, false, true, "elf2-hello-native-llvm-dynamic-strip");
+        addOne(b, test_step, b.graph.host, .static, false, false, false, "elf2-hello-native-selfhosted-static");
+        addOne(b, test_step, b.graph.host, .static, false, false, true, "elf2-hello-native-selfhosted-static-strip");
+        addOne(b, test_step, b.graph.host, .dynamic, false, false, false, "elf2-hello-native-selfhosted-dynamic");
+        addOne(b, test_step, b.graph.host, .dynamic, false, false, true, "elf2-hello-native-selfhosted-dynamic-strip");
+        addOne(b, test_step, b.graph.host, .static, true, false, false, "elf2-hello-native-selfhosted-static-pie");
+        addOne(b, test_step, b.graph.host, .static, true, false, true, "elf2-hello-native-selfhosted-static-pie-strip");
+        addOne(b, test_step, b.graph.host, .dynamic, true, false, false, "elf2-hello-native-selfhosted-dynamic-pie");
+        addOne(b, test_step, b.graph.host, .dynamic, true, false, true, "elf2-hello-native-selfhosted-dynamic-pie-strip");
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -28,25 +24,20 @@ pub fn build(b: *Build) void {
 
     if (skip_non_native and !std.sig.target.isNative(&x86_64_linux_target.query, &x86_64_linux_target.result, &b.graph.host.result)) return;
 
-    addOne(b, test_step, x86_64_linux_target, false, .static, false, false, false, "elf2-hello-selfhosted-static");
-    addOne(b, test_step, x86_64_linux_target, false, .static, false, false, true, "elf2-hello-selfhosted-static-strip");
-    addOne(b, test_step, x86_64_linux_target, false, .static, true, false, false, "elf2-hello-selfhosted-static-pie");
-    addOne(b, test_step, x86_64_linux_target, false, .static, true, false, true, "elf2-hello-selfhosted-static-pie-strip");
-    addOne(b, test_step, x86_64_linux_target, true, .static, false, false, false, "elf2-hello-llvm-static");
-    addOne(b, test_step, x86_64_linux_target, true, .static, false, false, true, "elf2-hello-llvm-static-strip");
-    addOne(b, test_step, x86_64_linux_target, false, .static, false, true, false, "elf2-hello-selfhosted-static-libc");
-    addOne(b, test_step, x86_64_linux_target, false, .static, false, true, true, "elf2-hello-selfhosted-static-libc-strip");
-    addOne(b, test_step, x86_64_linux_target, false, .static, true, true, false, "elf2-hello-selfhosted-static-libc-pie");
-    addOne(b, test_step, x86_64_linux_target, false, .static, true, true, true, "elf2-hello-selfhosted-static-libc-pie-strip");
-    addOne(b, test_step, x86_64_linux_target, true, .static, false, true, false, "elf2-hello-llvm-static-libc");
-    addOne(b, test_step, x86_64_linux_target, true, .static, false, true, true, "elf2-hello-llvm-static-libc-strip");
+    addOne(b, test_step, x86_64_linux_target, .static, false, false, false, "elf2-hello-selfhosted-static");
+    addOne(b, test_step, x86_64_linux_target, .static, false, false, true, "elf2-hello-selfhosted-static-strip");
+    addOne(b, test_step, x86_64_linux_target, .static, true, false, false, "elf2-hello-selfhosted-static-pie");
+    addOne(b, test_step, x86_64_linux_target, .static, true, false, true, "elf2-hello-selfhosted-static-pie-strip");
+    addOne(b, test_step, x86_64_linux_target, .static, false, true, false, "elf2-hello-selfhosted-static-libc");
+    addOne(b, test_step, x86_64_linux_target, .static, false, true, true, "elf2-hello-selfhosted-static-libc-strip");
+    addOne(b, test_step, x86_64_linux_target, .static, true, true, false, "elf2-hello-selfhosted-static-libc-pie");
+    addOne(b, test_step, x86_64_linux_target, .static, true, true, true, "elf2-hello-selfhosted-static-libc-pie-strip");
 }
 
 fn addOne(
     b: *Build,
     test_step: *Build.Step,
     target: Build.ResolvedTarget,
-    use_llvm: bool,
     link_mode: std.lang.LinkMode,
     pie: bool,
     force_link_libc: bool,
@@ -64,10 +55,9 @@ fn addOne(
         .name = name,
         .root_module = mod,
         .linkage = link_mode,
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
     exe.use_new_linker = true;
-    exe.use_llvm = use_llvm;
     if (pie) exe.pie = true;
 
     const run = b.addRunArtifact(exe);

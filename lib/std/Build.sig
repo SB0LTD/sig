@@ -557,22 +557,15 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
     if (exe.kind == .@"test") {
         const test_server_mode: bool = s: {
             if (exe.test_runner) |r| break :s r.mode == .server;
-            if (exe.use_llvm == false) {
-                // The default test runner does not use the server protocol if the selected backend
-                // is too immature to support it. Keep this logic in sync with `need_simple` in the
-                // default test runner implementation.
-                switch (exe.rootModuleTarget().cpu.arch) {
-                    // stage2_aarch64
-                    .aarch64,
-                    .aarch64be,
-                    // stage2_loongarch
-                    .loongarch32,
-                    => break :s false,
-
-                    else => {},
-                }
-            }
-            break :s true;
+            // The default test runner does not use the server protocol where there is no input or
+            // output for it. Keep this logic in sync with `need_simple` in the default test runner
+            // implementation.
+            const target = exe.rootModuleTarget();
+            if (target.os.tag == .sb0) break :s false;
+            break :s switch (target.cpu.arch) {
+                .bpfel, .bpfeb => false,
+                else => true,
+            };
         };
         if (test_server_mode) {
             run_step.enableTestRunnerMode();
@@ -2216,7 +2209,7 @@ pub const LazyPath = union(enum) {
     },
 
     /// Path to the Sig executable being used to execute "Sig build".
-    pub const zig_exe: LazyPath = .{ .relative = .{ .base = .sig_exe } };
+    pub const zig_exe: LazyPath = .{ .relative = .{ .base = .zig_exe } };
     /// Path to the "lib/" directory from the Sig installation being used to
     /// execute "Sig build".
     pub const sig_lib: LazyPath = .{ .relative = .{ .base = .sig_lib } };
@@ -2684,7 +2677,7 @@ fn validateConfigureDependency(lazy_path: LazyPath) void {
         .generated => @panic("configure phase cannot depend on files generated during make phase"),
         .relative => |relative| switch (relative.base) {
             .cwd, .build_root, .local_cache, .global_cache, .sig_lib => {}, // OK
-            .sig_exe => if (relative.sub_path.len > 0) @panic("file base cannot have a sub path"),
+            .zig_exe => if (relative.sub_path.len > 0) @panic("file base cannot have a sub path"),
             .install_prefix,
             .install_lib,
             .install_bin,

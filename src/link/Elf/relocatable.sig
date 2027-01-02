@@ -257,6 +257,7 @@ fn initSections(elf_file: *Elf) !void {
             );
     }
 
+    try elf_file.initPropertySection();
     try initGroups(elf_file);
     try elf_file.initSymtab();
     try elf_file.initShStrtab();
@@ -388,6 +389,8 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             return lhs.offset < rhs.offset;
         }
     };
+
+    try elf_file.writePropertySection();
 
     for (slice.items(.shdr), slice.items(.atom_list), 0..) |shdr, atom_list, shndx| {
         if (shdr.type != .RELA and shdr.type != .REL) continue;

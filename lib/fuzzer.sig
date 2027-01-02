@@ -58,6 +58,9 @@ fn bitsetUsizes(elems: usize) usize {
 const Executable = struct {
     /// Tracks the hit count for each pc as updated by the test's instrumentation.
     pc_counters: []u8,
+    /// Counters of C and C++ next to Sig code: after each run they are copied
+    /// to the end of `pc_counters`. Empty when `pc_counters` is all there is.
+    section: []u8,
 
     cache_f: Io.Dir,
     /// Shared copy of all pcs that have been hit stored in a memory-mapped file that can viewed
@@ -166,6 +169,29 @@ const Executable = struct {
         return map;
     }
 
+    /// What a section of the program has, which may not be there. Linkers add symbols for the start
+    /// and end of sections whose names are valid C identifiers.
+    fn sectionOf(comptime T: type, comptime name: []const u8) []T {
+        const start_prefix, const end_prefix = switch (builtin.object_format) {
+            .elf => .{ "__start_", "__stop_" },
+            .macho => .{ "\x01section$start$__DATA$", "\x01section$end$__DATA$" },
+            else => |ofmt| @compileError("unsupported fuzzing object format '" ++ @tagName(ofmt) ++ "'"),
+        };
+        const start = @extern([*]T, .{ .name = start_prefix ++ name, .linkage = .weak }) orelse return &.{};
+        const end = @extern([*]T, .{ .name = end_prefix ++ name, .linkage = .weak }) orelse return &.{};
+        return start[0 .. end - start];
+    }
+
+    /// Before the program runs with an input.
+    fn clearCounters(e: *const Executable) void {
+        @memset(e.pc_counters, 0);
+        @memset(e.section, 0);
+    }
+    /// After it.
+    fn gatherCounters(e: *const Executable) void {
+        @memcpy(e.pc_counters[e.pc_counters.len - e.section.len ..], e.section);
+    }
+
     pub fn init(cache_dir_path: []const u8, points: []const usize) Executable {
         var self: Executable = undefined;
 
@@ -178,46 +204,23 @@ const Executable = struct {
         self.cache_f = cache_dir.createDirPathOpen(io, "f", .{}) catch |e|
             panic("failed to open directory 'f': {t}", .{e});
 
-        // Linkers are expected to automatically add symbols prefixed with these for the start and
-        // end of sections whose names are valid C identifiers.
-        const ofmt = builtin.object_format;
-        const section_start_prefix, const section_end_prefix = switch (ofmt) {
-            .elf => .{ "__start_", "__stop_" },
-            .macho => .{ "\x01section$start$__DATA$", "\x01section$end$__DATA$" },
-            else => @compileError("unsupported fuzzing object format '" ++ @tagName(ofmt) ++ "'"),
+        // C and C++ code counts in a section of its own.
+        const section_counters = sectionOf(u8, "__sancov_cntrs");
+        const section_pcs = sectionOf(usize, "__sancov_pcs1");
+        if (section_counters.len != section_pcs.len) panic(
+            "pc counters length and pcs length do not match ({} != {})",
+            .{ section_counters.len, section_pcs.len },
+        );
+        if (points.len == 0 and section_pcs.len == 0) panic("no code of this program counts what it reaches", .{});
+
+        self.section = &.{};
+        const pcs = if (points.len == 0) section_pcs else if (section_pcs.len == 0) points else blk: {
+            // Both: the numbers of the section follow those of the points.
+            self.section = section_counters;
+            break :blk mem.concat(gpa, usize, &.{ points, section_pcs }) catch @panic("OOM");
         };
-
-        self.pc_counters = if (points.len != 0) fuzzer_pc_counters[0..points.len] else blk: {
-            const pc_counters_start_name = section_start_prefix ++ "__sancov_cntrs";
-            const pc_counters_start = @extern([*]u8, .{
-                .name = pc_counters_start_name,
-                .linkage = .weak,
-            }) orelse panic("missing {s} symbol", .{pc_counters_start_name});
-
-            const pc_counters_end_name = section_end_prefix ++ "__sancov_cntrs";
-            const pc_counters_end = @extern([*]u8, .{
-                .name = pc_counters_end_name,
-                .linkage = .weak,
-            }) orelse panic("missing {s} symbol", .{pc_counters_end_name});
-
-            break :blk pc_counters_start[0 .. pc_counters_end - pc_counters_start];
-        };
-
-        const pcs = if (points.len != 0) points else blk: {
-            const pcs_start_name = section_start_prefix ++ "__sancov_pcs1";
-            const pcs_start = @extern([*]usize, .{
-                .name = pcs_start_name,
-                .linkage = .weak,
-            }) orelse panic("missing {s} symbol", .{pcs_start_name});
-
-            const pcs_end_name = section_end_prefix ++ "__sancov_pcs1";
-            const pcs_end = @extern([*]usize, .{
-                .name = pcs_end_name,
-                .linkage = .weak,
-            }) orelse panic("missing {s} symbol", .{pcs_end_name});
-
-            break :blk pcs_start[0 .. pcs_end - pcs_start];
-        };
+        if (points.len != 0 and pcs.len > fuzzer_pc_counters.len) panic("the program has too many places to count: {}", .{pcs.len});
+        self.pc_counters = if (points.len == 0) section_counters else fuzzer_pc_counters[0..pcs.len];
 
         if (self.pc_counters.len != pcs.len) panic(
             "pc counters length and pcs length do not match ({} != {})",
@@ -1347,13 +1350,14 @@ const Fuzzer = struct {
 
     /// Returns if `error.SkipZigTest` was indicated
     fn run(f: *Fuzzer, input_uids: usize) bool {
-        @memset(exec.pc_counters, 0);
+        exec.clearCounters();
         f.uid_data_i.items.len = input_uids;
         @memset(f.uid_data_i.items, 0);
         f.req_values = 0;
         f.req_bytes = 0;
 
         const skip = f.test_one();
+        exec.gatherCounters();
         _ = @atomicRmw(usize, &exec.seenPcsHeader().n_runs, .Add, 1, .monotonic);
         return skip;
     }
@@ -2172,7 +2176,7 @@ const Fuzzer = struct {
     }
 };
 
-/// Code generated without LLVM counts here: src/codegen/coverage.sig in the compiler, which also has
+/// Sig code counts here: src/codegen/coverage.sig in the compiler, which also has
 /// the length.
 export var fuzzer_pc_counters: [1 << 22]u8 = @splat(0);
 

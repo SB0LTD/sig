@@ -1,4 +1,3 @@
-#skip wasm32-wasi-none-baseline-whole-llvm-debug
 #skip wasm32-wasi-none-baseline-whole-selfhosted-debug
 
 #sig build-exe {

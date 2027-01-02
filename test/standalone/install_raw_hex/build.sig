@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
 
     // Exercise direct executable emission in the raw object format. This is
@@ -45,10 +45,26 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("raw.sig"),
             .target = raw_target,
-            .optimize = .ReleaseSmall,
+            .optimize = .small,
         }),
     });
     test_step.dependOn(&raw.step);
+
+    // The same as Intel HEX, and for AVR, which has only the newer ELF linker.
+    for ([_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .freestanding, .abi = .none, .ofmt = .hex },
+        .{ .cpu_arch = .avr, .cpu_model = .{ .explicit = &std.Target.avr.cpu.atmega328p }, .os_tag = .freestanding, .abi = .none, .ofmt = .hex },
+    }, [_][]const u8{ "raw.sig", "avr.sig" }) |query, source| {
+        const hex = b.addExecutable(.{
+            .name = b.fmt("{t}-hex", .{query.cpu_arch.?}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = b.resolveTargetQuery(query),
+                .optimize = .small,
+            }),
+        });
+        test_step.dependOn(&hex.step);
+    }
 
     const hex_step = elf.addObjCopy(.{
         .basename = "hello.hex",

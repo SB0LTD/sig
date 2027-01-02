@@ -44,9 +44,9 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
         .arch = switch (target.cpu.arch) {
             .x86_64 => .x86_64,
             .x86 => .x86,
-            .aarch64 => .aarch64,
-            .riscv64 => .riscv64,
-            .riscv32 => .riscv32,
+            .aarch64, .aarch64be => .aarch64,
+            .riscv64, .riscv64be => .riscv64,
+            .riscv32, .riscv32be => .riscv32,
             .s390x => .s390x,
             .mips, .mipsf32, .mipsf64, .mipsf64n8, .mipsn8, .mipsr6,
             => .mips,
@@ -56,8 +56,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             => .mips64,
             .mips64el, .mips64n8el, .mips64r6el,
             => .mips64el,
-            .arm => .arm,
-            .thumb => .thumb,
+            .arm, .armeb => .arm,
+            .thumb, .thumbeb => .thumb,
             .powerpc64le => .powerpc64le,
             .powerpc64 => .powerpc64,
             .powerpc => .powerpc,
@@ -66,16 +66,31 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .sparc => .sparc,
             .avr => .avr,
             .m68k => .m68k,
+            .bpfel => .bpfel,
+            .bpfeb => .bpfeb,
             else => return null,
         },
         .format = switch (target.ofmt) {
             .elf => .elf,
             .coff => .coff,
             .macho => .macho,
+            // For the instructions in functions: these formats hold bytes as ELF's sections do.
+            .raw, .hex => .elf,
             else => return null,
+        },
+        // The others that have both orders have an architecture for each.
+        .big = switch (target.cpu.arch) {
+            .aarch64be, .armeb, .thumbeb, .riscv64be, .riscv32be => true,
+            else => false,
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
         .v8plus = target.cpu.arch == .sparc and target.cpu.has(.sparc, .v9),
+        .bpf = if (target.os.tag != .solana) .kernel else switch (@import("../link.sig").bpf.solanaVersion(target) orelse 3) {
+            0 => .sbpf0,
+            1 => .sbpf1,
+            2 => .sbpf2,
+            3 => .sbpf3,
+        },
         .release6 = target.cpu.arch.isMipsR6() or target.cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 }),
     };
 }

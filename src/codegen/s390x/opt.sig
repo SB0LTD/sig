@@ -1,4 +1,4 @@
-//! s390x (z/Architecture, 64 bits, from the z10 on) without LLVM, in every mode of optimization:
+//! s390x (z/Architecture, 64 bits, from the z10 on), in every mode of optimization:
 //! the machine code of zpm's optimizer (`sig_opt`) and where its addresses go. The translation to
 //! the optimizer's form is ../opt.sig; zpm's assembler reads inline assembly.
 
@@ -6,6 +6,8 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -13,6 +15,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
@@ -36,8 +39,14 @@ const sp = as.sp;
 /// Keeps the address of the error return trace between functions.
 const kept = 13;
 
+/// Floats have registers.
+fn hasFloats(target: *const std.Target) bool {
+    return target.abi.float() != .soft;
+}
+
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
+    const float = hasFloats(target);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -48,14 +57,17 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{
             .vec = false,
-            .round = true,
-            .fma = true,
+            .round = float,
+            .fma = float,
+            .sqrt = float,
+            .float = float,
+            .double = float,
             .clz = true,
             .ctz = true,
             .popcnt = target.cpu.has(.s390x, .minste3),
         },
-        .arch = .{ .s390x = .{} },
-        .registers = &registers,
+        .arch = .{ .s390x = .{ .float = float } },
+        .registers = if (float) &registers else &soft_registers,
         .va_list = .{ .kind = .s390x },
         // As zpm wants it: r14, which the way out reads again.
         .tail = ir.Loc.gp(lr),
@@ -65,7 +77,6 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.abi.float() == .soft) return "software floating point";
     if (target.ofmt != .elf) return "this object format";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
@@ -78,13 +89,13 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "s390x without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "s390x without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "s390x: the linker {t} is not supported", .{lf.tag});
+    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "s390x: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "s390x without LLVM: not supported: {s}", .{front.why});
+    return zcu.codegenFail(func.owner_nav, "s390x: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -99,10 +110,17 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
 /// The convention of the ELF ABI. The compiler's own one is the same for what fits a register;
 /// larger values travel in registers there while r2 to r5 last, and come back in r2 and r3.
 pub const Abi = struct {
+    /// Floats have registers. Without them they are numbers of the same size.
+    float: bool,
+
     const State = struct {
         gp: u8 = 0,
         fp: u8 = 0,
         stack: u32 = 0,
+        /// Vector registers that arguments are in.
+        vr: u32 = 0,
+        /// The arguments have a name in the function's type.
+        named: bool = true,
         /// r6 belongs to the caller: a function that jumps to another at its end cannot fill it.
         most: u8,
 
@@ -126,13 +144,15 @@ pub const Abi = struct {
         }
     };
 
-    pub fn convention(_: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
+    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const c = info.cc != .auto;
         var s: State = .{ .most = if (c) 5 else 4 };
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (if (c) inMemory(b, ret) else b.tySize(ret) > 16) {
+            if (c and vector_calls.isVector(b, ret)) {
+                out.ret = if (try vector_calls.result(b, ret, .s390x)) |r| .{ .value = r } else .{ .memory = .{ .in = s.general() } };
+            } else if (if (c) inMemory(b, ret) else b.tySize(ret) > 16) {
                 out.ret = .{ .memory = .{ .in = s.general() } };
             } else {
                 var r: State = .{ .most = 2 };
@@ -148,9 +168,10 @@ pub const Abi = struct {
             .stack = area,
             .named = s.stack,
             .gp = .{ .regs = &.{ 2, 3, 4, 5, 6 }, .used = s.gp },
-            .sse = .{ .regs = &.{ 0, 2, 4, 6 }, .used = s.fp },
+            .sse = if (x.float) .{ .regs = &.{ 0, 2, 4, 6 }, .used = s.fp } else .{},
             .home = .prologue,
         };
+        s.named = false;
         for (more, out.args[types.len..][0..more.len]) |ty, *o| {
             if (ty.hasRuntimeBits(zcu)) o.* = try place(b, ty, &s, c);
         }
@@ -175,14 +196,26 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         const size = b.tySize(ty);
         if (c) {
-            if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
-            if (floatOf(b, ty)) |bits| {
+            if (ty.zigTypeTag(zcu) == .vector) {
+                var t = vector_calls.start(b, .s390x, false);
+                t.gp = s.gp;
+                t.sse = s.fp;
+                t.vr = s.vr;
+                t.stack = s.stack;
+                const v = try vector_calls.argument(b, ty, &t, s.named);
+                s.gp = @intCast(t.gp);
+                s.fp = @intCast(t.sse);
+                s.vr = t.vr;
+                s.stack = t.stack;
+                return v;
+            }
+            if (b.cg.can.float) if (floatOf(b, ty)) |bits| {
                 if (bits <= 64) {
                     // An f16 is in the upper half of an f32: `Build.boxed`.
                     try r.pieces.add(s.float(), 0, if (bits <= 32) .f32 else .f64);
                     return r;
                 }
-            }
+            };
             switch (size) {
                 1, 2, 4, 8 => {
                     // As one integer, whatever is in it: the last byte is the lowest.
@@ -249,9 +282,9 @@ pub const Abi = struct {
         }
     }
 
-    pub fn clobbers(_: Abi) front.Clobbers {
+    pub fn clobbers(x: Abi) front.Clobbers {
         // r0 to r5, r14; f0 to f7.
-        return .{ .gp = 0x403f, .sse = 0x00ff };
+        return .{ .gp = 0x403f, .sse = if (x.float) 0x00ff else 0 };
     }
 };
 
@@ -266,6 +299,11 @@ pub fn nameRegs(in: *[1]u32) [2]u32 {
     return .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
 }
 
+const soft_registers: front.AsmRegisters = without: {
+    var r = registers;
+    r.sse = &.{};
+    break :without r;
+};
 const registers: front.AsmRegisters = .{
     .find = &find,
     // Never r0, which is no register in an address.
@@ -314,7 +352,7 @@ const Job = struct {
         try checkAssembly(&f, b.syms[0..b.nsym], b.cc == .naked);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         const syms = b.syms[0..b.nsym];
         const each_sym = try gpa.alloc(u16, syms.len);
@@ -339,6 +377,11 @@ const Job = struct {
             m.* = 6;
             switch (x) {
                 .breakpoint => m.* = 2,
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
+                .vector => m.* = 6,
                 .assembly => |a| {
                     t.* = try assemble(cx, a, syms);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -383,12 +426,14 @@ const Job = struct {
             .miscellaneous_extensions_3 = cpu.has(.s390x, .minste3),
             .frame = cc != .naked and !cx.mod.omit_frame_pointer,
             .varargs = zcu.typeToFunc(cx.fn_type).?.is_var_args,
+            .floats = cx.can.float,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, f.places, &sink, syms, texts, cc == .naked);
+        j.out.* = try finish(cx, &f, &sink, syms, texts, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -544,6 +589,8 @@ fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
     switch (sym) {
         .tls => |nav| return if (ip.getNav(nav).getExtern(ip) != null or (config.pic and config.output_mode != .Exe)) .thread_table else .thread,
         .nav => |nav| if (ip.getNav(nav).getExtern(ip) != null) return .table,
+        // A variable of C's library may be in another file.
+        .name => return .table,
         else => {},
     }
     return .relative;
@@ -656,11 +703,11 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *z.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     // As much as it can be: an opposite comparison over a long jump is the most.
     var most: usize = 0;
@@ -689,7 +736,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
     for (refs[0..p.nr]) |*r| {
         const sym = syms[r.m.aux];
         if (r.m.op == .sym) {
-            try o.address(r, reach(cx, sym), dataOf(sym) orelse return no("address of a library function"));
+            const to = switch (sym) {
+                .name => |x| try o.name(x, false, false),
+                else => dataOf(sym) orelse return no("address of something without one"),
+            };
+            try o.address(r, reach(cx, sym), to);
             continue;
         }
         const last = r.m.op == .tail;
@@ -713,20 +764,21 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
                     },
                 }, x.off);
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..text.len], text);
+            },
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
+            .vector => |x| @memcpy(o.bytes[r.at..][0..6], &(x.code(cx.target) orelse return no("a vector register"))),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(z.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -736,7 +788,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
@@ -744,11 +796,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer, debug_output: link.File.DebugInfoOutput) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "s390x without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "s390x without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "s390x: the linker {t} is not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "s390x: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "s390x without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "s390x: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.put(lf, pt, atom_index, w);

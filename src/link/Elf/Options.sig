@@ -2,9 +2,9 @@
 //! They are copied once from `link.File.OpenOptions`; every option is either honoured by a pass or
 //! refused with a clear error in `check`.
 
-hash_style: Lld.Elf.HashStyle = .both,
+hash_style: HashStyle = .both,
 /// Only sorts what the wildcards of a linker script select.
-sort_section: ?Lld.Elf.SortSection = null,
+sort_section: ?SortSection = null,
 /// Put the read-only sections into the executable segment (`--no-rosegment`), together with the
 /// ELF header and the program headers.
 no_rosegment: bool = false,
@@ -42,6 +42,9 @@ bad_max_page_size: ?u64 = null,
 bad_common_page_size: ?u64 = null,
 
 const Options = @This();
+
+pub const HashStyle = enum { sysv, gnu, both };
+pub const SortSection = enum { name, alignment };
 
 pub fn init(arena: Allocator, comp: *Compilation, options: link.File.OpenOptions) Allocator.Error!Options {
     const target = &comp.root_mod.resolved_target.result;
@@ -109,8 +112,6 @@ pub fn check(options: *const Options, elf_file: *Elf) error{AlreadyReported}!voi
     const diags = &comp.link_diags;
     if (options.bad_max_page_size) |size|
         return diags.fail("-z max-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
-    if (options.compress_debug_sections == .zstd)
-        return diags.fail("--compress-debug-sections=zstd is not supported by this linker, use zlib", .{});
     if (options.bad_common_page_size) |size|
         return diags.fail("-z common-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
     if (elf_file.base.isObject() and options.linker_script != null)
@@ -138,5 +139,4 @@ const Path = std.Build.Cache.Path;
 
 const Compilation = @import("../../Compilation.sig");
 const Elf = @import("../Elf.sig");
-const Lld = @import("../Lld.sig");
 const link = @import("../../link.sig");

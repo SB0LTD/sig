@@ -6,25 +6,25 @@ const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
 const Dwarf2 = link.File.Dwarf2;
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 
 const Mir = @This();
 
 code: []const u8,
 refs: []const Ref,
-/// In the order of the code.
-steps: []const Step = &.{},
+/// Both in the order of the code.
+lines: []const debug_lines.Line = &.{},
+ways: []const Way = &.{},
 /// Null for a function without one.
 frame: ?Frame = null,
 /// For debuggers.
 vars: debug_vars.Vars = .{},
 
-/// What debuggers and unwinders are told about a place in the code.
-pub const Step = struct {
+/// What unwinders are told about a place in the code.
+pub const Way = struct {
     at: u32,
-    what: union(enum) {
-        /// The code from here on comes from there. Lines are relative to the function's declaration.
-        source: struct { line: u32, column: u32 },
+    what: enum {
         /// The frame is gone; a return comes next.
         left,
         /// Behind a return: other code of the function, with its frame.
@@ -35,6 +35,8 @@ pub const Step = struct {
 pub const Frame = struct {
     /// By the numbers that instructions use, which are also those of DWARF.
     saved: u8,
+    /// The size of what is before the first push: a mark for indirect branches.
+    head: u8 = 0,
     /// The end of the prologue.
     body: u32,
 };
@@ -84,7 +86,8 @@ pub const Target = union(enum) {
 pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     free(gpa, mir.refs);
     gpa.free(mir.refs);
-    gpa.free(mir.steps);
+    gpa.free(mir.lines);
+    gpa.free(mir.ways);
     mir.vars.deinit(gpa);
     gpa.free(mir.code);
     mir.* = undefined;
@@ -117,10 +120,15 @@ pub fn emit(
         .dwarf2 => |d| {
             try mir.unwinding(&d.wip_func);
             try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
-            try mir.positions(d, func.lbrace_line, func.lbrace_column);
+            try debug_lines.describe(mir.lines, d, func_index, 1, mir.code.len, if (mir.frame) |f| f.body else 0);
+        },
+        .code_view => |view| {
+            if (mir.frame) |f| view.setPrologueEnd(f.body);
+            try mir.vars.describeCodeView(view);
+            try debug_lines.describeCodeView(mir.lines, view, 1);
         },
         // No linker for this processor asks for the older tables.
-        .dwarf, .code_view, .none => {},
+        .dwarf, .none => {},
     }
 }
 
@@ -131,45 +139,20 @@ fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
     // A naked function has a stack of its own making: callers end there.
     const frame = mir.frame orelse return d.genCfa(0, .{ .undefined = Dwarf2.x86.eip });
     // At the start the return address is on top of the stack. push ebp is one byte, mov ebp, esp two.
-    try d.genCfa(1, .{ .def_cfa_offset = 8 });
-    try d.genCfa(1, .{ .offset = .{ .reg = ebp, .off = -8 } });
-    try d.genCfa(3, .{ .def_cfa_register = ebp });
-    var at: u32 = 3;
+    try d.genCfa(frame.head + 1, .{ .def_cfa_offset = 8 });
+    try d.genCfa(frame.head + 1, .{ .offset = .{ .reg = ebp, .off = -8 } });
+    try d.genCfa(frame.head + 3, .{ .def_cfa_register = ebp });
+    var at: u32 = frame.head + 3;
     var off: i64 = -8;
     for (0..8) |g| if ((frame.saved >> @intCast(g)) & 1 != 0) {
         at += 1;
         off -= 4;
         try d.genCfa(at, .{ .offset = .{ .reg = @intCast(g), .off = off } });
     };
-    for (mir.steps) |s| switch (s.what) {
-        .source => {},
+    for (mir.ways) |s| switch (s.what) {
         .left => try d.genCfa(s.at, .{ .def_cfa = .{ .reg = esp, .off = 4 } }),
         .again => if (s.at < mir.code.len) try d.genCfa(s.at, .{ .def_cfa = .{ .reg = ebp, .off = 8 } }),
     };
-}
-
-/// The line table. It begins at the function's opening brace.
-fn positions(mir: *const Mir, d: *Dwarf2.WipFunc.Debug, first_line: u32, first_column: u32) link.Error!void {
-    var line = first_line;
-    var column = first_column;
-    var at: u32 = 0;
-    var body = mir.frame == null;
-    for (mir.steps) |s| {
-        const to = switch (s.what) {
-            .source => |x| x,
-            .left, .again => continue,
-        };
-        if (!body and s.at >= mir.frame.?.body) {
-            body = true;
-            try d.setPrologueEnd();
-        }
-        if (to.column != column) try d.setColumn(to.column);
-        try d.advanceLineAndPc(@as(i33, to.line) - line, s.at - at, false);
-        line = to.line;
-        column = to.column;
-        at = s.at;
-    }
-    try d.advanceLineAndPc(0, mir.code.len - at, true);
 }
 
 /// Writes the code and gives the linker its relocations.

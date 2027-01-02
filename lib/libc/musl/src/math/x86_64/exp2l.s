@@ -1,6 +1,7 @@
 .global expm1l
 .type expm1l,@function
 expm1l:
+	endbr64
 	fldt 8(%rsp)
 	fldl2e
 	fmulp
@@ -30,6 +31,7 @@ expm1l:
 .global exp2l
 .type exp2l,@function
 exp2l:
+	endbr64
 	fldt 8(%rsp)
 1:	fld %st(0)
 	sub $16,%rsp
@@ -81,3 +83,15 @@ exp2l:
 	fmulp
 	add $16,%rsp
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1
+	.long 0

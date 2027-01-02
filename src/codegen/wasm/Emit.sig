@@ -168,6 +168,11 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
         .dbg_line => {
+            const debug = &wasm.flush_buffer.debug;
+            if (debug.on) {
+                const x = mir.extraData(Mir.DbgLineColumn, datas[inst].payload).data;
+                try debug.lines.append(gpa, .{ .at = @intCast(code.items.len), .func = x.func, .line = x.line, .column = x.column });
+            }
             inst += 1;
             continue :loop tags[inst];
         },

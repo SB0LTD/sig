@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name expr_integer
 -Mroot=integer.sig
 #}

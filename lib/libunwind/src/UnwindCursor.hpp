@@ -1338,6 +1338,10 @@ private:
   }
 #endif
 
+#if defined(_LIBUNWIND_TARGET_M68K)
+  compact_unwind_encoding_t dwarfEncoding(Registers_m68k &) const { return 0; }
+#endif
+
 #endif // defined(_LIBUNWIND_SUPPORT_DWARF_UNWIND)
 
 #if defined(_LIBUNWIND_SUPPORT_SEH_UNWIND)

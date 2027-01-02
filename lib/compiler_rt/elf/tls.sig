@@ -289,7 +289,12 @@ fn setThreadPointer(addr: usize) void {
                 : [sel] "=r" (-> u16),
             );
             var user_desc: linux.user_desc = .{
-                .entry_number = if (gdt_sel == 0) @bitCast(@as(i32, -1)) else gdt_sel >> 3,
+                .entry_number = switch (gdt_sel >> 3) {
+                    // Linux has three of them, in two places: for 32 and for 64 bits.
+                    6...8, 12...14 => |entry| entry,
+                    // None yet. QEMU starts a program with the segment of all data here.
+                    else => @bitCast(@as(i32, -1)),
+                },
                 .base_addr = addr,
                 .limit = 0xfffff,
                 .flags = .{

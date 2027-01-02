@@ -502,7 +502,7 @@ pub fn glibcArchNameHeaders(arch: std.Target.Cpu.Arch) [:0]const u8 {
     return switch (arch) {
         .aarch64, .aarch64be => "aarch64",
         .arm, .armeb => "arm",
-        .loongarch64 => "loongarch",
+        .loongarch32, .loongarch64 => "loongarch",
         .mips,
         .mipsel,
         .mipsf32,

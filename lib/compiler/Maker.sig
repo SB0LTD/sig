@@ -3108,10 +3108,6 @@ fn makeSteps(
         }
     }
 
-    // This can re-arm steps so it must not be moved above the loop that inspects Step state.
-    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
-    defer cleanup_task.await(io);
-
     if (fuzz) |mode| blk: {
         switch (native_os) {
             // Current implementation depends on two things that need to be ported to Windows:
@@ -3243,6 +3239,11 @@ fn makeSteps(
         }
         w.writeByte('\n') catch {};
     }
+
+    // This can re-arm steps, so it comes behind everything that looks at their states: the counts, the
+    // fuzzer and the summary's tree.
+    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
+    defer cleanup_task.await(io);
 
     if (maker.watch or maker.web_server != null or maker.protocol_server != null) return;
 
@@ -4196,7 +4197,8 @@ pub fn resolveLazyPath(
         .source_path => |sp| try packagePath(maker, arena, sp.owner, sp.sub_path.slice(c)),
         .relative => |relative| try relativePath(maker, arena, relative, stepByIndex(maker, asking_step_index)),
         .generated => |gen| {
-            const base = generatedPath(maker, gen.index);
+            const base = generatedFile(maker, gen.index).toPath(maker.graph) orelse
+                return stepByIndex(maker, asking_step_index).fail(maker, "a file that it needs comes from a step that did not run before it", .{});
             var file_path = base;
             for (0..gen.flags.up) |_| {
                 file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse {

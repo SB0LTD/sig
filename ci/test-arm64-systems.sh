@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The language tests and test/arm64_systems.sig for ARM64 Linux, Windows and macOS, built without LLVM
-# and LLD, with the optimizer and without it.
+# The language tests and test/arm64_systems.sig for ARM64 Linux, Windows and macOS,
+# with the optimizer and without it, and test/standalone/mixed_modes, which has both in one program.
 #   test-arm64-systems.sh build SIG DEST   on any machine; tests of SYSTEM go to DEST/SYSTEM
 #   test-arm64-systems.sh run DIR          on an ARM64 machine of that system
 set -euo pipefail
@@ -20,7 +20,7 @@ if [[ "${1:-}" == run && $# == 2 ]]; then
     fi
     count=$((count + 1))
   done
-  [[ $count == 8 ]] || { echo "$count test programs instead of 8" >&2; exit 1; }
+  [[ $count == 10 ]] || { echo "$count test programs instead of 10" >&2; exit 1; }
   exit "$status"
 fi
 if [[ "${1:-}" != build || $# != 3 ]]; then
@@ -42,7 +42,26 @@ one() {
   [[ $test != behavior ]] || strip=(-fstrip)
   mkdir -p "$DEST/$system"
   SIG_OPTIMIZER="$optimizer" "$SIG" test "test/$test.sig" --test-no-exec -target "aarch64-$system" "-O$mode" \
-    -fno-llvm -fno-lld ${strip[@]+"${strip[@]}"} --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
+    ${strip[@]+"${strip[@]}"} --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
+    echo "$system $name does not compile:" >&2
+    rm -f "$file"
+    grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2
+    return 1
+  }
+  rm -rf "$cache"
+}
+# The main module and the one that `one` stands for in the first mode, `two` in the other.
+mixed() {
+  local system="$1" mode="$2" other="$3"
+  local name="mixed-$mode-$other" suffix=""
+  [[ $system != windows ]] || suffix=.exe
+  local file="$DEST/$system/$name.test$suffix" cache="$DEST/cache-$system-$name" from=test/standalone/mixed_modes
+  mkdir -p "$DEST/$system"
+  "$SIG" test --test-no-exec -target "aarch64-$system" --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" \
+    "-O$mode" --dep common --dep one --dep two "-Mroot=$from/main.sig" \
+    "-O$mode" "-Mcommon=$from/common.sig" \
+    "-O$mode" --dep common "-Mone=$from/one.sig" \
+    "-O$other" --dep common "-Mtwo=$from/two.sig" >"$cache.log" 2>&1 || {
     echo "$system $name does not compile:" >&2
     rm -f "$file"
     grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2
@@ -63,6 +82,10 @@ for system in linux windows macos; do
       jobs+=($!)
     done
   done
+done
+for system in linux windows macos; do
+  mixed "$system" Debug ReleaseFast || status=1
+  mixed "$system" ReleaseFast Debug || status=1
 done
 for job in "${jobs[@]}"; do wait "$job" || status=1; done
 exit "$status"

@@ -78,7 +78,7 @@ static const uint32_t big_endian = 0xff000000;
 // The number of 64 KiB pages that will be preallocated at startup for linear
 // memory in the generated code. This should be comfortably below 2 GiB in order
 // for 32-bit hosts to work reliably.
-static const uint32_t memory_pages = 22000;
+static const uint32_t memory_pages = 48000;
 
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {

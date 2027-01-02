@@ -321,6 +321,7 @@ pub fn update(
             const analysis_root_file = zcu.module_roots.get(analysis_root_mod).?.unwrap().?;
             try pt.ensureFilePopulated(analysis_root_file);
         }
+        try pt.prepareCoverage();
     }
 
     const tracy_trace = traceNamed(@src(), "sema_loop");
@@ -364,12 +365,11 @@ pub fn update(
 fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
     const zcu = pt.zcu;
     const comp = zcu.comp;
-    if (comp.bin_file == null or comp.config.use_llvm or comp.config.incremental or comp.config.any_error_tracing) return false;
+    if (comp.bin_file == null or comp.config.incremental or comp.config.any_error_tracing) return false;
     if (comp.time_report != null) return false;
     const mod = zcu.navFileScope(nav).mod.?;
-    switch (std.sig.compilerBackend(&mod.resolved_target.result, false)) {
-        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_x86, .stage2_arm, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64, .stage2_wasm => {},
-        .stage2_loongarch => if (mod.resolved_target.result.cpu.arch != .loongarch64) return false,
+    switch (std.sig.compilerBackend(&mod.resolved_target.result)) {
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_loongarch, .stage2_x86, .stage2_arm, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64, .stage2_wasm => {},
         else => return false,
     }
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off") or std.mem.eql(u8, x, "alone")) return false;
@@ -383,11 +383,20 @@ fn generateWaiting(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
     const io = comp.io;
     const in = if (zcu.inliner) |*x| x else return;
     if (zcu.failed_analysis.count() == 0 and zcu.transitive_failed_analysis.count() == 0) {
+        const lto = @import("../codegen/lto.sig");
+        if (comp.lto_parts) |*x| {
+            if (!x.sig_ready.isSet()) try lto.findExports(in, zcu);
+            try x.c_ready.wait(io);
+            try lto.take(in, pt, x.c);
+        }
+        defer if (comp.lto_parts) |*x| x.sig_ready.set(io);
+        try in.countCalls(zcu);
         var next: std.atomic.Value(usize) = .init(0);
         var group: Io.Group = .init;
         defer group.cancel(io);
         for (0..@min(32, in.waiting.items.len / 16 + 1)) |_| group.async(io, workerSummarize, .{ zcu, &next });
         try group.await(io);
+        if (comp.lto_parts) |*x| x.give(comp.gpa, io, try lto.give(in, zcu));
     }
     for (in.waiting.items) |*w| {
         const codegen_task = try zcu.codegen_task_pool.start(zcu, w.func, &w.air, true);
@@ -2388,7 +2397,7 @@ fn analyzeFuncBody(
 
     const comp = zcu.comp;
 
-    if (comp.bin_file != null or zcu.llvm_object != null or log_air: {
+    if (comp.bin_file != null or log_air: {
         break :log_air debugLogScopeEnabled("illegal-air") or debugLogScopeEnabled("legal-air") or debugLogScopeEnabled("air");
     }) {
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
@@ -3764,12 +3773,7 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
-            else => |e| return e,
-            error.AlreadyReported => {},
-        };
-    } else if (zcu.comp.bin_file) |lf| {
+    if (zcu.comp.bin_file) |lf| {
         lf.updateExports(pt, alive_exports.items) catch |err| switch (err) {
             else => |e| return e,
             error.AlreadyReported => {},
@@ -3974,6 +3978,79 @@ pub fn populateFuzzPoints(pt: Zcu.PerThread) Allocator.Error!void {
     ip.resolveNav(io, nav_index, resolved);
     // The linker thread is not running, as for `populateTestFunctions`.
     @import("../link.sig").linkTestFunctionsNav(pt, nav_index);
+}
+
+/// Has the arrays of codegen/coverage.sig made before any code refers to them.
+fn prepareCoverage(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
+    const zcu = pt.zcu;
+    // That of lib/std/start.sig, which always is there.
+    const options = zcu.std_mod.getBuiltinOptions(zcu.comp.config);
+    if (!options.coverage_counters and !options.coverage_guards) return;
+    const builtin_mod = zcu.builtin_modules.get(options.hash()) orelse return;
+    const file = (zcu.module_roots.get(builtin_mod) orelse return).unwrap() orelse return;
+    try pt.ensureFilePopulated(file);
+    const state = &zcu.coverage;
+    if (options.coverage_counters) {
+        state.counters = try pt.coverageArray(file, "coverage_counters");
+        state.points = try pt.coverageArray(file, "coverage_points");
+    }
+    if (options.coverage_guards) {
+        state.guards = try pt.coverageArray(file, "coverage_guards");
+        state.guard_count = try pt.coverageArray(file, "coverage_guard_count");
+    }
+}
+fn coverageArray(pt: Zcu.PerThread, builtin_file: Zcu.File.Index, name: []const u8) (Allocator.Error || Io.Cancelable)!?InternPool.Nav.Index {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const root_type = zcu.fileRootType(builtin_file);
+    if (root_type == .none) return null;
+    const namespace = Type.fromInterned(root_type).getNamespace(zcu).unwrap().?;
+    const nav = zcu.namespacePtr(namespace).pub_decls.getKeyAdapted(
+        try zcu.intern_pool.getOrPutString(comp.gpa, comp.io, pt.tid, name, .no_embedded_nulls),
+        Zcu.Namespace.NameAdapter{ .zcu = zcu },
+    ).?;
+    pt.ensureNavValUpToDate(nav, null) catch |err| switch (err) {
+        error.AnalysisFail => return null, // it is an error of the program already
+        error.OutOfMemory, error.Canceled => |e| return e,
+    };
+    return nav;
+}
+
+/// Gives those arrays the length that the machine code needs, now that all of it has been written.
+pub fn populateCoverage(pt: Zcu.PerThread) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.comp.gpa;
+    const state = &zcu.coverage;
+    const guards = @min(state.used.load(.monotonic), @import("../codegen/coverage.sig").max_guards);
+    if (guards != 0) if (state.guards) |nav| if (state.guard_count) |count| {
+        const ty = try pt.arrayType(.{ .len = guards, .child = .u32_type, .sentinel = .none });
+        pt.replaceNav(nav, ty, try pt.aggregateSplatValue(ty, try pt.intValue(Type.u32, 0)));
+        pt.replaceNav(count, Type.usize, try pt.intValue(Type.usize, guards));
+    };
+    const points = zcu.fuzz_points.items;
+    if (points.len != 0) if (state.counters) |counters| if (state.points) |nav| {
+        const counters_ty = try pt.arrayType(.{ .len = points.len, .child = .u8_type, .sentinel = .none });
+        pt.replaceNav(counters, counters_ty, try pt.aggregateSplatValue(counters_ty, try pt.intValue(Type.u8, 0)));
+        const point_ty = Type.fromInterned(zcu.intern_pool.getNav(nav).resolved.?.type).childType(zcu);
+        const values = try gpa.alloc(InternPool.Index, points.len);
+        defer gpa.free(values);
+        for (values, points) |*value, point| value.* = try pt.intern(.{ .ptr = .{
+            .ty = point_ty.toIntern(),
+            .base_addr = .{ .nav = point.function },
+            .byte_offset = point.offset,
+        } });
+        const ty = try pt.arrayType(.{ .len = values.len, .child = point_ty.toIntern(), .sentinel = .none });
+        pt.replaceNav(nav, ty, try pt.aggregateValue(ty, values));
+    };
+}
+/// Another type and value for a variable, when the linker thread is not running.
+fn replaceNav(pt: Zcu.PerThread, nav: InternPool.Nav.Index, ty: Type, value: Value) void {
+    const ip = &pt.zcu.intern_pool;
+    var resolved = ip.getNav(nav).resolved.?;
+    resolved.type = ty.toIntern();
+    resolved.value = value.toIntern();
+    ip.resolveNav(pt.zcu.comp.io, nav, resolved);
+    @import("../link.sig").linkTestFunctionsNav(pt, nav);
 }
 
 /// Stores an error in `pt.zcu.failed_files` for this file, and sets the file
@@ -4615,13 +4692,6 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
             error.OutOfMemory => comp.setAllocFailure(),
             error.AlreadyReported => {},
             error.NoLinkFile => assert(comp.bin_file == null),
-            error.BackendDoesNotProduceMir => switch (std.sig.compilerBackend(
-                &zcu.root_mod.resolved_target.result,
-                comp.config.use_llvm,
-            )) {
-                else => unreachable, // assertion failure
-                .stage2_llvm => {},
-            },
             error.Canceled => |e| return e,
         }
         return error.AlreadyReported;
@@ -4632,7 +4702,6 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     Canceled,
     AlreadyReported,
     NoLinkFile,
-    BackendDoesNotProduceMir,
 }!codegen.AnyMir {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -4691,15 +4760,6 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
             error.OutOfMemory => |e| return e,
             else => return zcu.codegenFail(nav, "invalid liveness: {t}", .{err}),
         };
-    }
-
-    // The LLVM backend is special, because we only need to do codegen. There is no equivalent to the
-    // "emit" step because LLVM does not support incremental linking. Our linker (LLD or self-hosted)
-    // will just see the ZCU object file which LLVM ultimately emits.
-    if (zcu.llvm_object) |llvm_object| {
-        assert(zcu.pending_codegen_jobs.load(.monotonic) == 2); // only one codegen at a time (but the value is 2 because 1 is the base)
-        try llvm_object.updateFunc(pt, func_index, air, &liveness);
-        return error.BackendDoesNotProduceMir;
     }
 
     const lf = comp.bin_file orelse return error.NoLinkFile;

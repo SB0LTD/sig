@@ -56,9 +56,6 @@ ALLOW_PATTERNS=(
   # existing tooling and muscle-memory keep working.
   'ZIG_DEBUG_CMD'
   'ZIG_IS_DETECTING_LIBC_PATHS'
-  # The CMake version shim still uses ZIG_VERSION_* keys (build.sig is the
-  # release authority; this is only the compat-version source).
-  'ZIG_VERSION_(MAJOR|MINOR|PATCH)'
   # DWARF language constant registered upstream under the Zig name; the
   # sovereign LANG enum keeps `Sig` but comments/DW references may mention Zig.
   'DW_LANG_Zig'

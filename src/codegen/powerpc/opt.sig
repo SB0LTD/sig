@@ -1,4 +1,4 @@
-//! PowerPC without LLVM, in every mode of optimization: 64 bits with the ELFv2 convention and 32 bits
+//! PowerPC, in every mode of optimization: 64 bits with the ELFv2 convention and 32 bits
 //! with that of System V, either order of bytes. The machine code comes from zpm's optimizer
 //! (`sig_opt`); this file says where its addresses go. The translation to the optimizer's form is
 //! ../opt.sig; zpm's assembler reads inline assembly.
@@ -12,6 +12,8 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -19,6 +21,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 const link = @import("../../link.sig");
@@ -47,6 +50,7 @@ const fp = 31;
 /// Keeps the address of the error return trace between functions.
 const kept = 30;
 
+const isElfv1 = @import("../../target.sig").isElfv1;
 fn is64(target: *const std.Target) bool {
     return target.ptrBitWidth() == 64;
 }
@@ -60,6 +64,7 @@ fn configOf(target: *const std.Target) ppc.Config {
     const v207 = cpu.has(.powerpc, .isa_v207_instructions);
     return .{
         .ppc32 = !is64(target),
+        .elfv1 = isElfv1(target),
         .f = float,
         .fsqrt = float and cpu.has(.powerpc, .fsqrt),
         .fprnd = float and cpu.has(.powerpc, .fprnd),
@@ -98,8 +103,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             // Without the instruction it is a few more.
             .popcnt = true,
         },
-        .arch = .{ .ppc = .{ .long = long, .float = conf.f } },
-        .registers = &registers,
+        .arch = .{ .ppc = .{ .long = long, .float = conf.f, .elfv1 = conf.elfv1 } },
+        .registers = if (conf.f) &registers else &soft_registers,
         .va_list = if (long) .{ .kind = .pointer } else .{ .kind = .powerpc, .max_align = 8 },
         // As zpm wants it. A jump cannot give the caller its table of contents back: only where
         // there is no other one.
@@ -112,9 +117,7 @@ fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
     if (target.ofmt != .elf) return "this object format";
     if (is64(target)) {
-        if (!hasFloats(target)) return "software floating point with 64 bits";
-        const c = target.cCallingConvention() orelse return "this system";
-        if (c != .powerpc64_elf_v2) return "the ELFv1 ABI (function descriptors)";
+        if (target.cCallingConvention() == null) return "this system";
     }
     return switch (mod.code_model) {
         .default, .small, .medium => null,
@@ -127,13 +130,13 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "PowerPC: the linker {t} is not supported", .{lf.tag});
+    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "PowerPC: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: not supported: {s}", .{front.why});
+    return zcu.codegenFail(func.owner_nav, "PowerPC: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -155,6 +158,9 @@ pub const Abi = struct {
     long: bool,
     /// Floats have registers.
     float: bool,
+    /// The first ABI for 64 bits: a function gives back a struct in memory, and one of several floats goes in
+    /// general registers.
+    elfv1: bool = false,
 
     const State = struct {
         /// Of the general registers. In ELFv2's convention all words of the arguments count, those
@@ -162,6 +168,8 @@ pub const Abi = struct {
         gp: u32 = 0,
         fp: u8 = 0,
         stack: u32 = 0,
+        /// Vector registers that arguments are in.
+        vr: u32 = 0,
     };
     fn word(x: Abi) u32 {
         return if (x.long) 8 else 4;
@@ -176,13 +184,16 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (try x.inMemory(b, ret, c)) {
+            const back = if (c and vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, x.cAbi()) else null;
+            if (back) |r| {
+                out.ret = .{ .value = r };
+            } else if ((c and vector_calls.isVector(b, ret)) or try x.inMemory(b, ret, c)) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0), .out = if (c) ir.Loc.gp(a0) else none } };
                 s.gp = 1;
             } else {
                 var r: State = .{};
                 out.ret = .{ .value = try x.place(b, ret, &r, c, true) };
-                if (out.ret.value.pieces.n > 2) return no("a function of the C convention that returns more than two floats");
+                if (out.ret.value.pieces.n > ir.Call.max_results) return no("a function of the C convention that returns more than eight floats");
             }
         }
         const types = info.param_types.get(&zcu.intern_pool);
@@ -192,7 +203,7 @@ pub const Abi = struct {
         }
         if (info.is_var_args and x.long) out.va = .{
             // Behind the header of the caller's frame, which has room for the registers as well.
-            .stack = 32,
+            .stack = if (x.elfv1) 48 else 32,
             .named = 8 * s.gp,
             .gp = .{ .regs = &.{ 3, 4, 5, 6, 7, 8, 9, 10 }, .used = @min(s.gp, words) },
             .home = .stack,
@@ -226,7 +237,9 @@ pub const Abi = struct {
         if (!c) return size > 2 * x.word();
         if (!x.long) return isAggregate(b, ty) or size > 8;
         if (isAggregate(b, ty)) {
+            if (x.elfv1) return true;
             var h: Same = .{};
+            if (!x.float) return size > 16;
             // Up to eight equal floats come back in as many registers.
             if (h.of(b, ty, 0) and h.n != 0 and h.n <= 8) return false;
         }
@@ -236,8 +249,24 @@ pub const Abi = struct {
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, c: bool, named: bool) Error!front.Passed {
         if (!c) return x.own(b, ty, s);
         const zcu = b.cg.pt.zcu;
-        if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+        if (ty.zigTypeTag(zcu) == .vector) {
+            var t = vector_calls.start(b, x.cAbi(), false);
+            t.gp = s.gp;
+            t.sse = s.fp;
+            t.vr = s.vr;
+            t.stack = s.stack;
+            const v = try vector_calls.argument(b, ty, &t, named);
+            s.gp = t.gp;
+            s.fp = @intCast(t.sse);
+            s.vr = t.vr;
+            s.stack = t.stack;
+            return v;
+        }
         return if (x.long) x.elfv2(b, ty, s, named) else x.sysv(b, ty, s);
+    }
+
+    fn cAbi(x: Abi) vector_calls.cabi.Abi {
+        return if (!x.long) .ppc32 else if (x.elfv1) .elfv1 else .elfv2;
     }
 
     /// The compiler's own convention.
@@ -301,12 +330,12 @@ pub const Abi = struct {
     fn elfv2(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool) Error!front.Passed {
         const size = b.tySize(ty);
         const float = ty.isRuntimeFloat();
-        // Of a float's bits nothing is extended.
-        var r: front.Passed = .{ .extend = !float };
+        // Of a float's bits nothing is extended, unless it travels as a number does.
+        var r: front.Passed = .{ .extend = !float or !x.float };
         // An integer of 128 bits may begin at any word.
         if (isAggregate(b, ty) and b.tyAlign(ty).compare(.gte, .@"16")) s.gp = std.mem.alignForward(u32, s.gp, 2);
         var h: Same = .{};
-        if (named and h.of(b, ty, 0) and h.n != 0 and h.n <= 8) {
+        if (named and x.float and h.of(b, ty, 0) and h.n != 0 and h.n <= @as(u32, if (x.elfv1) 1 else 8)) {
             if (s.fp + h.n <= 13) {
                 for (0..h.n) |k| {
                     s.fp += 1;
@@ -429,7 +458,7 @@ pub const Abi = struct {
 /// Only memcpy, memmove and memset: words, and nothing comes back but an address.
 pub fn library(target: *const std.Target, locs: []u32) front.Library {
     for (locs, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
-    return .{ .cc = if (is64(target)) .powerpc64_elf_v2 else .powerpc_sysv, .first = a0, .second = a0 + 1, .stack = 0 };
+    return .{ .cc = if (isElfv1(target)) .powerpc64_elf else if (is64(target)) .powerpc64_elf_v2 else .powerpc_sysv, .first = a0, .second = a0 + 1, .stack = 0 };
 }
 /// Where a function that names enum values takes the value, always of 64 bits, and gives back the
 /// slice.
@@ -482,6 +511,11 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
     };
 }
 
+const soft_registers: front.AsmRegisters = without: {
+    var r = registers;
+    r.sse = &.{};
+    break :without r;
+};
 const registers: front.AsmRegisters = .{
     .find = &find,
     // Never r0, which is no register in an address.
@@ -528,7 +562,7 @@ const Job = struct {
         const halves: ir.Halves = if (long) .{} else try halvesOf(&b, cx.arch.ppc);
         if (!long) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
         if (!long) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);
@@ -554,6 +588,10 @@ const Job = struct {
             more.* = how.isTable();
             m.* = if (long and leaves(cx, x)) 8 else 4;
             switch (x) {
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, syms, if (naked) j.func.owner_nav else null);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -563,6 +601,7 @@ const Job = struct {
         }
 
         front.why = "PowerPC";
+        const conf0 = configOf(cx.target);
         // Its instructions and the constants, addresses and copies between them.
         const room = @as(usize, insts) * 4 + 1000;
         const list = try gpa.alloc(M, room);
@@ -590,21 +629,23 @@ const Job = struct {
             .behind = behind,
             .unwind = unwind,
         };
-        const toc = long and !naked;
+        // In the first ABI who calls it has put the table there.
+        const toc = long and !naked and !conf0.elfv1;
         if (toc) {
             // `finish` says how far the table is.
             try sink.inst(.{ .op = .addis, .d = as.toc, .a = t1 });
             try sink.inst(.{ .op = .addi, .d = as.toc, .a = as.toc });
         }
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .nop });
-        var conf = configOf(cx.target);
+        var conf = conf0;
         conf.frame = !naked and !cx.mod.omit_frame_pointer;
         conf.naked = naked;
+        conf.probe = cx.mod.stack_check;
         try ppc.generate(&f, &s, conf, &sink);
         front.why = "a far jump, or a place far behind a symbol";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, f.places, &sink, syms, texts, naked, toc);
+        j.out.* = try finish(cx, &f, &sink, syms, texts, naked, toc);
         j.out.vars = vars;
     }
 };
@@ -824,6 +865,8 @@ fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
             if (ip.getNav(nav).getExtern(ip) == null and !(config.pic and config.output_mode != .Exe)) return .thread;
             return if (long) .thread_toc else if (config.pic) .thread_relative else .thread_absolute;
         },
+        // A variable of C's library may be in another file.
+        .name => true,
         else => false,
     };
     if (long) return if (far) .table else .toc;
@@ -953,7 +996,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
@@ -966,7 +1009,7 @@ fn isThread(kind: u32, long: bool) bool {
     };
 }
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool, toc: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *ppc.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool, toc: bool) Error!Mir {
     const gpa = cx.gpa;
     const long = is64(cx.target);
     // As much as it can be: an opposite branch over a long jump is the most.
@@ -1002,7 +1045,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
     for (refs[0..p.nr]) |*r| {
         const sym = syms[r.m.aux];
         if (r.m.op == .sym) {
-            try o.address(r, reach(cx, sym), dataOf(sym) orelse return no("address of a library function"));
+            const to = switch (sym) {
+                .name => |x| try o.name(x, false, false),
+                else => dataOf(sym) orelse return no("address of something without one"),
+            };
+            try o.address(r, reach(cx, sym), to);
             continue;
         }
         const last = r.m.op == .tail;
@@ -1025,20 +1072,21 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
                     },
                 }, x.off);
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..text.len], text);
+            },
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
+            .vector => |x| o.word(r.at, x.word()),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(ppc.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -1048,7 +1096,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .toc = toc, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .toc = toc, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
@@ -1057,11 +1105,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *ppc.Code, syms: []
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer, debug_output: link.File.DebugInfoOutput) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "PowerPC without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "PowerPC without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "PowerPC: the linker {t} is not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "PowerPC: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "PowerPC without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "PowerPC: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.put(lf, pt, atom_index, w);

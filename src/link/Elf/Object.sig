@@ -23,6 +23,7 @@ const File = @import("file.sig").File;
 const Merge = @import("Merge.sig");
 const Symbol = @import("Symbol.sig");
 const Alignment = Atom.Alignment;
+const property = @import("property.sig");
 const riscv = @import("../riscv.sig");
 const riscv64 = @import("riscv64.sig");
 const arm = @import("arm.sig");
@@ -35,6 +36,8 @@ archive: ?InArchive = null,
 path: Path,
 file_handle: File.HandleIndex,
 index: File.Index,
+/// The output is an object again: another linker leaves out what has SHF_EXCLUDE.
+keep_excluded: bool = false,
 
 header: ?elf.Elf64.Ehdr = null,
 shdrs: std.ArrayList(elf.Elf64.Shdr) = .empty,
@@ -62,6 +65,9 @@ input_merge_sections_indexes: std.ArrayList(Merge.InputSection.Index) = .empty,
 fdes: std.ArrayList(Fde) = .empty,
 cies: std.ArrayList(Cie) = .empty,
 eh_frame_data: std.ArrayList(u8) = .empty,
+
+/// See `property`.
+promises: u32 = 0,
 
 alive: bool = true,
 dirty: bool = true,
@@ -356,6 +362,7 @@ fn initAtoms(
 
     for (shdrs, 0..) |shdr, i| {
         if (shdr.flags.shf.PROC.X86_64.EXCLUDE and
+            !self.keep_excluded and
             !shdr.flags.shf.ALLOC and
             shdr.type != elf.SHT.LLVM_ADDRSIG) continue;
 
@@ -414,6 +421,13 @@ fn initAtoms(
 
             else => {
                 const shndx: u32 = @intCast(i);
+                if (shdr.type == .NOTE and mem.eql(u8, self.getString(shdr.name), property.name)) {
+                    const data = try self.preadShdrContentsAlloc(gpa, io, handle, shndx);
+                    defer gpa.free(data);
+                    self.promises |= property.read(target, data) catch
+                        return diags.failParse(path, "corrupt section " ++ property.name, .{});
+                    continue;
+                }
                 if (self.skipShdr(shndx, debug_fmt_strip)) continue;
                 const size, const alignment = if (shdr.flags.shf.COMPRESSED) blk: {
                     const data = try self.preadShdrContentsAlloc(gpa, io, handle, shndx);
@@ -479,9 +493,6 @@ fn skipShdr(self: *Object, index: u32, debug_fmt_strip: bool) bool {
         if (mem.eql(u8, name, ".note.GNU-stack")) break :blk true;
         // The linker makes its own build ID.
         if (mem.eql(u8, name, ".note.gnu.build-id")) break :blk true;
-        // Promises about the whole program (such as `endbr64` at every branch target): the output may
-        // carry one only if every input does. Dropping it keeps those features off.
-        if (mem.eql(u8, name, ".note.gnu.property")) break :blk true;
         if (mem.startsWith(u8, name, ".llvm_addrsig")) break :blk true;
         if (mem.startsWith(u8, name, ".riscv.attributes")) break :blk true; // TODO: riscv attributes
         if (debug_fmt_strip and !shdr.flags.shf.ALLOC and

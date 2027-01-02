@@ -185,8 +185,8 @@ public:
     memcpy(&val, (void *)addr, sizeof(val));
     return val;
   }
-  double           getDouble(pint_t addr) {
-    double val;
+  saved_float_t    getDouble(pint_t addr) {
+    saved_float_t val;
     memcpy(&val, (void *)addr, sizeof(val));
     return val;
   }

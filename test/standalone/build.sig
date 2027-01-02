@@ -37,7 +37,6 @@ pub fn build(b: *std.Build) void {
         "../../tools/dump-cov.sig",
         "../../tools/fetch_them_macos_headers.sig",
         "../../tools/gen_macos_headers_c.sig",
-        "../../tools/gen_outline_atomics.sig",
         "../../tools/gen_parser_oracle.sig",
         "../../tools/gen_spirv_spec.sig",
         "../../tools/gen_stubs.sig",
@@ -64,7 +63,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(tool_src_path),
                 .target = tools_target,
             }),
-            .zig_lib_dir = b.path("../../lib"),
+            .sig_lib_dir = b.path("../../lib"),
         });
         if (std.mem.endsWith(u8, tool_src_path, "check_mingw.sig")) {
             const mingw_preprocessor_mod = b.createModule(.{
@@ -93,7 +92,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(tool_src_path),
                 .target = tools_target,
             }),
-            .zig_lib_dir = b.path("../../lib"),
+            .sig_lib_dir = b.path("../../lib"),
         });
         const run = b.addRunArtifact(tool);
         tools_tests_step.dependOn(&run.step);

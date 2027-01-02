@@ -12,10 +12,18 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
     !builtin.cpu.arch.isMips() and !builtin.cpu.arch.isPowerpc32() and builtin.cpu.arch != .riscv32 and
-    builtin.cpu.arch != .hexagon and
+    builtin.cpu.arch != .loongarch32 and
+    builtin.cpu.arch != .hexagon and builtin.cpu.arch != .m68k and builtin.cpu.arch != .sparc and
     builtin.cpu.arch != .s390x;
 
 const have_f128 = builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
+/// Vectors of bool as arguments and results are Clang's own. Only these processors and systems have a rule
+/// for them that is known; cfuncs.c names the same ones.
+const have_bool_vectors = switch (builtin.cpu.arch) {
+    .aarch64, .arm, .armeb, .thumb, .thumbeb, .riscv32, .riscv64, .powerpc, .s390x => true,
+    .x86, .x86_64 => builtin.os.tag != .windows,
+    else => false,
+};
 const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc;
 
 export fn zig_panic() noreturn {
@@ -484,11 +492,7 @@ test "long double" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_2_bool() @Vector(2, bool) {
@@ -510,14 +514,9 @@ extern fn c_vector_2_bool(@Vector(2, bool)) void;
 extern fn c_test_vector_2_bool() void;
 
 test "@Vector(2, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_2_bool();
     try expect(vec[0] == true);
@@ -532,11 +531,7 @@ test "@Vector(2, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_4_bool() @Vector(4, bool) {
@@ -562,14 +557,9 @@ extern fn c_vector_4_bool(@Vector(4, bool)) void;
 extern fn c_test_vector_4_bool() void;
 
 test "@Vector(4, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_4_bool();
     try expect(vec[0] == true);
@@ -588,11 +578,7 @@ test "@Vector(4, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_8_bool() @Vector(8, bool) {
@@ -626,14 +612,9 @@ extern fn c_vector_8_bool(@Vector(8, bool)) void;
 extern fn c_test_vector_8_bool() void;
 
 test "@Vector(8, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_8_bool();
     try expect(vec[0] == false);
@@ -660,11 +641,7 @@ test "@Vector(8, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_16_bool() @Vector(16, bool) {
@@ -714,14 +691,9 @@ extern fn c_vector_16_bool(@Vector(16, bool)) void;
 extern fn c_test_vector_16_bool() void;
 
 test "@Vector(16, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_16_bool();
     try expect(vec[0] == true);
@@ -764,11 +736,7 @@ test "@Vector(16, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_32_bool() @Vector(32, bool) {
@@ -850,14 +818,9 @@ extern fn c_vector_32_bool(@Vector(32, bool)) void;
 extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_32_bool();
     try expect(vec[0] == true);
@@ -932,11 +895,7 @@ test "@Vector(32, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_64_bool() @Vector(64, bool) {
@@ -1082,12 +1041,9 @@ extern fn c_vector_64_bool(@Vector(64, bool)) void;
 extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const vec = c_ret_vector_64_bool();
     try expect(vec[0] == false);
@@ -1226,11 +1182,7 @@ test "@Vector(64, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_128_bool() @Vector(128, bool) {
@@ -1504,12 +1456,9 @@ extern fn c_vector_128_bool(@Vector(128, bool)) void;
 extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_128_bool();
     try expect(vec[0] == false);
@@ -1776,11 +1725,7 @@ test "@Vector(128, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_256_bool() @Vector(256, bool) {
@@ -2310,12 +2255,9 @@ extern fn c_vector_256_bool(@Vector(256, bool)) void;
 extern fn c_test_vector_256_bool() void;
 
 test "@Vector(256, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_256_bool();
     try expect(vec[0] == true);
@@ -2838,11 +2780,7 @@ test "@Vector(256, bool)" {
 comptime {
     skip: {
         if (builtin.sig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMips()) break :skip;
-        if (builtin.cpu.arch.isPowerpc64()) break :skip;
-        if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
+        if (!have_bool_vectors) break :skip;
 
         _ = struct {
             export fn zig_ret_vector_512_bool() @Vector(512, bool) {
@@ -3884,12 +3822,9 @@ extern fn c_vector_512_bool(@Vector(512, bool)) void;
 extern fn c_test_vector_512_bool() void;
 
 test "@Vector(512, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_512_bool();
     try expect(vec[0] == false);
@@ -4934,9 +4869,6 @@ extern fn c_vector_1_u8(@Vector(1, u8), usize) void;
 extern fn c_test_vector_1_u8() void;
 
 test "@Vector(1, u8)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
 
     const v = c_ret_vector_1_u8();
     try expect(v[0] == 3);
@@ -4958,11 +4890,6 @@ extern fn c_vector_2_u8(@Vector(2, u8), usize) void;
 extern fn c_test_vector_2_u8() void;
 
 test "@Vector(2, u8)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_2_u8();
@@ -4987,11 +4914,6 @@ extern fn c_vector_3_u8(@Vector(3, u8), usize) void;
 extern fn c_test_vector_3_u8() void;
 
 test "@Vector(3, u8)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_u8();
     try expect(v[0] == 19);
@@ -5029,11 +4951,6 @@ extern fn c_vector_4_u8_vector_4_u8(@Vector(4, u8), @Vector(4, u8), usize) void;
 extern fn c_test_vector_4_u8() void;
 
 test "@Vector(4, u8)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_4_u8();
@@ -5064,10 +4981,6 @@ extern fn c_vector_6_u8(@Vector(6, u8), usize) void;
 extern fn c_test_vector_6_u8() void;
 
 test "@Vector(6, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_u8();
     try expect(v[0] == 53);
@@ -5100,9 +5013,6 @@ extern fn c_vector_8_u8(@Vector(8, u8), usize) void;
 extern fn c_test_vector_8_u8() void;
 
 test "@Vector(8, u8)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_8_u8();
@@ -5142,9 +5052,6 @@ extern fn c_vector_12_u8(@Vector(12, u8), usize) void;
 extern fn c_test_vector_12_u8() void;
 
 test "@Vector(12, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_u8();
     try expect(v[0] == 21);
@@ -5191,7 +5098,6 @@ extern fn c_vector_16_u8(@Vector(16, u8), usize) void;
 extern fn c_test_vector_16_u8() void;
 
 test "@Vector(16, u8)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_16_u8();
     try expect(v[0] == 77);
@@ -5253,10 +5159,6 @@ extern fn c_vector_24_u8(@Vector(24, u8), usize) void;
 extern fn c_test_vector_24_u8() void;
 
 test "@Vector(24, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_u8();
     try expect(v[0] == 57);
@@ -5337,9 +5239,6 @@ extern fn c_vector_32_u8(@Vector(32, u8), usize) void;
 extern fn c_test_vector_32_u8() void;
 
 test "@Vector(32, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_u8();
     try expect(v[0] == 69);
@@ -5445,10 +5344,6 @@ extern fn c_vector_48_u8(@Vector(48, u8), usize) void;
 extern fn c_test_vector_48_u8() void;
 
 test "@Vector(48, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_u8();
     try expect(v[0] == 29);
@@ -5588,9 +5483,6 @@ extern fn c_vector_64_u8(@Vector(64, u8), usize) void;
 extern fn c_test_vector_64_u8() void;
 
 test "@Vector(64, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_u8();
     try expect(v[0] == 53);
@@ -5781,10 +5673,6 @@ extern fn c_vector_96_u8(@Vector(96, u8), usize) void;
 extern fn c_test_vector_96_u8() void;
 
 test "@Vector(96, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_96_u8();
     try expect(v[0] == 82);
@@ -6043,10 +5931,6 @@ extern fn c_vector_128_u8(@Vector(128, u8), usize) void;
 extern fn c_test_vector_128_u8() void;
 
 test "@Vector(128, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_128_u8();
     try expect(v[0] == 30);
@@ -6407,10 +6291,6 @@ extern fn c_vector_192_u8(@Vector(192, u8), usize) void;
 extern fn c_test_vector_192_u8() void;
 
 test "@Vector(192, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_192_u8();
     try expect(v[0] == 70);
@@ -6907,10 +6787,6 @@ extern fn c_vector_256_u8(@Vector(256, u8), usize) void;
 extern fn c_test_vector_256_u8() void;
 
 test "@Vector(256, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_256_u8();
     try expect(v[0] == 66);
@@ -7611,10 +7487,6 @@ extern fn c_vector_384_u8(@Vector(384, u8), usize) void;
 extern fn c_test_vector_384_u8() void;
 
 test "@Vector(384, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_384_u8();
     try expect(v[0] == 46);
@@ -8587,10 +8459,6 @@ extern fn c_vector_512_u8(@Vector(512, u8), usize) void;
 extern fn c_test_vector_512_u8() void;
 
 test "@Vector(512, u8)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_512_u8();
     try expect(v[0] == 38);
@@ -9155,9 +9023,6 @@ extern fn c_vector_1_u16(@Vector(1, u16), usize) void;
 extern fn c_test_vector_1_u16() void;
 
 test "@Vector(1, u16)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
 
     const v = c_ret_vector_1_u16();
     try expect(v[0] == 3);
@@ -9179,11 +9044,6 @@ extern fn c_vector_2_u16(@Vector(2, u16), usize) void;
 extern fn c_test_vector_2_u16() void;
 
 test "@Vector(2, u16)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_2_u16();
@@ -9208,10 +9068,6 @@ extern fn c_vector_3_u16(@Vector(3, u16), usize) void;
 extern fn c_test_vector_3_u16() void;
 
 test "@Vector(3, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_u16();
     try expect(v[0] == 19);
@@ -9249,9 +9105,6 @@ extern fn c_vector_4_u16_vector_4_u16(@Vector(4, u16), @Vector(4, u16), usize) v
 extern fn c_test_vector_4_u16() void;
 
 test "@Vector(4, u16)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_4_u16();
@@ -9282,9 +9135,6 @@ extern fn c_vector_6_u16(@Vector(6, u16), usize) void;
 extern fn c_test_vector_6_u16() void;
 
 test "@Vector(6, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_u16();
     try expect(v[0] == 53);
@@ -9317,7 +9167,6 @@ extern fn c_vector_8_u16(@Vector(8, u16), usize) void;
 extern fn c_test_vector_8_u16() void;
 
 test "@Vector(8, u16)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_8_u16();
     try expect(v[0] == 81);
@@ -9356,10 +9205,6 @@ extern fn c_vector_12_u16(@Vector(12, u16), usize) void;
 extern fn c_test_vector_12_u16() void;
 
 test "@Vector(12, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_u16();
     try expect(v[0] == 121);
@@ -9406,9 +9251,6 @@ extern fn c_vector_16_u16(@Vector(16, u16), usize) void;
 extern fn c_test_vector_16_u16() void;
 
 test "@Vector(16, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_16_u16();
     try expect(v[0] == 177);
@@ -9470,10 +9312,6 @@ extern fn c_vector_24_u16(@Vector(24, u16), usize) void;
 extern fn c_test_vector_24_u16() void;
 
 test "@Vector(24, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_u16();
     try expect(v[0] == 257);
@@ -9554,9 +9392,6 @@ extern fn c_vector_32_u16(@Vector(32, u16), usize) void;
 extern fn c_test_vector_32_u16() void;
 
 test "@Vector(32, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_u16();
     try expect(v[0] == 369);
@@ -9662,10 +9497,6 @@ extern fn c_vector_48_u16(@Vector(48, u16), usize) void;
 extern fn c_test_vector_48_u16() void;
 
 test "@Vector(48, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_u16();
     try expect(v[0] == 529);
@@ -9805,10 +9636,6 @@ extern fn c_vector_64_u16(@Vector(64, u16), usize) void;
 extern fn c_test_vector_64_u16() void;
 
 test "@Vector(64, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_u16();
     try expect(v[0] == 753);
@@ -9999,10 +9826,6 @@ extern fn c_vector_96_u16(@Vector(96, u16), usize) void;
 extern fn c_test_vector_96_u16() void;
 
 test "@Vector(96, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_96_u16();
     try expect(v[0] == 1082);
@@ -10261,10 +10084,6 @@ extern fn c_vector_128_u16(@Vector(128, u16), usize) void;
 extern fn c_test_vector_128_u16() void;
 
 test "@Vector(128, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_128_u16();
     try expect(v[0] == 1530);
@@ -10625,10 +10444,6 @@ extern fn c_vector_192_u16(@Vector(192, u16), usize) void;
 extern fn c_test_vector_192_u16() void;
 
 test "@Vector(192, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_192_u16();
     try expect(v[0] == 2170);
@@ -11125,10 +10940,6 @@ extern fn c_vector_256_u16(@Vector(256, u16), usize) void;
 extern fn c_test_vector_256_u16() void;
 
 test "@Vector(256, u16)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_256_u16();
     try expect(v[0] == 3066);
@@ -11421,8 +11232,6 @@ extern fn c_vector_1_u32(@Vector(1, u32), usize) void;
 extern fn c_test_vector_1_u32() void;
 
 test "@Vector(1, u32)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
 
     const v = c_ret_vector_1_u32();
     try expect(v[0] == 3);
@@ -11444,9 +11253,6 @@ extern fn c_vector_2_u32(@Vector(2, u32), usize) void;
 extern fn c_test_vector_2_u32() void;
 
 test "@Vector(2, u32)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_2_u32();
@@ -11471,9 +11277,6 @@ extern fn c_vector_3_u32(@Vector(3, u32), usize) void;
 extern fn c_test_vector_3_u32() void;
 
 test "@Vector(3, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_u32();
     try expect(v[0] == 19);
@@ -11511,7 +11314,6 @@ extern fn c_vector_4_u32_vector_4_u32(@Vector(4, u32), @Vector(4, u32), usize) v
 extern fn c_test_vector_4_u32() void;
 
 test "@Vector(4, u32)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_4_u32();
     try expect(v[0] == 41);
@@ -11541,10 +11343,6 @@ extern fn c_vector_6_u32(@Vector(6, u32), usize) void;
 extern fn c_test_vector_6_u32() void;
 
 test "@Vector(6, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_u32();
     try expect(v[0] == 53);
@@ -11577,9 +11375,6 @@ extern fn c_vector_8_u32(@Vector(8, u32), usize) void;
 extern fn c_test_vector_8_u32() void;
 
 test "@Vector(8, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_8_u32();
     try expect(v[0] == 81);
@@ -11618,10 +11413,6 @@ extern fn c_vector_12_u32(@Vector(12, u32), usize) void;
 extern fn c_test_vector_12_u32() void;
 
 test "@Vector(12, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_u32();
     try expect(v[0] == 121);
@@ -11668,9 +11459,6 @@ extern fn c_vector_16_u32(@Vector(16, u32), usize) void;
 extern fn c_test_vector_16_u32() void;
 
 test "@Vector(16, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_16_u32();
     try expect(v[0] == 177);
@@ -11732,10 +11520,6 @@ extern fn c_vector_24_u32(@Vector(24, u32), usize) void;
 extern fn c_test_vector_24_u32() void;
 
 test "@Vector(24, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_u32();
     try expect(v[0] == 257);
@@ -11816,10 +11600,6 @@ extern fn c_vector_32_u32(@Vector(32, u32), usize) void;
 extern fn c_test_vector_32_u32() void;
 
 test "@Vector(32, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_u32();
     try expect(v[0] == 369);
@@ -11925,10 +11705,6 @@ extern fn c_vector_48_u32(@Vector(48, u32), usize) void;
 extern fn c_test_vector_48_u32() void;
 
 test "@Vector(48, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_u32();
     try expect(v[0] == 529);
@@ -12068,10 +11844,6 @@ extern fn c_vector_64_u32(@Vector(64, u32), usize) void;
 extern fn c_test_vector_64_u32() void;
 
 test "@Vector(64, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_u32();
     try expect(v[0] == 753);
@@ -12262,10 +12034,6 @@ extern fn c_vector_96_u32(@Vector(96, u32), usize) void;
 extern fn c_test_vector_96_u32() void;
 
 test "@Vector(96, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_96_u32();
     try expect(v[0] == 1082);
@@ -12524,10 +12292,6 @@ extern fn c_vector_128_u32(@Vector(128, u32), usize) void;
 extern fn c_test_vector_128_u32() void;
 
 test "@Vector(128, u32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_128_u32();
     try expect(v[0] == 1530);
@@ -12704,7 +12468,6 @@ extern fn c_vector_2_u64(@Vector(2, u64), usize) void;
 extern fn c_test_vector_2_u64() void;
 
 test "@Vector(2, u64)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_2_u64();
     try expect(v[0] == 9);
@@ -12728,10 +12491,6 @@ extern fn c_vector_3_u64(@Vector(3, u64), usize) void;
 extern fn c_test_vector_3_u64() void;
 
 test "@Vector(3, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_u64();
     try expect(v[0] == 19);
@@ -12757,9 +12516,6 @@ extern fn c_vector_4_u64(@Vector(4, u64), usize) void;
 extern fn c_test_vector_4_u64() void;
 
 test "@Vector(4, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_4_u64();
     try expect(v[0] == 33);
@@ -12788,9 +12544,6 @@ extern fn c_vector_6_u64(@Vector(6, u64), usize) void;
 extern fn c_test_vector_6_u64() void;
 
 test "@Vector(6, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_u64();
     try expect(v[0] == 53);
@@ -12823,9 +12576,6 @@ extern fn c_vector_8_u64(@Vector(8, u64), usize) void;
 extern fn c_test_vector_8_u64() void;
 
 test "@Vector(8, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_8_u64();
     try expect(v[0] == 81);
@@ -12864,9 +12614,6 @@ extern fn c_vector_12_u64(@Vector(12, u64), usize) void;
 extern fn c_test_vector_12_u64() void;
 
 test "@Vector(12, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_u64();
     try expect(v[0] == 121);
@@ -12913,10 +12660,6 @@ extern fn c_vector_16_u64(@Vector(16, u64), usize) void;
 extern fn c_test_vector_16_u64() void;
 
 test "@Vector(16, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_16_u64();
     try expect(v[0] == 177);
@@ -12978,9 +12721,6 @@ extern fn c_vector_24_u64(@Vector(24, u64), usize) void;
 extern fn c_test_vector_24_u64() void;
 
 test "@Vector(24, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_u64();
     try expect(v[0] == 257);
@@ -13061,10 +12801,6 @@ extern fn c_vector_32_u64(@Vector(32, u64), usize) void;
 extern fn c_test_vector_32_u64() void;
 
 test "@Vector(32, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_u64();
     try expect(v[0] == 369);
@@ -13170,9 +12906,6 @@ extern fn c_vector_48_u64(@Vector(48, u64), usize) void;
 extern fn c_test_vector_48_u64() void;
 
 test "@Vector(48, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_u64();
     try expect(v[0] == 529);
@@ -13312,10 +13045,6 @@ extern fn c_vector_64_u64(@Vector(64, u64), usize) void;
 extern fn c_test_vector_64_u64() void;
 
 test "@Vector(64, u64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_u64();
     try expect(v[0] == 753);
@@ -13404,11 +13133,6 @@ extern fn c_vector_1_f32(@Vector(1, f32), usize) void;
 extern fn c_test_vector_1_f32() void;
 
 test "@Vector(1, f32)" {
-    if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_1_f32();
     try expect(v[0] == 3);
@@ -13430,8 +13154,6 @@ extern fn c_vector_2_f32(@Vector(2, f32), usize) void;
 extern fn c_test_vector_2_f32() void;
 
 test "@Vector(2, f32)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_2_f32();
@@ -13456,9 +13178,6 @@ extern fn c_vector_3_f32(@Vector(3, f32), usize) void;
 extern fn c_test_vector_3_f32() void;
 
 test "@Vector(3, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_f32();
     try expect(v[0] == 19);
@@ -13496,7 +13215,6 @@ extern fn c_vector_4_f32_vector_4_f32(@Vector(4, f32), @Vector(4, f32), usize) v
 extern fn c_test_vector_4_f32() void;
 
 test "@Vector(4, f32)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_4_f32();
     try expect(v[0] == 41);
@@ -13526,10 +13244,6 @@ extern fn c_vector_6_f32(@Vector(6, f32), usize) void;
 extern fn c_test_vector_6_f32() void;
 
 test "@Vector(6, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_f32();
     try expect(v[0] == 53);
@@ -13562,10 +13276,6 @@ extern fn c_vector_8_f32(@Vector(8, f32), usize) void;
 extern fn c_test_vector_8_f32() void;
 
 test "@Vector(8, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_8_f32();
     try expect(v[0] == 81);
@@ -13604,10 +13314,6 @@ extern fn c_vector_12_f32(@Vector(12, f32), usize) void;
 extern fn c_test_vector_12_f32() void;
 
 test "@Vector(12, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_f32();
     try expect(v[0] == 121);
@@ -13654,10 +13360,6 @@ extern fn c_vector_16_f32(@Vector(16, f32), usize) void;
 extern fn c_test_vector_16_f32() void;
 
 test "@Vector(16, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_16_f32();
     try expect(v[0] == 177);
@@ -13719,10 +13421,6 @@ extern fn c_vector_24_f32(@Vector(24, f32), usize) void;
 extern fn c_test_vector_24_f32() void;
 
 test "@Vector(24, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_f32();
     try expect(v[0] == 257);
@@ -13803,10 +13501,6 @@ extern fn c_vector_32_f32(@Vector(32, f32), usize) void;
 extern fn c_test_vector_32_f32() void;
 
 test "@Vector(32, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_f32();
     try expect(v[0] == 369);
@@ -13912,10 +13606,6 @@ extern fn c_vector_48_f32(@Vector(48, f32), usize) void;
 extern fn c_test_vector_48_f32() void;
 
 test "@Vector(48, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_f32();
     try expect(v[0] == 529);
@@ -14055,10 +13745,6 @@ extern fn c_vector_64_f32(@Vector(64, f32), usize) void;
 extern fn c_test_vector_64_f32() void;
 
 test "@Vector(64, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_f32();
     try expect(v[0] == 753);
@@ -14249,10 +13935,6 @@ extern fn c_vector_96_f32(@Vector(96, f32), usize) void;
 extern fn c_test_vector_96_f32() void;
 
 test "@Vector(96, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_96_f32();
     try expect(v[0] == 1082);
@@ -14511,10 +14193,6 @@ extern fn c_vector_128_f32(@Vector(128, f32), usize) void;
 extern fn c_test_vector_128_f32() void;
 
 test "@Vector(128, f32)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_128_f32();
     try expect(v[0] == 1530);
@@ -14671,8 +14349,6 @@ extern fn c_vector_1_f64(@Vector(1, f64), usize) void;
 extern fn c_test_vector_1_f64() void;
 
 test "@Vector(1, f64)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_1_f64();
     try expect(v[0] == 3);
@@ -14694,7 +14370,6 @@ extern fn c_vector_2_f64(@Vector(2, f64), usize) void;
 extern fn c_test_vector_2_f64() void;
 
 test "@Vector(2, f64)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
 
     const v = c_ret_vector_2_f64();
     try expect(v[0] == 9);
@@ -14718,10 +14393,6 @@ extern fn c_vector_3_f64(@Vector(3, f64), usize) void;
 extern fn c_test_vector_3_f64() void;
 
 test "@Vector(3, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_3_f64();
     try expect(v[0] == 19);
@@ -14747,9 +14418,6 @@ extern fn c_vector_4_f64(@Vector(4, f64), usize) void;
 extern fn c_test_vector_4_f64() void;
 
 test "@Vector(4, f64)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_4_f64();
     try expect(v[0] == 33);
@@ -14778,10 +14446,6 @@ extern fn c_vector_6_f64(@Vector(6, f64), usize) void;
 extern fn c_test_vector_6_f64() void;
 
 test "@Vector(6, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_6_f64();
     try expect(v[0] == 53);
@@ -14814,9 +14478,6 @@ extern fn c_vector_8_f64(@Vector(8, f64), usize) void;
 extern fn c_test_vector_8_f64() void;
 
 test "@Vector(8, f64)" {
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_8_f64();
     try expect(v[0] == 81);
@@ -14855,10 +14516,6 @@ extern fn c_vector_12_f64(@Vector(12, f64), usize) void;
 extern fn c_test_vector_12_f64() void;
 
 test "@Vector(12, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_12_f64();
     try expect(v[0] == 121);
@@ -14905,10 +14562,6 @@ extern fn c_vector_16_f64(@Vector(16, f64), usize) void;
 extern fn c_test_vector_16_f64() void;
 
 test "@Vector(16, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_16_f64();
     try expect(v[0] == 177);
@@ -14970,10 +14623,6 @@ extern fn c_vector_24_f64(@Vector(24, f64), usize) void;
 extern fn c_test_vector_24_f64() void;
 
 test "@Vector(24, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_24_f64();
     try expect(v[0] == 257);
@@ -15054,10 +14703,6 @@ extern fn c_vector_32_f64(@Vector(32, f64), usize) void;
 extern fn c_test_vector_32_f64() void;
 
 test "@Vector(32, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_32_f64();
     try expect(v[0] == 369);
@@ -15163,10 +14808,6 @@ extern fn c_vector_48_f64(@Vector(48, f64), usize) void;
 extern fn c_test_vector_48_f64() void;
 
 test "@Vector(48, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_48_f64();
     try expect(v[0] == 529);
@@ -15306,10 +14947,6 @@ extern fn c_vector_64_f64(@Vector(64, f64), usize) void;
 extern fn c_test_vector_64_f64() void;
 
 test "@Vector(64, f64)" {
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMips32()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerpc64()) return error.SkipZigTest;
 
     const v = c_ret_vector_64_f64();
     try expect(v[0] == 753);
@@ -17233,6 +16870,8 @@ test "split struct of ints" {
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
+    // A `u32` has another alignment in C.
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const s = SplitStructInt{
@@ -17262,6 +16901,8 @@ test "split struct of ints and floats" {
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
+    // A `u32` has another alignment in C.
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const s = SplitStructMixed{
@@ -17600,6 +17241,7 @@ pub export fn zig_ret_DC() DC {
 const CFF = extern struct { v1: u8, v2: f32, v3: f32 };
 
 test "CFF: Sig passes to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.target.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17609,6 +17251,7 @@ test "CFF: Sig passes to C" {
     try expectOk(c_assert_CFF(.{ .v1 = 39, .v2 = 0.875, .v3 = 1.0 }));
 }
 test "CFF: Sig returns to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
@@ -17616,6 +17259,7 @@ test "CFF: Sig returns to C" {
     try expectOk(c_assert_ret_CFF());
 }
 test "CFF: C passes to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17626,6 +17270,7 @@ test "CFF: C passes to Sig" {
     try expectOk(c_send_CFF());
 }
 test "CFF: C returns to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17653,6 +17298,7 @@ pub export fn zig_ret_CFF() CFF {
 const PD = extern struct { v1: ?*anyopaque, v2: f64 };
 
 test "PD: Sig passes to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17662,6 +17308,7 @@ test "PD: Sig passes to C" {
     try expectOk(c_assert_PD(.{ .v1 = null, .v2 = 0.5 }));
 }
 test "PD: Sig returns to C" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17669,6 +17316,7 @@ test "PD: Sig returns to C" {
     try expectOk(c_assert_ret_PD());
 }
 test "PD: C passes to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
@@ -17678,6 +17326,7 @@ test "PD: C passes to Sig" {
     try expectOk(c_send_PD());
 }
 test "PD: C returns to Sig" {
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;
     if (builtin.cpu.arch.isMips64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isPowerpc32()) return error.SkipZigTest;
@@ -17757,6 +17406,7 @@ test "C function that takes byval struct called via function pointer" {
 
 extern fn c_f16(f16) f16;
 test "f16 bare" {
+    if (builtin.cpu.arch == .m68k or builtin.cpu.arch.isSparc()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch.isLoongarch()) return error.SkipZigTest;

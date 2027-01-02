@@ -2,6 +2,8 @@ pt: Zcu.PerThread,
 air_instructions: std.MultiArrayList(Air.Inst),
 air_extra: std.ArrayList(u32),
 air_loop_switch_brs: std.hash_map.Auto(Air.Inst.Index, LoopBrData),
+/// In `air_extra`, still to be gone through.
+bodies: std.ArrayList(struct { start: u32, len: u32 }) = .empty,
 features: if (switch (dev.env) {
     .bootstrap => @import("../codegen/c.sig").legalizeFeatures(undefined),
     else => null,
@@ -253,6 +255,9 @@ pub const Feature = enum {
     /// name table enable this. The last field is selected without a comparison: an operand that does not
     /// name any field is illegal behavior, as for the lazy table. Code size is linear in the field count.
     expand_tag_name,
+    /// Replace `is_named_enum_value` and `error_set_has_value` with comparisons, two for every range of
+    /// numbers without a gap. Backends without tables or jumps of their own for it enable this.
+    expand_is_known_value,
     /// Replace `memset` and `memset_safe` whose element ABI size is not 1, 2, 4 or 8 bytes, and whose
     /// value is not a comptime-known repetition of one byte, with a loop that stores the element
     /// through `ptr_elem_ptr` once per index. Backends that fill memory only with a byte-wise
@@ -395,6 +400,16 @@ pub const all_features: Features = .complement(.initMany(&.{
     .unsplat_shift_rhs,
 }));
 
+/// `all_features` for Sig's own backends, which have instructions for floats of their own and do
+/// not take the calls that would stand for them.
+pub const all_features_own: Features = all_features.differenceWith(.initMany(&.{
+    .soft_f16,
+    .soft_f32,
+    .soft_f64,
+    .soft_f80,
+    .soft_f128,
+}));
+
 pub const Error = std.mem.Allocator.Error;
 
 pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!void {
@@ -407,9 +422,11 @@ pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!v
         .features = .init(features),
     };
     defer l.air_loop_switch_brs.deinit(pt.zcu.gpa);
+    defer l.bodies.deinit(pt.zcu.gpa);
     defer air.* = l.getTmpAir();
     const main_extra = l.extraData(Air.Block, l.air_extra.items[@backingInt(Air.ExtraIndex.main_block)]);
-    try l.legalizeBody(main_extra.end, main_extra.data.body_len);
+    try l.addBody(main_extra.end, main_extra.data.body_len);
+    while (l.bodies.pop()) |b| try l.legalizeBody(b.start, b.len);
 }
 
 fn getTmpAir(l: *const Legalize) Air {
@@ -431,6 +448,14 @@ fn extraData(l: *const Legalize, comptime T: type, index: usize) @TypeOf(Air.ext
     return l.getTmpAir().extraData(T, index);
 }
 
+/// Has `legalize` go through a body later. The order does not matter between bodies, except that one
+/// comes after the instruction it belongs to; and nesting takes no room on the stack.
+fn addBody(l: *Legalize, start: usize, len: usize) Error!void {
+    if (len == 0) return;
+    try l.bodies.append(l.pt.zcu.gpa, .{ .start = @intCast(start), .len = @intCast(len) });
+}
+
+/// Bodies within this one are left for `legalize`.
 fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
     // In zig1, this function needs a lot of eval branch quota, because all of the inlined feature
     // checks are comptime-evaluated (to ensure unused features are not included in the binary).
@@ -781,7 +806,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .block, .loop => {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.Block, ty_pl.payload);
-                try l.legalizeBody(extra.end, extra.data.body_len);
+                try l.addBody(extra.end, extra.data.body_len);
             },
             .repeat,
             .br,
@@ -864,8 +889,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .cond_br => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.CondBr, pl_op.payload);
-                try l.legalizeBody(extra.end, extra.data.then_body_len);
-                try l.legalizeBody(extra.end + extra.data.then_body_len, extra.data.else_body_len);
+                try l.addBody(extra.end, extra.data.then_body_len);
+                try l.addBody(extra.end + extra.data.then_body_len, extra.data.else_body_len);
             },
             .switch_br, .loop_switch_br => |air_tag| {
                 if (l.features.has(.expand_loop_switch_br) and air_tag == .loop_switch_br) {
@@ -883,10 +908,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 for (0..extra.data.cases_len) |_| {
                     const case_extra = l.extraData(Air.SwitchBr.Case, extra_index);
                     const case_body_start = case_extra.end + case_extra.data.items_len + case_extra.data.ranges_len * 2;
-                    try l.legalizeBody(case_body_start, case_extra.data.body_len);
+                    try l.addBody(case_body_start, case_extra.data.body_len);
                     extra_index = case_body_start + case_extra.data.body_len;
                 }
-                try l.legalizeBody(extra_index, extra.data.else_body_len);
+                try l.addBody(extra_index, extra.data.else_body_len);
             },
             .switch_dispatch => {
                 if (l.features.has(.expand_loop_switch_br)) {
@@ -904,7 +929,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
 
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.Try, pl_op.payload);
-                try l.legalizeBody(extra.end, extra.data.body_len);
+                try l.addBody(extra.end, extra.data.body_len);
             },
             .try_ptr, .try_ptr_cold => |air_tag| {
                 if (l.features.has(.expand_try_ptr)) {
@@ -917,13 +942,13 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
 
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.TryPtr, ty_pl.payload);
-                try l.legalizeBody(extra.end, extra.data.body_len);
+                try l.addBody(extra.end, extra.data.body_len);
             },
             .dbg_stmt, .dbg_empty_stmt => {},
             .dbg_inline_block => {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.DbgInlineBlock, ty_pl.payload);
-                try l.legalizeBody(extra.end, extra.data.body_len);
+                try l.addBody(extra.end, extra.data.body_len);
             },
             .dbg_var_ptr,
             .dbg_var_val,
@@ -1097,10 +1122,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .atomic_store_release,
             .atomic_store_seq_cst,
             .atomic_rmw,
-            .is_named_enum_value,
             .error_name,
-            .error_set_has_value,
             => {},
+            .is_named_enum_value, .error_set_has_value => if (l.features.has(.expand_is_known_value)) {
+                continue :inst l.replaceInst(inst, .block, try l.isKnownValueBlockPayload(inst));
+            },
             .tag_name => if (l.features.has(.expand_tag_name)) {
                 continue :inst l.replaceInst(inst, .block, try l.tagNameBlockPayload(inst));
             },
@@ -2855,6 +2881,87 @@ fn tagNameBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.D
     return .{ .ty_pl = .{
         .ty = slice_ty,
         .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+/// Whether an integer is one of the numbers of an enum or of the errors of a set.
+fn isKnownValueBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    const data = l.air_instructions.items(.data)[@backingInt(orig_inst)];
+    const operand, const set_ty: Type = switch (l.air_instructions.items(.tag)[@backingInt(orig_inst)]) {
+        .is_named_enum_value => .{ data.un_op, l.typeOf(data.un_op) },
+        .error_set_has_value => .{ data.ty_op.operand, data.ty_op.ty },
+        else => unreachable,
+    };
+    const of_errors = set_ty.zigTypeTag(zcu) != .@"enum";
+    const int_ty = if (of_errors) l.typeOf(operand) else set_ty.backingIntType(zcu);
+
+    const Range = struct {
+        first: Value,
+        last: Value,
+
+        fn lessThan(z: *Zcu, a: @This(), b: @This()) bool {
+            return a.first.compareScalar(.lt, b.first, a.first.typeOf(z), z);
+        }
+    };
+    const names: []const InternPool.NullTerminatedString = if (of_errors) set_ty.errorSetNames(zcu).get(ip) else &.{};
+    const ranges = try gpa.alloc(Range, if (of_errors) names.len else set_ty.enumFieldCount(zcu));
+    defer gpa.free(ranges);
+    for (ranges, 0..) |*range, i| {
+        const number: Value = if (of_errors)
+            try pt.intValue(int_ty, ip.getErrorValueIfExists(names[i]).?)
+        else
+            .fromInterned(ip.indexToKey((try pt.enumValueFieldIndex(set_ty, @intCast(i))).toIntern()).enum_tag.int);
+        range.* = .{ .first = number, .last = number };
+    }
+    std.mem.sortUnstable(Range, ranges, zcu, Range.lessThan);
+    var len: usize = 0;
+    for (ranges) |range| {
+        if (len > 0) {
+            var a_space: Value.BigIntSpace = undefined;
+            var b_space: Value.BigIntSpace = undefined;
+            var limbs: [4]std.math.big.Limb = undefined;
+            const a = ranges[len - 1].last.toBigInt(&a_space, zcu);
+            if (a.limbs.len < limbs.len) {
+                var next: std.math.big.int.Mutable = .{ .limbs = &limbs, .len = undefined, .positive = undefined };
+                next.addScalar(a, 1);
+                if (next.toConst().eql(range.first.toBigInt(&b_space, zcu))) {
+                    ranges[len - 1].last = range.last;
+                    continue;
+                }
+            }
+        }
+        ranges[len] = range;
+        len += 1;
+    }
+
+    // Per range `cmp_gte`, `cmp_lte`, `bit_and` and `bit_or`; a `bit_cast` and the `br`.
+    const inst_buf = try gpa.alloc(Air.Inst.Index, 4 * len + 2);
+    defer gpa.free(inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(gpa, inst_buf.len);
+    var block: Block = .init(inst_buf);
+    const int = if (of_errors or len == 0) operand else block.addBitCast(l, int_ty, operand);
+    var any: Air.Inst.Ref = .bool_false;
+    for (ranges[0..len]) |range| {
+        const first = Air.internedToRef(range.first.toIntern());
+        const in_range = if (range.first.toIntern() == range.last.toIntern())
+            block.addCmpScalar(l, .eq, int, first, false)
+        else
+            block.addBinOp(
+                l,
+                .bit_and,
+                block.addCmpScalar(l, .gte, int, first, false).toRef(),
+                block.addCmpScalar(l, .lte, int, Air.internedToRef(range.last.toIntern()), false).toRef(),
+            );
+        any = if (any == .bool_false) in_range.toRef() else block.addBinOp(l, .bit_or, any, in_range.toRef()).toRef();
+    }
+    block.addBr(l, orig_inst, any);
+    _ = block.stealRemainingCapacity();
+    return .{ .ty_pl = .{
+        .ty = .bool,
+        .payload = try l.addBlockBody(block.body()),
     } };
 }
 fn divCeilBlockPayload(

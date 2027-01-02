@@ -3,8 +3,6 @@ step: *Step,
 optimize: std.builtin.Optimize,
 target: std.Build.ResolvedTarget,
 target_desc: []const u8,
-use_llvm: bool,
-use_lld: bool,
 use_new_linker: bool,
 link_libc: bool,
 test_filters: []const []const u8,
@@ -45,8 +43,6 @@ pub const Case = struct {
             .linkage = linkage,
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         lib.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -60,8 +56,6 @@ pub const Case = struct {
         const exe = self.ctx.b.addExecutable(.{
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         exe.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -85,8 +79,6 @@ pub const Case = struct {
         const obj = self.ctx.b.addObject(.{
             .name = self.resolveName(&overlay),
             .root_module = self.ctx.createModule(overlay),
-            .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
-            .use_lld = overlay.use_lld orelse self.ctx.use_lld,
             .sig_lib_dir = self.ctx.b.path("lib"),
         });
         obj.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
@@ -104,8 +96,6 @@ pub const Case = struct {
         const run_step = Step.Run.create(ctx.b, ctx.b.fmt("link {s}-{s} {s}", .{ self.prefix, name, ctx.target_desc }));
         run_step.addArgs(&.{ ctx.b.graph.zig_exe, "build-exe", "-target" });
         run_step.addArg(ctx.target.query.zigTriple(ctx.b.allocator) catch @panic("OOM"));
-        run_step.addArg(if (ctx.use_llvm) "-fllvm" else "-fno-llvm");
-        run_step.addArg(if (ctx.use_lld) "-flld" else "-fno-lld");
         run_step.addArg(if (ctx.use_new_linker) "-fnew-linker" else "-fno-new-linker");
         if (ctx.link_libc) run_step.addArg("-lc");
         run_step.addArg("--zig-lib-dir");
@@ -119,10 +109,27 @@ pub const Case = struct {
     pub fn addRunFile(self: *const Case, exe: Build.LazyPath) *Step.Run {
         const ctx = self.ctx;
         const run_step = Step.Run.create(ctx.b, ctx.b.fmt("run {s} {s}", .{ self.prefix, ctx.target_desc }));
+        // The build system only knows of an emulator for what it compiled itself. Programs with a
+        // dynamic libc need one for the emulator as well.
+        const target = &ctx.target.result;
+        if (target.cpu.arch != ctx.b.graph.host.result.cpu.arch and target.os.tag == .linux and !ctx.link_libc) {
+            if (emulator(target)) |name| run_step.addThirdPartyEnabledArgQemu(.{ .enabled = name });
+        }
         run_step.addFileArg2(exe, .{});
         run_step.skip_foreign_checks = true;
         ctx.step.dependOn(&run_step.step);
         return run_step;
+    }
+
+    fn emulator(target: *const std.Target) ?[]const u8 {
+        return switch (target.cpu.arch) {
+            .x86 => "qemu-i386",
+            .x86_64 => "qemu-x86_64",
+            .aarch64 => "qemu-aarch64",
+            .arm => "qemu-arm",
+            .riscv64 => "qemu-riscv64",
+            else => null,
+        };
     }
 
     /// `test/link/elf_tool.sig`
@@ -167,8 +174,6 @@ pub const Case = struct {
         os: bool = false,
         abi: bool = false,
         optimize: bool = false,
-        use_llvm: bool = false,
-        use_lld: bool = false,
         use_new_linker: bool = false,
         link_libc: bool = false,
     };
@@ -186,6 +191,11 @@ pub const Case = struct {
         const ctx = self.ctx;
         const snapshot_name = self.snapshotName(scope) catch @panic("OOM");
         const snapshot_sub_path = ctx.b.pathJoin(&.{ "test/link/snapshots/", snapshot_name });
+
+        // The snapshots have the relocations and pointers of x86-64. What others get still has to be
+        // valid.
+        const has_snapshot = scope.arch or ctx.target.result.cpu.arch == .x86_64;
+        if (!has_snapshot and ctx.update_step != null) return;
 
         // Many tests may read the same snapshot, so only use the first one to update.
         // If there are differences in output, they will show up on the next test run.
@@ -210,7 +220,7 @@ pub const Case = struct {
 
             const snapshot_update_path = run_step.captureStdOut(.{});
             update_step.addCopyFileToSource(snapshot_update_path, snapshot_sub_path);
-        } else {
+        } else if (has_snapshot) {
             run_step.addCheck(.{ .expect_stdout_snapshot = ctx.b.path(snapshot_sub_path) });
         }
 
@@ -238,10 +248,6 @@ pub const Case = struct {
             try w.print("{t}", .{ctx.target.result.abi});
         if (try snapshotNameInner(w, scope.optimize, &sep))
             try w.print("{t}", .{ctx.optimize});
-        if (try snapshotNameInner(w, scope.use_llvm, &sep))
-            try w.writeAll(if (ctx.use_llvm) "llvm" else "no-llvm");
-        if (try snapshotNameInner(w, scope.use_lld, &sep))
-            try w.writeAll(if (ctx.use_lld) "lld" else "no-lld");
         if (try snapshotNameInner(w, scope.use_new_linker, &sep))
             try w.writeAll(if (ctx.use_new_linker) "new-linker" else "no-new-linker");
         if (try snapshotNameInner(w, scope.link_libc, &sep))
@@ -305,10 +311,18 @@ fn createModule(self: *const Link, overlay: OverlayOptions) *Build.Module {
         });
     }
     if (overlay.asm_source_bytes) |bytes| {
-        mod.addAssemblyFile(write_files.add("a.s", bytes));
+        mod.addAssemblyFile(write_files.add("a.s", self.pointers(bytes)));
     }
 
     return mod;
+}
+
+/// The tests have `.quad` for an address.
+fn pointers(self: *const Link, bytes: []const u8) []const u8 {
+    if (self.target.result.ptrBitWidth() != 32) return bytes;
+    const gpa = self.b.allocator;
+    const long = std.mem.replaceOwned(u8, gpa, bytes, ".quad ", ".long ") catch @panic("OOM");
+    return std.mem.replaceOwned(u8, gpa, long, ".balign 8", ".balign 4") catch @panic("OOM");
 }
 
 const OverlayOptions = struct {
@@ -329,8 +343,6 @@ const OverlayOptions = struct {
     sig_source_file: ?std.Build.LazyPath = null,
     pic: ?bool = null,
     strip: ?bool = null,
-    use_llvm: ?bool = null,
-    use_lld: ?bool = null,
     use_new_linker: ?bool = null,
 };
 

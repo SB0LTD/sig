@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = b.standardOptimizeOption(.{}),
         }),
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
     // TODO: actually check these two artifacts for correctness
     _ = main.getEmittedBin();

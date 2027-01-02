@@ -6,6 +6,15 @@ pt: Zcu.PerThread,
 atom_id: link.File.AtomId,
 /// `.none` for what is generated for a type.
 func_index: InternPool.Index,
+/// How far away things may be.
+reach: enum {
+    /// Everything is within 2 GB, or in the lowest or highest 2 GB.
+    near,
+    /// The functions are. (`-mcmodel=medium`)
+    near_code,
+    /// Nothing is. (`-mcmodel=large`)
+    far,
+} = .near,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
 
@@ -15,6 +24,8 @@ prev_di_pc: usize,
 
 code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
+/// How many bytes the instructions before each one take at most; empty: nobody asks (`measure`).
+most: std.ArrayList(u32) = .empty,
 table_relocs: std.ArrayList(TableReloc),
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
@@ -24,11 +35,22 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
+    const mod = if (emit.func_index == .none) comp.root_mod else emit.pt.zcu.navFileScope(emit.pt.zcu.funcInfo(emit.func_index).owner_nav).mod.?;
+    emit.reach = if (emit.bin_file.cast(.elf) == null and emit.bin_file.cast(.elf2) == null) .near else switch (mod.code_model) {
+        .medium => .near_code,
+        .large => .far,
+        else => .near,
+    };
     // One more for the end: a jump to code that is never reached can go there.
     try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len + 1);
     emit.relocs.clearRetainingCapacity();
+    emit.most.clearRetainingCapacity();
+    if (mod.optimize_mode != .debug and emit.reach == .near and emit.lower.mir.coverage.len == 0) try emit.measure();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
+    // Jumps right behind one through a register may be a table of them, which counts on their length.
+    var table = false;
+    var ends_in_call = false;
     const coverage_base: i32 = @intCast(emit.pt.zcu.fuzz_points.items.len);
     var coverage = emit.lower.mir.coverage;
     for (0..emit.lower.mir.instructions.len) |mir_i| {
@@ -175,7 +197,12 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .inst, .table => {},
                 .symbol => |target| {
                     switch (lowered_inst.encoding.mnemonic) {
-                        .call => {
+                        .call => if (emit.reach == .far) {
+                            // No argument is there.
+                            try emit.loadFar(.r10, target, reloc.off);
+                            try emit.encodeInst(try .new(.none, .call, &.{.{ .reg = .r10 }}, emit.lower.target), &.{});
+                            continue :lowered_inst;
+                        } else {
                             reloc.target = .{ .branch = target };
                             if (target.is_dll_import and emit.bin_file.cast(.coff) != null) {
                                 try emit.encodeInst(try .new(.none, .call, &.{
@@ -188,7 +215,18 @@ pub fn emitMir(emit: *Emit) Error!void {
                         },
                         else => {},
                     }
-                    if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
+                    if (emit.reach != .near) {
+                        const to = lowered_inst.ops[0].reg.to64();
+                        try emit.loadFar(to, target, reloc.off);
+                        switch (lowered_inst.encoding.mnemonic) {
+                            .lea => {},
+                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
+                                lowered_inst.ops[0],
+                                .{ .mem = .initSib(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, .{ .base = .{ .reg = to } }) },
+                            }, emit.lower.target), &.{}),
+                            else => unreachable,
+                        }
+                    } else if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         if (!comp.config.pic) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
@@ -293,7 +331,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     });
                     continue :lowered_inst;
                 },
-                .branch, .tls => unreachable,
+                .branch, .tls, .far => unreachable,
                 .tlv => |target| {
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         // TODO handle extern TLS vars, i.e., emit GD model
@@ -458,9 +496,27 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            const jump = lowered_inst.encoding.mnemonic == .jmp;
+            if (!jump) table = false else if (reloc_info.len == 0) table = true;
+            if (!table and reloc_info.len == 1 and reloc_info[0].target == .inst and emit.near(mir_index, reloc_info[0].target.inst, reloc_info[0].off)) {
+                if (shortJump(lowered_inst.encoding.mnemonic)) |opcode| {
+                    const at: u32 = @intCast(emit.w.end);
+                    emit.w.writeAll(&.{ opcode, 0 }) catch return error.OutOfMemory;
+                    try emit.relocs.append(emit.lower.allocator, .{
+                        .inst_offset = at,
+                        .inst_length = 2,
+                        .source_offset = 1,
+                        .source_length = 1,
+                        .target = reloc_info[0].target.inst,
+                        .target_offset = reloc_info[0].off,
+                    });
+                    continue;
+                }
+            }
             try emit.encodeInst(lowered_inst, reloc_info);
         }
         assert(lowered_relocs.len == 0);
+        if (lowered.insts.len != 0) ends_in_call = lowered.insts[lowered.insts.len - 1].encoding.mnemonic == .call;
 
         if (lowered.insts.len == 0) {
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
@@ -719,6 +775,14 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .pseudo_jmp_extern_func => {
                     // A call with another opcode.
                     const start = emit.w.end;
+                    if (emit.reach == .far) {
+                        try emit.loadFar(.r10, .{
+                            .symbol = try emit.functionSymbol(mir_inst.data.extern_func.toSlice(&emit.lower.mir).?),
+                            .is_extern = true,
+                        }, 0);
+                        try emit.encodeInst(try .new(.none, .jmp, &.{.{ .reg = .r10 }}, emit.lower.target), &.{});
+                        continue;
+                    }
                     try emit.encodeInst(try .new(.none, .call, &.{
                         .{ .imm = .s(0) },
                     }, emit.lower.target), &.{.{
@@ -734,7 +798,22 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    // A call that does not come back: Windows looks for the unwind information of its return address,
+    // which has to be in this function still.
+    if (ends_in_call and emit.lower.target.os.tag == .windows) try emit.w.writeByte(0xcc);
     emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
+    const places = &emit.lower.mir.places;
+    if (places.vars.len != 0) {
+        const starts = try gpa.alloc(u32, places.points.len);
+        defer gpa.free(starts);
+        for (places.points, starts) |p, *start| start.* = emit.code_offset_mapping.items[p.at] - @intFromBool(p.less);
+        switch (emit.debug_output) {
+            .dwarf => |dwarf| try places.describe(gpa, link.File.Dwarf.Loc, dwarf, starts, .little),
+            .dwarf2 => |dwarf| try places.describe(gpa, link.File.Dwarf2.Loc, dwarf, starts, .little),
+            .code_view => |wip| try places.describeCodeView(wip, starts),
+            .eh_frame, .none => {},
+        }
+    }
     for (emit.lower.mir.coverage) |mir_index| @import("../coverage.sig").add(
         emit.pt.zcu,
         emit.pt.zcu.funcInfo(emit.func_index).owner_nav,
@@ -752,7 +831,7 @@ pub fn emitMir(emit: *Emit) Error!void {
             inline 1, 4 => |source_length| std.mem.writeInt(
                 @Int(.signed, @as(u16, 8) * source_length),
                 inst_bytes[reloc.source_offset..][0..source_length],
-                @intCast(disp),
+                std.math.cast(@Int(.signed, @as(u16, 8) * source_length), disp) orelse return emit.fail("a jump of {d} bytes does not fit its instruction", .{disp}),
                 .little,
             ),
         }
@@ -802,6 +881,7 @@ pub fn emitMir(emit: *Emit) Error!void {
 
 pub fn deinit(emit: *Emit) void {
     const gpa = emit.bin_file.comp.gpa;
+    emit.most.deinit(gpa);
     emit.code_offset_mapping.deinit(gpa);
     emit.relocs.deinit(gpa);
     emit.table_relocs.deinit(gpa);
@@ -820,6 +900,8 @@ const RelocInfo = struct {
         symbol: Symbol,
         tlv: Symbol,
         tls: link.File.SymbolId,
+        /// All 64 bits of the address, in an ELF file.
+        far: Symbol,
 
         const Symbol = struct {
             symbol: link.File.SymbolId,
@@ -841,6 +923,75 @@ fn functionSymbol(emit: *Emit, name: []const u8) Error!link.File.SymbolId {
     } else if (emit.bin_file.cast(.coff)) |coff| {
         return @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{ .name = name }))));
     } else return emit.fail("external symbol unimplemented for {s}", .{@tagName(emit.bin_file.tag)});
+}
+
+/// `movabs reg, symbol + off`
+fn loadFar(emit: *Emit, reg: bits.Register, target: RelocInfo.Target.Symbol, off: i32) Error!void {
+    try emit.encodeInst(try .new(.none, .mov, &.{
+        .{ .reg = reg },
+        // Too large for any shorter form; the relocation replaces it.
+        .{ .imm = .u(std.math.maxInt(u63)) },
+    }, emit.lower.target), &.{.{ .op_index = 1, .off = off, .target = .{ .far = target } }});
+}
+
+/// What every instruction takes at most, with long jumps: those to code not written yet can then be
+/// short where that is enough.
+fn measure(emit: *Emit) Error!void {
+    const n = emit.lower.mir.instructions.len;
+    try emit.most.ensureTotalCapacity(emit.lower.allocator, n + 1);
+    var sum: u32 = 0;
+    for (0..n) |i| {
+        emit.most.appendAssumeCapacity(sum);
+        const lowered = try emit.lower.lowerMir(@intCast(i));
+        insts: for (lowered.insts, 0..) |inst, k| {
+            if (inst.prefix == .directive) continue;
+            // Names of other things may need an address first, or a call for a variable of the
+            // thread: these get their form later.
+            for (lowered.relocs) |reloc| if (reloc.lowered_inst_index == k) switch (reloc.target) {
+                .inst, .table => {},
+                else => {
+                    sum += if (inst.encoding.mnemonic == .call) 16 else 48;
+                    continue :insts;
+                },
+            };
+            var buf: [64]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            inst.encode(&w, .{}) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => |e| return e,
+            };
+            sum += @intCast(w.end);
+        }
+    }
+    emit.most.appendAssumeCapacity(sum);
+}
+/// Whether a jump in `from` reaches `to` with one byte.
+fn near(emit: *const Emit, from: Mir.Inst.Index, to: Mir.Inst.Index, off: i32) bool {
+    if (emit.most.items.len == 0 or off != 0) return false;
+    if (to <= from) return emit.w.end + 2 - emit.code_offset_mapping.items[to] <= 128;
+    return emit.most.items[to] - emit.most.items[from] <= 127;
+}
+fn shortJump(m: encoder.Instruction.Mnemonic) ?u8 {
+    return switch (m) {
+        .jmp => 0xeb,
+        .jo => 0x70,
+        .jno => 0x71,
+        .jb, .jc, .jnae => 0x72,
+        .jae, .jnb, .jnc => 0x73,
+        .je, .jz => 0x74,
+        .jne, .jnz => 0x75,
+        .jbe, .jna => 0x76,
+        .ja, .jnbe => 0x77,
+        .js => 0x78,
+        .jns => 0x79,
+        .jp, .jpe => 0x7a,
+        .jnp, .jpo => 0x7b,
+        .jl, .jnge => 0x7c,
+        .jge, .jnl => 0x7d,
+        .jle, .jng => 0x7e,
+        .jg, .jnle => 0x7f,
+        else => null,
+    };
 }
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
@@ -973,6 +1124,21 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         ) else return emit.fail("TODO implement {s} reloc for {s}", .{
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
+        .far => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
+            const zo = elf_file.zigObjectPtr().?;
+            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
+            try atom.addReloc(gpa, .{
+                .offset = end_offset - 8,
+                .info = .{ .type = @intCast(@backingInt(std.elf.R_X86_64.@"64")), .sym = @intCast(@backingInt(target.symbol)) },
+                .addend = reloc.off,
+            }, zo);
+        } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addAtomReloc(
+            emit.atom_id,
+            end_offset - 8,
+            target.symbol,
+            reloc.off,
+            .{ .X86_64 = .@"64" },
+        ) else unreachable,
         .tls => |target_symbol| if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;

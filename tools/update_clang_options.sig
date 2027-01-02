@@ -1,7 +1,11 @@
+//! A maintainer's tool: it rewrites src/clang_options.zon from Clang's list of options in a
+//! checkout of LLVM and needs the program llvm-tblgen from there. Building or using Sig needs
+//! neither. `sig cc` reads its command line with that list, whichever compiler comes after.
+//!
 //! To get started, run this tool with no args and read the help message.
 //!
 //! Clang has a file "options.td" which describes all of its command line parameter options.
-//! When using `Sig cc`, Sig acts as a proxy between the user and Clang. It does not need
+//! `sig cc` takes Clang's command line. It does not need
 //! to understand all the parameters, but it does need to understand some of them, such as
 //! the target. This means that Sig must understand when a C command line parameter expects
 //! to "consume" the next parameter on the command line.
@@ -780,7 +784,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (knownOption(name)) |ident| {
             // Workaround the fact that in 'Options.td'  -Ofast is listed as 'joined'
             if (std.mem.eql(u8, name, "Ofast")) element.syntax = .flag;
-            element.ze = std.meta.stringToEnum(ClangCliParam.sigEquivalent, ident) orelse fatal("unknown known option: {s}", .{ident});
+            element.ze = std.meta.stringToEnum(ClangCliParam.ZigEquivalent, ident) orelse fatal("unknown known option: {s}", .{ident});
         } else if (pd1 and !pd2 and !pslash and syntax == .flag) {
             if ((std.mem.startsWith(u8, name, "mno-") and
                 llvm_to_zig_cpu_features.contains(name["mno-".len..])) or

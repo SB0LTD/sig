@@ -49,7 +49,6 @@ pub const User = union(enum) {
     elf2: *@import("Elf2.sig"),
     macho: *@import("Dwarf.sig"),
     c: *@import("C.sig"),
-    llvm: @import("../codegen/llvm.sig").Object.Ptr,
 
     fn devFeature(tag: @typeInfo(User).@"union".tag_type.?) dev.Feature {
         return switch (tag) {
@@ -57,7 +56,6 @@ pub const User = union(enum) {
             .elf2 => .elf2_linker,
             .macho => .macho_linker,
             .c => .c_linker,
-            .llvm => .llvm_backend,
         };
     }
 

@@ -25,18 +25,18 @@ pub const Capacity_Plan = struct {
         return p;
     }
 
-    // ── Project invariants (provable from build.sig / LLVM integration) ──
-    /// Sig compiler modules: root, build_options, aro, sig, std, compile, sig_build
-    pub const KNOWN_MODULES: usize = 7;
-    /// LLVM C++ source files: zig_llvm.cpp, zig_llvm-ar.cpp, zig_clang_driver.cpp, zig_clang_cc1_main.cpp, zig_clang_cc1as_main.cpp
+    // ── Project invariants (provable from build.sig) ──
+    /// Sig compiler modules: root, build_options, sig, std, compile, sig_build
+    pub const KNOWN_MODULES: usize = 6;
+    /// C and C++ source files of a program
     pub const KNOWN_CPP_SOURCES: usize = 5;
-    /// LLVM/Clang/LLD static library count (from link list)
+    /// Static libraries of the largest link so far
     pub const KNOWN_STATIC_LIBS: usize = 180;
     /// System libraries: pthread, dl, m, z, rt, stdc++, etc.
     pub const KNOWN_SYSTEM_LIBS: usize = 8;
-    /// Include directories: llvm, clang, lld
+    /// Include directories
     pub const KNOWN_INCLUDE_DIRS: usize = 3;
-    /// Standard LLVM preprocessor definitions
+    /// Preprocessor definitions
     pub const KNOWN_PREPROCESSOR_DEFS: usize = 7;
     /// Shared C++ compiler flags (-std=c++17, -fno-exceptions, etc.)
     pub const KNOWN_COMPILER_FLAGS: usize = 8;

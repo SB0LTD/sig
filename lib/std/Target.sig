@@ -3728,6 +3728,11 @@ pub fn cTypeByteSize(t: *const Target, c_type: CType) ?u16 {
     };
 }
 
+/// What the 68881 computes with. Without it all floats are the library's, and this one is a `double`.
+fn longDoubleM68k(target: *const Target) u16 {
+    return if (target.cpu.hasAny(.m68k, &.{ .isa_68881, .isa_68882 }) and target.abi.float() != .soft) 80 else 64;
+}
+
 /// Returns `null` if no C ABI for `c_type` is defined for this target.
 pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
     return switch (target.os.tag) {
@@ -3780,6 +3785,8 @@ pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
                 .longlong, .ulonglong, .double => 64,
                 .longdouble => switch (target.cpu.arch) {
                     else => 64,
+
+                    .m68k => longDoubleM68k(target),
 
                     .x86,
                     .x86c16,
@@ -3844,6 +3851,8 @@ pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
             },
             .longlong, .ulonglong, .double => 64,
             .longdouble => switch (target.cpu.arch) {
+                .m68k => longDoubleM68k(target),
+
                 .x86,
                 .x86c16,
                 => if (target.cpu.has(.x86, .@"387")) 80 else null,
@@ -3869,7 +3878,7 @@ pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
                 .powerpc64,
                 .powerpc64le,
                 => switch (target.abi) {
-                    .musl => 64,
+                    .musl, .muslsf => 64,
                     else => switch (target.os.tag) {
                         .freebsd,
                         .openbsd,

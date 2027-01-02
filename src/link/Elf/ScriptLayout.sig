@@ -171,6 +171,8 @@ pub fn load(elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
+    if (comp.zcu != null)
+        return diags.failParse(path, "the older linker cannot apply a linker script to Sig code, leave out -fno-new-linker", .{});
     if (elf_file.script != null)
         return diags.failParse(path, "a linker script cannot be applied to an existing file, link again from the start", .{});
 
@@ -291,7 +293,7 @@ fn operands(expr: *const Expr) [3]?*const Expr {
     return switch (expr.*) {
         .number, .dot, .symbol, .defined, .section, .region => .{ null, null, null },
         .sizeof_headers, .max_page_size, .common_page_size => .{ null, null, null },
-        .not, .complement, .negate, .log2 => |x| .{ x, null, null },
+        .not, .complement, .negate, .log2, .absolute => |x| .{ x, null, null },
         .binary => |b| .{ b.lhs, b.rhs, null },
         .conditional => |c| .{ c.condition, c.then, c.@"else" },
         .@"align" => |a| .{ a.value, a.alignment, null },
@@ -316,7 +318,7 @@ fn isRelative(l: *const ScriptLayout, expr: *const Expr) bool {
         .symbol => |name| if (l.symbols.get(name)) |sym| !sym.absolute else true,
         .section => |s| s.property == .address or s.property == .load_address,
         .number, .defined, .region, .sizeof_headers, .max_page_size, .common_page_size => false,
-        .not, .complement, .negate, .log2 => false,
+        .not, .complement, .negate, .log2, .absolute => false,
         .binary => |b| switch (b.op) {
             .@"or", .@"and", .equal, .not_equal, .less, .greater, .less_equal, .greater_equal => false,
             // The distance between two addresses does not move.

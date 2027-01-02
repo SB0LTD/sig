@@ -17,13 +17,32 @@ const start_sym_name = if (native_arch.isMips()) "__start" else "_start";
 /// Starts ThreadSanitizer's library before anything calls it. LLVM adds this by itself.
 const thread_sanitizer = struct {
     extern fn __tsan_init() callconv(.c) void;
-    const init: *const fn () callconv(.c) void linksection(if (builtin.object_format == .macho)
-        "__DATA,__mod_init_func,mod_init_funcs"
-    else
-        ".init_array") = &__tsan_init;
+    const section = if (builtin.object_format == .macho) "__DATA,__mod_init_func,mod_init_funcs" else ".init_array";
+    const init: *const fn () callconv(.c) void linksection(section) = &__tsan_init;
+};
+
+/// Tells whoever looks at the coverage of `-fsanitize-coverage-trace-pc-guard` where the numbers of
+/// this program's or library's edges are, before anything else runs. LLVM adds this by itself.
+const trace_pc_guard = struct {
+    extern fn __sanitizer_cov_trace_pc_guard_init(first: [*]u32, end: [*]u32) callconv(.c) void;
+    fn tell() callconv(.c) void {
+        @disableInstrumentation();
+        const guards: [*]u32 = &builtin.coverage_guards;
+        const n = builtin.coverage_guard_count;
+        if (n != 0) __sanitizer_cov_trace_pc_guard_init(guards, guards + n);
+    }
+    const init: *const fn () callconv(.c) void linksection(thread_sanitizer.section) = &tell;
 };
 
 comptime {
+    if (@hasDecl(builtin, "coverage_guards")) {
+        if (builtin.object_format == .macho) {
+            // The linker keeps everything that is analyzed. Of two weak ones in one program it would not.
+            _ = trace_pc_guard.init;
+        } else {
+            @export(&trace_pc_guard.init, .{ .name = "__sig_sancov_init", .linkage = .weak, .visibility = .hidden });
+        }
+    }
     if (builtin.sanitize_thread and builtin.sig_backend != .stage2_llvm and builtin.output_mode == .Exe) {
         @export(&thread_sanitizer.init, .{ .name = "__sig_tsan_init", .visibility = .hidden });
     }
@@ -205,10 +224,7 @@ fn staticNoLibcEntry() callconv(.naked) noreturn {
             .csky => ".cfi_undefined lr",
             .hexagon => ".cfi_undefined r31",
             .kvx => ".cfi_undefined r14",
-            .loongarch32, .loongarch64 => if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32)
-                ""
-            else
-                ".cfi_undefined 1",
+            .loongarch32, .loongarch64 => ".cfi_undefined 1",
             .m68k => ".cfi_undefined %%pc",
             .m88k => ".cfi_undefined %%r1",
             .microblaze, .microblazeel => "", // No CFI support.
@@ -258,25 +274,6 @@ fn staticNoLibcEntry() callconv(.naked) noreturn {
     // kernel is usually good about upholding the ABI guarantees, the same cannot be said of dynamic
     // linkers; musl's ldso, for example, opts to not align the stack when invoking the dynamic
     // linker explicitly.
-    if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32) {
-        // TODO: need "X" constraint support
-        asm volatile (switch (native_arch) {
-                .loongarch32 =>
-                \\ move $fp, $zero
-                \\ move $ra, $zero
-                \\ move $a0, $sp
-                \\ srli.w $sp, $sp, 4
-                \\ slli.w $sp, $sp, 4
-                \\ jirl $ra, %[posixCallMainAndExit], 0
-                ,
-                else => unreachable,
-            }
-            :
-            : [posixCallMainAndExit] "r" (&posixCallMainAndExit),
-            : .{ .r1 = true, .r4 = true, .r22 = true });
-        unreachable;
-    }
-
     asm volatile (switch (native_arch) {
             .x86_64 =>
             \\ xorl %%ebp, %%ebp
@@ -518,7 +515,18 @@ fn staticNoLibcEntry() callconv(.naked) noreturn {
             \\ mtlr 31
             \\ b %[posixCallMainAndExit]
             ,
-            .powerpc64, .powerpc64le =>
+            .powerpc64, .powerpc64le => if (builtin.target.cCallingConvention().? != .powerpc64_elf_v2)
+            // The kernel has read the ToC from the description of this function.
+            // r1 = SP, r2 = ToC, r31 = FP
+            \\ mr 3, 1
+            \\ clrrdi 1, 1, 4
+            \\ li 0, 0
+            \\ stdu 0, -112(1)
+            \\ li 31, 0
+            \\ mtlr 31
+            \\ b %[posixCallMainAndExit]
+            \\ nop
+            else
             // Set up the ToC and initial stack frame, and clear the back chain pointer.
             // r1 = SP, r2 = ToC, r31 = FP
             \\ addis 2, 12, .TOC. - %[staticNoLibcEntry]@ha

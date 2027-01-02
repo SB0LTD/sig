@@ -1,0 +1,113 @@
+# Builds the compiler from this checkout, for the workflows that call this one. No LLVM and no C++
+# compiler take part: a published Sig (ci/bootstrap.env) builds generation 1 with its own backends, and
+# generation 1 builds generation 2, which is optimized. Generation 2 builds the compilers for the other
+# platforms.
+#
+# With `release`, nothing comes from a cache, and generation 2 also builds generation 3, which must be
+# the same file.
+#
+# Callers take a compiler with the action .github/actions/use-compiler.
+name: Compilers
+on:
+  workflow_call:
+    inputs:
+      platforms:
+        description: 'JSON list of the platforms besides x86_64-linux, which is always built'
+        required: false
+        default: '[]'
+        type: string
+      release:
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  host:
+    name: x86_64-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reuse the compiler of the same source
+        id: cache
+        if: ${{ !inputs.release }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/x86_64-linux
+          key: compiler-x86_64-linux-${{ hashFiles('src/**', 'lib/**', 'build.sig', 'ci/zpm.commit', 'ci/bootstrap.env', 'ci/build-compiler.sh') }}
+      - name: Install the published Sig and zpm
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
+          bash ci/fetch-zpm.sh "$RUNNER_TEMP/zpm"
+          echo "SIG_ZPM_DIR=$RUNNER_TEMP/zpm" >> "$GITHUB_ENV"
+      - name: Generation 1
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ci/build-compiler.sh "$SIG" x86_64-linux-musl "$RUNNER_TEMP/generation1/sig" "$RUNNER_TEMP/cache1"
+      - name: Generation 2
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ci/build-compiler.sh "$RUNNER_TEMP/generation1/sig" x86_64-linux-musl out/x86_64-linux/sig "$RUNNER_TEMP/cache2"
+      - name: Generation 3 is the same file
+        if: ${{ inputs.release }}
+        run: |
+          bash ci/build-compiler.sh out/x86_64-linux/sig x86_64-linux-musl "$RUNNER_TEMP/generation3/sig" "$RUNNER_TEMP/cache3"
+          cmp out/x86_64-linux/sig "$RUNNER_TEMP/generation3/sig"
+      - name: The main thread has the stack of a worker thread
+        run: |
+          set -euo pipefail
+          # thread_stack_size in src/main.sig, 60 MiB: with few processors the main thread generates
+          # code too.
+          stack="$(readelf -lW out/x86_64-linux/sig | awk '$1 == "GNU_STACK" { print $6 }')"
+          echo "main stack: $stack"
+          [ "$((stack))" -eq "$((60 << 20))" ]
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: compiler-x86_64-linux
+          path: out/x86_64-linux/sig
+          if-no-files-found: error
+          retention-days: 3
+  cross:
+    needs: host
+    if: ${{ inputs.platforms != '[]' }}
+    name: ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reuse the compiler of the same source
+        id: cache
+        if: ${{ !inputs.release }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/${{ matrix.platform }}
+          key: compiler-${{ matrix.platform }}-${{ hashFiles('src/**', 'lib/**', 'build.sig', 'ci/zpm.commit', 'ci/bootstrap.env', 'ci/build-compiler.sh') }}
+      - uses: ./.github/actions/use-compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          platform: x86_64-linux
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          binary=sig
+          case "$PLATFORM" in
+            *-linux) target="$PLATFORM-musl" ;;
+            *-macos) target="$PLATFORM-none" ;;
+            *-windows) target="$PLATFORM-gnu" binary=sig.exe ;;
+          esac
+          bash ci/build-compiler.sh "$SIG" "$target" "out/$PLATFORM/$binary" "$RUNNER_TEMP/cache"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: compiler-${{ matrix.platform }}
+          path: |
+            out/${{ matrix.platform }}/sig
+            out/${{ matrix.platform }}/sig.exe
+          if-no-files-found: error
+          retention-days: 3

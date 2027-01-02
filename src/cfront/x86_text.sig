@@ -2,23 +2,31 @@
 //!
 //! What names nothing is written as the bytes it is: zpm's optimizer has an encoder. Where a
 //! function moves its stack pointer, esi keeps the place its variables are at (`machine.base`).
+//!
+//! 32-bit Visual C++: a function that an exception may be caught in, or that has to destroy
+//! something then, is in a list of Windows while it runs. Its entry lies right below where esi
+//! points: `frame` of lib/include/__msvc_exceptions.h, `entry_size` bytes. Before a call it notes
+//! where it is, and the registers that a landing pad wants back.
 
 const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const x86_32 = opt.x86_32;
 const as = x86_32.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
 
 const names = [8][]const u8{ "%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi" };
 
+const entry_size = 36;
+
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     phase: enum { start, pointer, saves, body } = .start,
@@ -45,6 +53,13 @@ const Text = struct {
         try t.release(null);
         if (t.phase != .body) {
             if (t.l.dynamic) try t.p("\tmovl %esp, {s}\n", .{names[machine.base(.x86).?]});
+            if (t.listed()) |table| {
+                try t.p("\tpushl ${s}\n\tpushl ${s}\n\tpushl %ebp\n\tsubl $12, %esp\n\tpushl $0\n", .{ t.l.pads.?.first, table });
+                try t.p("\tpushl $___sig_eh_personality\n\tpushl %fs:0\n\tmovl %esp, %fs:0\n", .{});
+                const room = std.mem.alignForward(u32, t.l.f.out_args, 4);
+                if (room >= 4096) return error.Unsupported;
+                if (room != 0) try t.p("\tsubl ${d}, %esp\n", .{room});
+            }
             t.phase = .body;
         }
         t.ended = false;
@@ -56,13 +71,18 @@ const Text = struct {
     pub fn guardBegin(t: *Text) Error!void {
         const x = t.l.pads orelse return error.Unsupported;
         try t.release(null);
+        if (x.listed != null) try t.p("\tmovl $.LGB{d}_{d}+1, -28(%esi)\n\tmovl %esp, -24(%esi)\n\tmovl %ebx, -20(%esi)\n\tmovl %edi, -16(%esi)\n", .{ t.number, x.calls.items.len });
         return x.mark(t.m, t.number, false);
     }
     pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
         const x = t.l.pads orelse return error.Unsupported;
         try t.release(null);
         try x.mark(t.m, t.number, true);
+        if (x.listed != null) try t.p("\tmovl $0, -28(%esi)\n", .{});
         return x.calls.append(t.m.gpa, .{ action, pad });
+    }
+    fn listed(t: *const Text) ?[]const u8 {
+        return (t.l.pads orelse return null).listed;
     }
     fn jump(t: *Text, name: []const u8, b: u32) Error!void {
         try t.p("\t{s} ", .{name});
@@ -93,9 +113,9 @@ const Text = struct {
         var m = m0;
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
+        if (m.op == .endbr) return t.write(m);
         if (t.phase != .body) return t.prologue(m);
         if (!t.l.dynamic or t.ended) return t.write(m);
         try t.release(&m);
@@ -157,6 +177,11 @@ const Text = struct {
     }
 
     fn write(t: *Text, m: as.M) Error!void {
+        // It would stay in the list.
+        if (!t.ended and t.listed() != null) switch (m.op) {
+            .ret, .jmp_sym, .jmp_reg => return error.Unsupported,
+            else => {},
+        };
         t.open = switch (m.op) {
             .jmp, .ret, .ud2, .jmp_sym, .jmp_reg => false,
             else => true,
@@ -174,7 +199,10 @@ const Text = struct {
                 const s = &t.m.syms.items[m.aux];
                 if (s.kind == .blob) {
                     if (m.op != .call_sym) return error.Unsupported;
-                    if (t.l.dynamic and std.mem.eql(u8, s.text, machine.endStack(.x86))) t.ended = true;
+                    if (t.l.dynamic and std.mem.eql(u8, s.text, machine.endStack(.x86))) {
+                        t.ended = true;
+                        if (t.listed() != null) try t.p("\tpushl -{d}(%esi)\n\tpopl %fs:0\n", .{entry_size});
+                    }
                     return x86_64.writeBlob(t.m, s.text, t.l.f.out_args);
                 }
                 if (s.kind == .direct) {
@@ -244,7 +272,7 @@ const Dynamic = struct {
     pub const constraints = T.constraints;
 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(.x86).gp;
@@ -258,16 +286,22 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     };
     // Windows promises no more than words, and wants no more.
     const aligned: u32 = if (m.format == .coff) 4 else m.abi.stackAlign();
+    try soft.run(l);
     const conf: x86_32.Config = .{
+        .general = soft.isGeneral(l),
         .saved_gp = saved,
         .sse41 = m.features.sse41,
+        .avx = m.features.avx,
         .popcnt = m.features.popcnt,
         .lzcnt = m.features.lzcnt,
         .bmi = m.features.bmi,
-        .in_align = aligned,
+        // Whoever calls it may know no more than words.
+        .in_align = if (l.g.force_align) 4 else aligned,
         .call_align = aligned,
         .pop = l.pops,
         .how = how,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
     };
     try x86_32.select(f, s, &conf);
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic).run(f, s, conf) else try opt.regalloc.For(x86_32.Target).run(f, s, conf);

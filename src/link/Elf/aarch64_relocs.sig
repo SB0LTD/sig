@@ -186,7 +186,7 @@ pub fn apply(r_type: elf.R_AARCH64, v: Values, code: []u8) error{ Overflow, Unex
     }
 }
 
-fn cast(comptime T: type, value: i64) error{Overflow}!T {
+pub fn cast(comptime T: type, value: i64) error{Overflow}!T {
     return math.cast(T, value) orelse error.Overflow;
 }
 
@@ -197,19 +197,19 @@ fn either(comptime U: type, value: i64) error{Overflow}!U {
     return @bitCast(try cast(I, value));
 }
 
-fn scaled(value: i64, scale: i64) error{UnexpectedRemainder}!i64 {
+pub fn scaled(value: i64, scale: i64) error{UnexpectedRemainder}!i64 {
     if (@mod(value, scale) != 0) return error.UnexpectedRemainder;
     return @divFloor(value, scale);
 }
 
-fn setBits(code: []u8, comptime shift: u5, comptime T: type, value: T) void {
+pub fn setBits(code: []u8, comptime shift: u5, comptime T: type, value: T) void {
     const mask = @as(u32, math.maxInt(T)) << shift;
     const old = mem.readInt(u32, code[0..4], .little);
     mem.writeInt(u32, code[0..4], (old & ~mask) | (@as(u32, value) << shift), .little);
 }
 
 /// movz, movk
-fn moveBits(code: []u8, value: i64, comptime group: u2) void {
+pub fn moveBits(code: []u8, value: i64, comptime group: u2) void {
     setBits(code, 5, u16, @truncate(@as(u64, @bitCast(value)) >> (@as(u6, group) * 16)));
 }
 
@@ -219,7 +219,7 @@ fn moveUnsigned(code: []u8, value: i64, comptime group: u2) error{Overflow}!void
 }
 
 /// movz for positive values, movn for negative ones.
-fn moveSigned(code: []u8, value: i64, comptime group: u2) error{Overflow}!void {
+pub fn moveSigned(code: []u8, value: i64, comptime group: u2) error{Overflow}!void {
     if (group < 3) {
         const rest = value >> (@as(u6, group) * 16 + 16);
         if (rest != 0 and rest != -1) return error.Overflow;
@@ -228,13 +228,13 @@ fn moveSigned(code: []u8, value: i64, comptime group: u2) error{Overflow}!void {
     moveBits(code, if (value < 0) ~value else value, group);
 }
 
-fn writeAdr(code: []u8, value: i21) void {
+pub fn writeAdr(code: []u8, value: i21) void {
     const bits: u21 = @bitCast(value);
     setBits(code, 5, u19, @truncate(bits >> 2));
     setBits(code, 29, u2, @truncate(bits));
 }
 
-fn low12(code: []u8, value: i64, scale: u12, checked: bool) error{ Overflow, UnexpectedRemainder }!void {
+pub fn low12(code: []u8, value: i64, scale: u12, checked: bool) error{ Overflow, UnexpectedRemainder }!void {
     if (checked and (value < 0 or value > 0xfff)) return error.Overflow;
     const low: u12 = @truncate(@as(u64, @bitCast(value)));
     if (low % scale != 0) return error.UnexpectedRemainder;

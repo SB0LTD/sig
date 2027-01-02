@@ -12,7 +12,7 @@
 #   ├── lib/
 #   │   ├── std/           (zig standard library)
 #   │   ├── sig/           (sig standard library modules)
-#   │   └── compiler/      (Maker.sig, configurer.sig, aro/)
+#   │   └── compiler/      (Maker.sig, configurer.sig)
 #   └── tools/
 #       └── sig_build/     (sig-native build runner)
 
@@ -52,8 +52,7 @@ function Test-SigInstallation {
         "sig\sig.sig",
         "sig\containers.sig",
         "compiler\Maker.sig",
-        "compiler\configurer.sig",
-        "compiler\aro\aro.sig"
+        "compiler\configurer.sig"
     )
 
     foreach ($rel in $requiredPaths) {

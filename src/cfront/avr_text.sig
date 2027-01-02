@@ -13,7 +13,7 @@ const none = ir.none;
 const cpu = opt.avr;
 const as = cpu.as;
 const Loc = ir.Loc;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -26,7 +26,7 @@ const Text = struct {
         what: union(enum) { block: u32, frame: cpu.Unwind.Op },
     };
 
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     items: std.ArrayList(cpu.Item) = .empty,
@@ -118,8 +118,7 @@ const Text = struct {
             const m = &list[k];
             if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                 t.loc = m.loc;
-                const where = t.l.locs.items[m.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(m.loc);
             }
             switch (m.kind) {
                 .plain => {
@@ -216,7 +215,7 @@ fn isVector(name: []const u8) bool {
     return n.len != 0;
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     try opt.softfloat.run(f, Floats.conv, Floats{ .m = m });
@@ -224,7 +223,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         for (0..f.nb) |b| {
             var v = f.blocks[b].first;
             while (v != none) : (v = f.insts[v].next) if (f.insts[v].op == .call and f.call(v).stack_size != 0)
-                return m.fail(l.g.tok, "not supported yet: a function with alloca or an array of variable length that passes arguments on the stack, on this processor", .{});
+                return m.fail("not supported yet: a function with alloca or an array of variable length that passes arguments on the stack, on this processor", .{});
         }
         // So that there is a frame to come back from.
         f.slots[try f.newSlot(1, 0)].keep = true;
@@ -253,7 +252,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .io = m.avr.io,
         .low_first = m.avr.low_first,
         .rampz = m.avr.rampz,
-        .kind = if (l.g.interrupt) .interrupt else if (isVector(l.g.link)) .signal else .normal,
+        .kind = if (l.g.interrupt) .interrupt else if (l.g.signal or isVector(l.g.link)) .signal else .normal,
         .frame = l.dynamic,
         .lib = lib,
     }, &t);

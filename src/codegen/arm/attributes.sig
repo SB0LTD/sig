@@ -46,5 +46,5 @@ pub fn contents(target: *const std.Target, buf: *Buffer) []const u8 {
     v.put(.ABI_align_preserved, 1);
     // An enum is as large as an int.
     v.put(.ABI_enum_size, 2);
-    return v.write(buf) catch unreachable;
+    return v.writeIn(buf, cpu.arch.endian()) catch unreachable;
 }

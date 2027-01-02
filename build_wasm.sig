@@ -32,14 +32,11 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
         &step_cache_path_buf,
         &.{ cache_dir, "wasm-compiler" },
     );
-    std.Io.Dir.cwd().createDirPath(io, step_cache_path) catch
+    sig_build.sig_io.Dir.cwd().createDirPath(io, step_cache_path) catch
         return error.BufferTooSmall;
 
     var root_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const root_module = std.fmt.bufPrint(&root_module_buf, "-Mroot={s}", .{"src/main.sig"}) catch
-        return error.BufferTooSmall;
-    var aro_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
-    const aro_module = std.fmt.bufPrint(&aro_module_buf, "-Maro={s}", .{"lib/compiler/aro/aro.sig"}) catch
         return error.BufferTooSmall;
     var options_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const options_module = std.fmt.bufPrint(
@@ -63,17 +60,17 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     try cmd.appendArg("baseline+nontrapping_bulk_memory_len0");
     try cmd.appendArg("-OReleaseSmall");
     try cmd.appendArg("-fsingle-threaded");
-    try cmd.appendArg("--dep");
-    try cmd.appendArg("aro");
+    try cmd.appendArg("-fstrip");
+    // As `thread_stack_size` in src/main.sig.
+    try cmd.appendArg("--stack");
+    try cmd.appendArg("62914560");
     try cmd.appendArg("--dep");
     try cmd.appendArg("build_options");
     try cmd.appendArg("--dep");
     try cmd.appendArg("std");
     try cmd.appendArg(root_module);
-    try cmd.appendArg(aro_module);
     try cmd.appendArg(options_module);
     try cmd.appendArg("-Mstd=lib/std/std.sig");
-    try cmd.appendArg("-lc");
     try cmd.appendArg("--cache-dir");
     try cmd.appendArg(step_cache_path);
     if (ctx.global_cache_dir_len > 0) {
@@ -95,11 +92,11 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
         return error.BufferTooSmall;
     }
 
-    var file = std.Io.Dir.cwd().openFile(io, wasm_output, .{}) catch
+    var file = sig_build.sig_io.Dir.cwd().openFile(io, wasm_output, .{}) catch
         return error.BufferTooSmall;
     defer file.close(io);
     var magic: [4]u8 = undefined;
-    var reader = file.readerStreaming(io, &.{});
+    var reader = file.reader(io, &.{});
     const count = reader.interface.readSliceShort(&magic) catch
         return error.BufferTooSmall;
     if (count != magic.len or !std.mem.eql(u8, &magic, "\x00asm")) {
@@ -152,6 +149,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try ctx.options.put("mem-leak-frames", "0");
     try ctx.options.put("tracy-callstack-depth", "0");
     try ctx.options.put("skip-non-native", "false");
+    try ctx.options.put("without-zpm", "true");
 
     _ = try ctx.addStep(
         "update-zig1",

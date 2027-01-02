@@ -25,14 +25,13 @@ test -f "$ROOT/test/sb0_target_contract.sig"
   --global-cache-dir "$TMP/global-cache"
 
 # SB0 targets are served by the self-hosted backend and its native SB0X linker
-# (src/link/Sb0.sig): -fllvm/-flld are rejected, and the emitted container is a
+# (src/link/Sb0.sig), and the emitted container is a
 # 64-byte SB0X header + one 40-byte RX segment descriptor + the code payload
 # (which begins at Sb0Format.payloadOffset(1) == 104).
 echo "sb0-target: unit tests passed, now compiling aarch64-sb0 codegen probe..."
 "$SIG" build-exe "$ROOT/test/sb0_codegen_probe.sig" \
   -target aarch64-sb0 \
   -ofmt=raw \
-  -fno-llvm \
   -fno-compiler-rt \
   -OReleaseFast \
   -fno-stack-check \
@@ -94,7 +93,6 @@ echo "sb0-target: codegen byte assertions passed, compiling custom-entry probe..
 "$SIG" build-exe "$ROOT/test/sb0_custom_entry_probe.sig" \
   -target aarch64-sb0 \
   -ofmt=raw \
-  -fno-llvm \
   -fno-compiler-rt \
   -OReleaseFast \
   -fentry=_image_start \
@@ -154,8 +152,8 @@ expect_failure "Sb0 backend requires native object format" \
   "${common[@]}" -target aarch64-sb0 -ofmt=elf \
   --cache-dir "$TMP/negative-format" -femit-bin="$TMP/negative-format.bin"
 
-# SB0 is a self-hosted-only target: requesting the LLVM backend must be rejected.
-expect_failure "Sb0 targets are served by the self-hosted backend" \
+# LLVM is not part of Sig: asking for it must be rejected.
+expect_failure "LLVM is no longer part of Sig" \
   "${common[@]}" -target aarch64-sb0 -fllvm \
   --cache-dir "$TMP/negative-fllvm" -femit-bin="$TMP/negative-fllvm.bin"
 
@@ -170,7 +168,6 @@ test -f "$ROOT/test/sb0_data_segment_probe.sig"
 "$SIG" build-exe "$ROOT/test/sb0_data_segment_probe.sig" \
   -target aarch64-sb0 \
   -ofmt=raw \
-  -fno-llvm \
   -fno-compiler-rt \
   -OReleaseSmall \
   -fno-stack-check \

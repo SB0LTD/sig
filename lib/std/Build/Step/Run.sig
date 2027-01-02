@@ -129,7 +129,7 @@ pub const StdIo = union(enum) {
     /// This Run step is running a Sig unit test binary and will communicate
     /// extra metadata over the IPC protocol.
     /// Deprecated, use `.protocol`.
-    zig_test,
+    sig_test,
     /// This Run step is running a binary that will communicate over the IPC protocol.
     protocol,
 

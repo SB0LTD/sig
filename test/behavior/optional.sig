@@ -6,7 +6,6 @@ const expect = testing.expect;
 
 test "passing an optional integer as a parameter" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry() bool {
@@ -25,7 +24,6 @@ test "passing an optional integer as a parameter" {
 pub const EmptyStruct = struct {};
 
 test "optional pointer to size zero struct" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var e = EmptyStruct{};
@@ -57,7 +55,6 @@ fn testNullPtrsEql() !void {
 }
 
 test "optional error equality" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
 
     const S = struct {
@@ -88,7 +85,6 @@ test "optional error equality" {
 }
 
 test "optional with zero-bit type" {
-
     const S = struct {
         fn doTheTest(comptime ZeroBit: type, comptime zero_bit: ZeroBit) !void {
             const WithRuntime = struct {
@@ -137,7 +133,6 @@ test "optional with zero-bit type" {
 }
 
 test "address of unwrap optional" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -158,7 +153,6 @@ test "address of unwrap optional" {
 
 test "nested optional field in struct" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S2 = struct {
         y: u8,
@@ -175,7 +169,6 @@ test "nested optional field in struct" {
 
 test "equality compare optionals and non-optionals" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -259,7 +252,6 @@ test "compare optionals with modified payloads" {
 
 test "unwrap function call with optional pointer return value" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry() !void {
@@ -280,7 +272,6 @@ test "unwrap function call with optional pointer return value" {
 
 test "nested orelse" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry() !void {
@@ -305,7 +296,6 @@ test "nested orelse" {
 }
 
 test "self-referential struct through a slice of optional" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -340,7 +330,6 @@ test "assigning to an unwrapped optional field in an inline loop" {
 
 test "coerce an anon struct literal to optional struct" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const Struct = struct {
@@ -358,7 +347,6 @@ test "coerce an anon struct literal to optional struct" {
 
 test "0-bit child type coerced to optional return ptr result location" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     const S = struct {
         fn doTheTest() !void {
             var y = Foo{};
@@ -381,7 +369,6 @@ test "0-bit child type coerced to optional return ptr result location" {
 }
 
 test "0-bit child type coerced to optional" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     const S = struct {
         fn doTheTest() !void {
@@ -407,7 +394,6 @@ test "0-bit child type coerced to optional" {
 
 test "array of optional unaligned types" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Enum = enum { one, two, three };
 
@@ -442,7 +428,6 @@ test "array of optional unaligned types" {
 
 test "optional pointer to zero bit optional payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const B = struct {
         fn foo(_: *@This()) void {}
@@ -458,7 +443,6 @@ test "optional pointer to zero bit optional payload" {
 }
 
 test "optional pointer to zero bit error union payload" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const B = struct {
@@ -493,7 +477,6 @@ const NoReturn = struct {
 
 test "optional of noreturn used with if" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     NoReturn.a = 64;
     if (NoReturn.loop()) |_| {
@@ -505,7 +488,6 @@ test "optional of noreturn used with if" {
 
 test "optional of noreturn used with orelse" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     NoReturn.a = 64;
     const val = NoReturn.testOrelse();
@@ -513,8 +495,6 @@ test "optional of noreturn used with orelse" {
 }
 
 test "mutable optional of noreturn" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var a: ?noreturn = null;
     if (a) |*ptr| {
         _ = ptr;
@@ -535,7 +515,6 @@ test "orelse on C pointer" {
 
 test "alignment of wrapping an optional payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const I = extern struct { x: i128 };
@@ -550,7 +529,6 @@ test "alignment of wrapping an optional payload" {
 }
 
 test "Optional slice size is optimized" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(@sizeOf(?[]u8) == @sizeOf([]u8));
@@ -566,7 +544,6 @@ test "Optional slice size is optimized" {
 }
 
 test "Optional slice passed to function" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -636,7 +613,6 @@ test "variable of optional of noreturn" {
 
 test "copied optional doesn't alias source" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var opt_x: ?[3]f32 = @splat(0.0);
 
@@ -647,7 +623,6 @@ test "copied optional doesn't alias source" {
 }
 
 test "result location initialization of optional with OPV payload" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -690,4 +665,21 @@ test "optional ptr payload alignment" {
     };
     var x: ?u32 = 10;
     try S.doTheTest(&x);
+}
+
+test "optional of an empty array with an alignment, as parameter and result" {
+    const S = struct {
+        noinline fn give(x: bool) ?[0]u64 {
+            return if (x) .{} else null;
+        }
+        noinline fn take(a: ?[0]u64, b: ?[0]u128, c: u32) u32 {
+            return @as(u32, @intFromBool(a != null)) + 2 * @as(u32, @intFromBool(b != null)) + c;
+        }
+    };
+    var t = true;
+    _ = &t;
+    try expect(S.give(t) != null);
+    try expect(S.give(!t) == null);
+    try expect(S.take(if (t) .{} else null, null, 10) == 11);
+    try expect(S.take(null, if (t) .{} else null, 10) == 12);
 }

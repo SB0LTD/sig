@@ -1,8 +1,9 @@
-//! RISC-V, 64 and 32 bits, without LLVM, in every mode of optimization: the machine code of zpm's
+//! RISC-V, 64 and 32 bits, in every mode of optimization: the machine code of zpm's
 //! optimizer (`sig_opt`) and where its addresses go. The translation to the optimizer's form is
 //! ../opt.sig; inline assembly is asm.sig.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
 const codegen = @import("../../codegen.sig");
@@ -10,11 +11,13 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const floatAbi = @import("../../link/riscv.sig").floatAbi;
 const text = @import("asm.sig");
 const coverage = @import("../coverage.sig");
+const Dwarf2 = link.File.Dwarf2;
 
 const ir = opt.ir;
 const riscv = opt.riscv64;
@@ -45,6 +48,8 @@ pub const Code = struct {
     vars: []const Var = &.{},
     /// Where the code behind each counting for `-ffuzz` is.
     points: []const u32 = &.{},
+    /// Nobody knows its frame: callers end there.
+    naked: bool = false,
 
     pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, hi: u32 = 0, count: bool = false };
     /// How to undo the stack frame, from `at` on.
@@ -89,8 +94,9 @@ pub const Code = struct {
         c.* = undefined;
     }
 
-    /// The function in the debug information, apart from its lines.
-    pub fn describe(c: *const Code, dw: *link.File.Dwarf.WipNav, varargs: bool) !void {
+    /// How a caller's registers are found from any place in the code. `dw`: a writer of either linker.
+    pub fn unwinding(c: *const Code, dw: anytype) !void {
+        if (c.naked) try dw.genCfa(0, .{ .undefined = as.ra });
         // The table's writer does not go back to the old state itself.
         var now: riscv.Unwind.Op = .{ .cfa = .{ .reg = as.sp, .off = 0 } };
         var kept = now;
@@ -114,10 +120,14 @@ pub const Code = struct {
                 },
             }
         }
+    }
+    /// The function in the debug information, apart from its lines.
+    pub fn describe(c: *const Code, dw: anytype, varargs: bool) !void {
+        try c.unwinding(dw);
         for (0..2) |turn| {
             for (c.vars) |x| if (x.arg == (turn == 0)) {
                 const name = c.names[x.name.at..][0..x.name.len];
-                const Loc = link.File.Dwarf.Loc;
+                const Loc = if (@TypeOf(dw) == *Dwarf2.WipFunc.Debug) Dwarf2.Loc else link.File.Dwarf.Loc;
                 const off: i64 = switch (x.at) {
                     .known => |v| {
                         try dw.genLocalConstDebugInfo(if (x.arg) .comptime_arg else .local_const, if (name.len == 0) null else name, .fromInterned(v));
@@ -142,7 +152,7 @@ pub const Code = struct {
     /// Writes the function `atom_index` and tells the linker where its addresses go.
     pub fn emit(c: *const Code, lf: *link.File, pt: Zcu.PerThread, atom_index: link.File.AtomId, w: *std.Io.Writer) link.EmitError!void {
         const gpa = pt.zcu.gpa;
-        const ef = lf.cast(.elf).?;
+        const ef = lf.cast(.elf) orelse return c.emit2(lf, pt, atom_index, w);
         const zo = ef.zigObjectPtr().?;
         const self = @backingInt(atom_index);
         const first_point = pt.zcu.fuzz_points.items.len;
@@ -152,25 +162,7 @@ pub const Code = struct {
         var labels: std.ArrayList(Label) = .empty;
         defer labels.deinit(gpa);
         for (c.relocs) |r| {
-            const R = std.elf.R_RISCV;
-            const kind: R = switch (r.kind) {
-                .call => .CALL_PLT,
-                .jal => .JAL,
-                .branch => .BRANCH,
-                .hi => .HI20,
-                .lo_i => .LO12_I,
-                .lo_s => .LO12_S,
-                .pc_hi => .PCREL_HI20,
-                .got_hi => .GOT_HI20,
-                .tls_got_hi => .TLS_GOT_HI20,
-                .tls_gd_hi => .TLS_GD_HI20,
-                .pc_lo_i => .PCREL_LO12_I,
-                .pc_lo_s => .PCREL_LO12_S,
-                .tp_hi => .TPREL_HI20,
-                .tp_add => .TPREL_ADD,
-                .tp_lo_i => .TPREL_LO12_I,
-                .tp_lo_s => .TPREL_LO12_S,
-            };
+            const kind = inFile(r.kind);
             const low = r.kind == .pc_lo_i or r.kind == .pc_lo_s;
             const sym: u32 = if (low) blk: {
                 var k = labels.items.len;
@@ -198,6 +190,79 @@ pub const Code = struct {
             }, zo);
         }
     }
+    /// As ELF calls it.
+    fn inFile(kind: text.Kind) std.elf.R_RISCV {
+        return switch (kind) {
+            .call => .CALL_PLT,
+            .jal => .JAL,
+            .branch => .BRANCH,
+            .hi => .HI20,
+            .lo_i => .LO12_I,
+            .lo_s => .LO12_S,
+            .pc_hi => .PCREL_HI20,
+            .got_hi => .GOT_HI20,
+            .tls_got_hi => .TLS_GOT_HI20,
+            .tls_gd_hi => .TLS_GD_HI20,
+            .pc_lo_i => .PCREL_LO12_I,
+            .pc_lo_s => .PCREL_LO12_S,
+            .tp_hi => .TPREL_HI20,
+            .tp_add => .TPREL_ADD,
+            .tp_lo_i => .TPREL_LO12_I,
+            .tp_lo_s => .TPREL_LO12_S,
+        };
+    }
+    /// The same for the newer linker.
+    fn emit2(c: *const Code, lf: *link.File, pt: Zcu.PerThread, atom_index: link.File.AtomId, w: *std.Io.Writer) link.EmitError!void {
+        const gpa = pt.zcu.gpa;
+        const elf = lf.cast(.elf2).?;
+        const first_point: i64 = @intCast(pt.zcu.fuzz_points.items.len);
+        try w.writeAll(c.bytes);
+        // The instructions with an upper half, and what stands for them in an object.
+        const Upper = struct { at: u32, kind: std.elf.R_RISCV, sym: link.File.SymbolId, addend: i64, label: ?link.File.SymbolId };
+        var uppers: std.ArrayList(Upper) = .empty;
+        defer uppers.deinit(gpa);
+        for (c.relocs) |r| {
+            const kind = inFile(r.kind);
+            if (r.kind == .pc_lo_i or r.kind == .pc_lo_s) {
+                var k = uppers.items.len;
+                const upper = while (k > 0) {
+                    k -= 1;
+                    if (uppers.items[k].at == r.hi) break uppers.items[k];
+                } else unreachable; // both halves are made together
+                if (upper.label) |label| {
+                    try elf.addAtomReloc(atom_index, r.at, label, 0, .{ .RISCV = kind });
+                } else {
+                    try elf.addRiscvLowReloc(atom_index, r.at, @as(i64, r.at) - r.hi, upper.kind, upper.sym, upper.addend, r.kind == .pc_lo_s);
+                }
+                continue;
+            }
+            const sym: link.File.SymbolId = switch (r.target) {
+                .nav => |x| try lf.navSymbol(x),
+                .uav => |x| try lf.uavSymbol(pt, x.val, Type.fromInterned(x.orig_ty).ptrAlignment(pt.zcu)),
+                .lazy => |x| try elf.lazySymbol(x),
+                .name => |x| try elf.externSymbol(.{
+                    .name = c.names[x.at..][0..x.len],
+                    .lib_name = null,
+                    .type = switch (r.kind) {
+                        .call, .jal, .branch => .FUNC,
+                        else => .NOTYPE,
+                    },
+                }),
+            };
+            const addend = if (r.count) r.off + first_point else r.off;
+            switch (r.kind) {
+                .pc_hi, .got_hi, .tls_got_hi, .tls_gd_hi => try uppers.append(gpa, .{
+                    .at = r.at,
+                    .kind = kind,
+                    .sym = sym,
+                    .addend = addend,
+                    .label = if (elf.needsRiscvLabels()) try elf.riscvLabel(atom_index, r.at) else null,
+                }),
+                else => {},
+            }
+            try elf.addAtomReloc(atom_index, r.at, sym, addend, .{ .RISCV = kind });
+        }
+    }
 };
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
@@ -218,7 +283,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // What takes the Zbb extension is a few more instructions without it.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
+        .can = .{ .strict = @import("../../cfront/cfront.sig").strict(&target.cpu), .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
         .arch = .{ .riscv64 = abi },
         .registers = if (few) &few_registers else &registers,
         .va_list = .{ .kind = .pointer, .max_align = if (abi.word == 8) 16 else if (few) 4 else 8 },
@@ -231,7 +296,6 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What makes any function impossible, or null.
 fn missing(target: *const std.Target) ?[]const u8 {
     if (target.cpu.has(.riscv, .e) and target.cpu.has(.riscv, .d)) return "the extensions E and D together are";
-    if (target.cpu.arch.endian() != .little) return "big-endian memory is";
     return null;
 }
 fn hasAtomics(target: *const std.Target) bool {
@@ -243,14 +307,19 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf) == null) return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
-    if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf) == null and lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "RISC-V: {t} files are not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
+    if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     cx.func = &func;
     var out: Code = undefined;
     front.why = "too large";
-    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: not supported: {s}", .{front.why});
+    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, mod, func.ty, &out);
+        return out;
+    }
+    return zcu.codegenFail(func.owner_nav, "RISC-V: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -326,7 +395,7 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (b.tySize(ret) > 2 * x.word) {
+            if (b.tySize(ret) > 2 * x.word and !x.inFloats(b, ret, c)) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0) } };
                 s.gp = 1;
             } else {
@@ -352,17 +421,23 @@ pub const Abi = struct {
         out.stack_align = x.stackAlign();
     }
 
+    /// Whether a result has float registers. Two doubles do, and are four words of a processor of 32 bits.
+    fn inFloats(x: Abi, b: *front.Build, ty: Type, c: bool) bool {
+        var p: Parts = .{};
+        if (x.float == 0 or !x.parts(b, ty, 0, &p) or p.n == 0) return false;
+        for (p.size[0..p.n], p.float[0..p.n]) |n, float| if (float and n == 2 and !c) return false;
+        return p.float[0] or (p.n == 2 and p.float[1]);
+    }
+
     /// `named`: not a variable argument. `c`: another language's compiler has to agree.
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool, c: bool) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };
         const zcu = b.cg.pt.zcu;
-        if (c and ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
         const size = b.tySize(ty);
-        if (size > 2 * x.word) {
-            r.by_ref = true;
-            try x.words(s, &r.pieces, x.word, x.word, false, named);
-            return r;
-        }
+        // Only the size of a vector counts. One of a few bytes is a number, whose lowest byte C has at the
+        // other end of the register then.
+        if (c and ty.zigTypeTag(zcu) == .vector and b.f.big and (size < x.word or ty.childType(zcu).zigTypeTag(zcu) == .bool))
+            return no("a vector of a few bytes or of bool in a function of the C convention");
         var p: Parts = .{};
         if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
             var floats: u8 = 0;
@@ -399,10 +474,25 @@ pub const Abi = struct {
                 return r;
             }
         }
+        if (size > 2 * x.word) {
+            r.by_ref = true;
+            try x.words(s, &r.pieces, x.word, x.word, false, named);
+            return r;
+        }
         // A number of 64 bits stays one where both halves of it are next to each other.
         const whole = x.word == 4 and size > 4 and if (b.flat(ty)) |fl| fl.n == 1 else false;
         try x.words(s, &r.pieces, size, b.tyAlign(ty).toByteUnits().?, whole, named);
+        // Registers hold memory as a load of a whole register does; only numbers are at the lower end.
+        r.pieces.left = b.f.big and isAggregate(b, ty);
         return r;
+    }
+    fn isAggregate(b: *front.Build, ty: Type) bool {
+        const zcu = b.cg.pt.zcu;
+        return switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => ty.containerLayout(zcu) != .@"bitpack",
+            .array => true,
+            else => false,
+        };
     }
     /// General registers, then the stack.
     fn words(x: Abi, s: *State, r: *front.Pieces, size: u64, al: u64, whole: bool, named: bool) Error!void {
@@ -534,7 +624,7 @@ const Job = struct {
         if (abi.word == 4) f.halves = &halves;
         const lib: ?riscv.Lib = if (cpu.has(.riscv, .m)) null else try libOf(&b, abi);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        try opt.optimize(&f, &s, .{ .bytes = 0, .off = front.passesOff(zcu.comp) });
         if (abi.word == 4) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);
@@ -563,6 +653,10 @@ const Job = struct {
             switch (x) {
                 .breakpoint => m.* = if (short) 2 else 4,
                 .count => m.* = 20,
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, short);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -634,11 +728,19 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
     const T = ir.Halves.Helper;
     const S = struct {
         b: *front.Build,
-        fn helper(x: @This(), name: []const u8, arg0: u32, back: bool) Error!T {
+        /// `pair`: the first argument that is the lower half of a number, before its upper one; the
+        /// two after them are such a number again in a division.
+        fn helper(x: @This(), name: []const u8, arg0: u32, pair: ?u8, back: bool) Error!T {
             var h: T = .{ .sym = try x.b.number(.{ .name = name }) };
             for (&h.args, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
             h.args[0] = arg0;
             if (back) h.ret = .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
+            // Two registers next to each other hold a number as memory does.
+            if (x.b.f.big) {
+                if (pair) |k| std.mem.swap(u32, &h.args[k], &h.args[k + 1]);
+                if (pair == 0) std.mem.swap(u32, &h.args[2], &h.args[3]);
+                if (back) std.mem.swap(u32, &h.ret[0], &h.ret[1]);
+            }
             return h;
         }
     };
@@ -649,19 +751,19 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
     return .{
         .gp_clobber = c.gp,
         .sse_clobber = c.sse,
-        .udiv = try s.helper("__udivdi3", first, true),
-        .sdiv = try s.helper("__divdi3", first, true),
-        .urem = try s.helper("__umoddi3", first, true),
-        .srem = try s.helper("__moddi3", first, true),
+        .udiv = try s.helper("__udivdi3", first, 0, true),
+        .sdiv = try s.helper("__divdi3", first, 0, true),
+        .urem = try s.helper("__umoddi3", first, 0, true),
+        .srem = try s.helper("__moddi3", first, 0, true),
         // `context` has no float that would be passed in general registers.
-        .from_f32 = if (abi.float >= 4) try s.helper("__fixsfdi", float, true) else .{},
-        .from_f64 = if (abi.float >= 8) try s.helper("__fixdfdi", float, true) else .{},
+        .from_f32 = if (abi.float >= 4) try s.helper("__fixsfdi", float, null, true) else .{},
+        .from_f64 = if (abi.float >= 8) try s.helper("__fixdfdi", float, null, true) else .{},
         // In registers in the order of `ir.Halves`: named arguments need no even one.
-        .load = try s.helper("__atomic_load_8", first, true),
-        .store = try s.helper("__atomic_store_8", first, false),
-        .swap = try s.helper("__atomic_exchange_8", first, true),
-        .fetchadd = try s.helper("__atomic_fetch_add_8", first, true),
-        .cas = try s.helper("__atomic_compare_exchange_8", first, false),
+        .load = try s.helper("__atomic_load_8", first, null, true),
+        .store = try s.helper("__atomic_store_8", first, 1, false),
+        .swap = try s.helper("__atomic_exchange_8", first, 1, true),
+        .fetchadd = try s.helper("__atomic_fetch_add_8", first, 1, true),
+        .cas = try s.helper("__atomic_compare_exchange_8", first, 2, false),
     };
 }
 /// What it does for a processor without M.
@@ -784,6 +886,12 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
             }
         }
     }
+    // The second registers of integers of 64 bits.
+    for (a.places[n..]) |p| if (p == .reg) if (p.reg.save) |off| {
+        if (nt == tail.len) return no("outputs of inline assembly");
+        tail[nt] = .{ .op = .sw, .b = number(p.reg.loc), .a = number(a.save_at), .imm = off };
+        nt += 1;
+    };
     const cpu = &cx.target.cpu;
     var c = text.assemble(gpa, x.source, operands[0..n], .{
         .c = short,
@@ -792,6 +900,7 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
         .pic = cx.pt.zcu.comp.config.pic,
         .rv32 = cx.arch.riscv64.word == 4,
         .e = cx.arch.riscv64.few,
+        .big = cpu.arch.endian() == .big,
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsupported => return no(text.why),
@@ -961,7 +1070,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
                 .uav => |x| .{ .uav = x },
                 .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
                 .name => |x| try o.name(x),
-                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
+                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("address of a library function"),
             };
             // A variable of C's library may be in another file.
             try o.address(r.at, r.m.d, if (sym == .name) .table else reach(cx, sym), to, r.m.imm);
@@ -995,14 +1104,20 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
             },
             .count => {
                 // Its number is added when the function is written.
-                try o.address(r.at, t0, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                const counters: Code.Target = if (cx.pt.zcu.coverage.counters) |x| .{ .nav = x } else try o.name(coverage.counters_name);
+                try o.address(r.at, t0, .relative, counters, @intCast(points.items.len));
                 o.relocs.items[o.relocs.items.len - 2].count = true;
                 try o.put(r.at + 8, .{ .op = .lbu, .d = t1, .a = t0 });
                 try o.put(r.at + 12, .{ .op = .addi, .d = t1, .a = t1, .imm = 1 });
                 try o.put(r.at + 16, .{ .op = .sb, .b = t1, .a = t0 });
                 try points.append(gpa, r.at + 20);
             },
-            .uav, .lazy, .tls, .cas16, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const guard = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..guard.len], guard);
+            },
+            .uav, .lazy, .tls, .cas16, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 
@@ -1030,15 +1145,15 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
-/// the value in a0 and gives back the name's address and length there and in a1, or a null address.
+/// the value in a0, with 32 bits in a0 and a1, and gives back the name's address and length there and in a1, or a null address.
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf) == null) return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf) == null and lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "RISC-V: {t} files are not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "RISC-V: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "RISC-V without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "RISC-V: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.emit(lf, pt, atom_index, w);
@@ -1069,6 +1184,8 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
     var refs: [1]riscv.Code.Ref = undefined;
     var p: riscv.Code = .{ .m = list, .at = at, .size = size, .labels = labels, .bytes = bytes, .refs = &refs, .short = target.cpu.has(.riscv, .c) };
     const small = target.ptrBitWidth() == 32;
+    // Where the lower half of the 64 bits is.
+    const lower: u8 = if (small and target.cpu.arch.endian() == .big) a0 + 1 else a0;
     const S = struct {
         fn li(code: *riscv.Code, d: u8, x: i64, narrow: bool) Error!void {
             var buf: [as.li_max]M = undefined;
@@ -1089,11 +1206,11 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
         };
         const v = if (width >= 64) x else if (info.signedness == .signed) ir.signExtend(x, width) else ir.zeroExtend(x, width);
         try S.li(&p, t1, v, small);
-        try p.inst(.{ .op = .bne, .a = a0, .b = t1, .aux = @intCast(k) });
+        try p.inst(.{ .op = .bne, .a = lower, .b = t1, .aux = @intCast(k) });
         if (small and width > 32) {
-            // The upper half is in a1.
+            // The upper half is in the other one.
             try S.li(&p, t1, v >> 32, small);
-            try p.inst(.{ .op = .bne, .a = a0 + 1, .b = t1, .aux = @intCast(k) });
+            try p.inst(.{ .op = .bne, .a = a0 + a0 + 1 - lower, .b = t1, .aux = @intCast(k) });
         }
         if (as.fits12(off)) {
             try p.inst(.{ .op = .addi, .d = a0, .a = t0, .imm = off });

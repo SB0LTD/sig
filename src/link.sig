@@ -22,6 +22,7 @@ const Type = @import("Type.sig");
 const Value = @import("Value.sig");
 const dev = @import("dev.sig");
 const target_util = @import("target.sig");
+pub const Unused = @import("link/Unused.sig");
 const codegen = @import("codegen.sig");
 const crash_report = @import("crash_report.sig");
 
@@ -34,6 +35,8 @@ pub const aarch64 = @import("link/aarch64.sig");
 pub const arm = @import("link/arm.sig");
 pub const mips = @import("link/mips.sig");
 pub const avr = @import("link/avr.sig");
+pub const bpf = @import("link/bpf.sig");
+pub const bpf_kernel = @import("link/bpf_kernel.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
@@ -51,7 +54,6 @@ pub const Diags = struct {
     mutex: Io.Mutex,
     msgs: std.ArrayList(Msg),
     flags: Flags,
-    lld: std.ArrayList(Lld),
 
     pub const SourceLocation = union(enum) {
         none,
@@ -70,19 +72,6 @@ pub const Diags = struct {
 
         pub fn anySet(ef: Flags) bool {
             return @as(Int, @bitCast(ef)) > 0;
-        }
-    };
-
-    pub const Lld = struct {
-        /// Allocated with gpa.
-        msg: []const u8,
-        context_lines: []const []const u8 = &.{},
-
-        pub fn deinit(self: *Lld, gpa: Allocator) void {
-            for (self.context_lines) |line| gpa.free(line);
-            gpa.free(self.context_lines);
-            gpa.free(self.msg);
-            self.* = undefined;
         }
     };
 
@@ -124,14 +113,19 @@ pub const Diags = struct {
             comptime format: []const u8,
             args: anytype,
         ) Allocator.Error!void {
-            const gpa = err.diags.gpa;
-            const err_msg = &err.diags.msgs.items[err.index];
-            err_msg.msg = try gpa.print(format, args);
+            const diags = err.diags;
+            const msg = try diags.gpa.print(format, args);
+            // Another thread that adds an error can move `msgs`.
+            diags.mutex.lockUncancelable(diags.io);
+            defer diags.mutex.unlock(diags.io);
+            diags.msgs.items[err.index].msg = msg;
         }
 
         pub fn addNote(err: *ErrorWithNotes, comptime format: []const u8, args: anytype) void {
             const gpa = err.diags.gpa;
             const msg = gpa.print(format, args) catch return err.diags.setAllocFailure();
+            err.diags.mutex.lockUncancelable(err.diags.io);
+            defer err.diags.mutex.unlock(err.diags.io);
             const err_msg = &err.diags.msgs.items[err.index];
             assert(err.note_slot < err_msg.notes.len);
             err_msg.notes[err.note_slot] = .{ .msg = msg };
@@ -146,7 +140,6 @@ pub const Diags = struct {
             .mutex = .init,
             .msgs = .empty,
             .flags = .{},
-            .lld = .empty,
         };
     }
 
@@ -156,71 +149,12 @@ pub const Diags = struct {
         for (diags.msgs.items) |*item| item.deinit(gpa);
         diags.msgs.deinit(gpa);
 
-        for (diags.lld.items) |*item| item.deinit(gpa);
-        diags.lld.deinit(gpa);
 
         diags.* = undefined;
     }
 
     pub fn hasErrors(diags: *Diags) bool {
         return diags.msgs.items.len > 0 or diags.flags.anySet();
-    }
-
-    pub fn lockAndParseLldStderr(diags: *Diags, prefix: []const u8, stderr: []const u8) void {
-        const io = diags.io;
-
-        diags.mutex.lockUncancelable(io);
-        defer diags.mutex.unlock(io);
-
-        diags.parseLldStderr(prefix, stderr) catch diags.setAllocFailure();
-    }
-
-    fn parseLldStderr(
-        diags: *Diags,
-        prefix: []const u8,
-        stderr: []const u8,
-    ) Allocator.Error!void {
-        const gpa = diags.gpa;
-
-        var context_lines: std.ArrayList([]const u8) = .empty;
-        defer context_lines.deinit(gpa);
-
-        var current_err: ?*Lld = null;
-        var lines = mem.splitSequence(u8, stderr, if (builtin.os.tag == .windows) "\r\n" else "\n");
-        while (lines.next()) |line| {
-            if (line.len > prefix.len + ":".len and
-                mem.eql(u8, line[0..prefix.len], prefix) and line[prefix.len] == ':')
-            {
-                if (current_err) |err| {
-                    err.context_lines = try context_lines.toOwnedSlice(gpa);
-                }
-
-                var split = mem.splitSequence(u8, line, "error: ");
-                _ = split.first();
-
-                try diags.lld.ensureUnusedCapacity(gpa, 1);
-
-                const duped_msg = try gpa.print("{s}: {s}", .{ prefix, split.rest() });
-
-                current_err = diags.lld.addOneAssumeCapacity();
-                current_err.?.* = .{ .msg = duped_msg };
-            } else if (current_err != null) {
-                const context_prefix = ">>> ";
-                var trimmed = mem.trimEnd(u8, line, &std.ascii.whitespace);
-                if (mem.startsWith(u8, trimmed, context_prefix)) {
-                    trimmed = trimmed[context_prefix.len..];
-                }
-
-                if (trimmed.len > 0) {
-                    try context_lines.ensureUnusedCapacity(gpa, 1);
-                    context_lines.appendAssumeCapacity(try gpa.dupe(u8, trimmed));
-                }
-            }
-        }
-
-        if (current_err) |err| {
-            err.context_lines = try context_lines.toOwnedSlice(gpa);
-        }
     }
 
     pub fn fail(diags: *Diags, comptime format: []const u8, args: anytype) error{AlreadyReported} {
@@ -410,6 +344,8 @@ pub const File = struct {
     build_id: std.sig.BuildId,
     allow_shlib_undefined: bool,
     stack_size: u64,
+    /// Functions nothing has referred to yet.
+    unused: Unused = .{},
     post_prelink: bool = false,
     /// Hash of the assembly outside of functions that the output has (link/global_asm.sig).
     global_asm: ?u64 = null,
@@ -454,8 +390,8 @@ pub const File = struct {
         export_symbol_names: []const []const u8,
         global_base: ?u64,
         build_id: std.sig.BuildId,
-        hash_style: Lld.Elf.HashStyle,
-        sort_section: ?Lld.Elf.SortSection,
+        hash_style: Elf.Options.HashStyle,
+        sort_section: ?Elf.Options.SortSection,
         major_subsystem_version: ?u16,
         minor_subsystem_version: ?u16,
         gc_sections: ?bool,
@@ -522,7 +458,10 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+        /// Further options of the linker for Windows.
+        windows: WindowsOptions,
 
+        pub const WindowsOptions = @import("link/Coff/options.sig").Options;
         pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {
@@ -546,13 +485,6 @@ pub const File = struct {
         emit: Path,
         options: OpenOptions,
     ) !*File {
-        if (comp.config.use_lld) {
-            dev.check(.lld_linker);
-            assert(comp.zcu == null or comp.config.use_llvm);
-            // LLD does not support incremental linking.
-            const lld: *Lld = try .createEmpty(arena, comp, emit, options);
-            return &lld.base;
-        }
         switch (Tag.fromObjectFormat(&comp.root_mod.resolved_target.result, comp.config.use_new_linker)) {
             .plan9 => return error.UnsupportedObjectFormat,
             inline else => |tag| {
@@ -560,8 +492,6 @@ pub const File = struct {
                 const ptr = try tag.Type().open(arena, comp, emit, options);
                 return &ptr.base;
             },
-            .lld => unreachable, // not known from ofmt
-            .llvm => |tag| return createDummy(arena, tag, comp, emit),
         }
     }
 
@@ -571,12 +501,6 @@ pub const File = struct {
         emit: Path,
         options: OpenOptions,
     ) !*File {
-        if (comp.config.use_lld) {
-            dev.check(.lld_linker);
-            assert(comp.zcu == null or comp.config.use_llvm);
-            const lld: *Lld = try .createEmpty(arena, comp, emit, options);
-            return &lld.base;
-        }
         switch (Tag.fromObjectFormat(&comp.root_mod.resolved_target.result, comp.config.use_new_linker)) {
             .plan9 => return error.UnsupportedObjectFormat,
             inline else => |tag| {
@@ -584,25 +508,7 @@ pub const File = struct {
                 const ptr = try tag.Type().createEmpty(arena, comp, emit, options);
                 return &ptr.base;
             },
-            .lld => unreachable, // not known from ofmt
-            .llvm => |tag| return createDummy(arena, tag, comp, emit),
         }
-    }
-
-    fn createDummy(arena: Allocator, tag: Tag, comp: *Compilation, path: Path) Allocator.Error!*File {
-        const base = try arena.create(File);
-        base.* = .{
-            .tag = tag,
-            .comp = comp,
-            .emit = path,
-            .file = null,
-            .gc_sections = false,
-            .print_gc_sections = false,
-            .build_id = .none,
-            .allow_shlib_undefined = false,
-            .stack_size = 0,
-        };
-        return base;
     }
 
     pub fn cast(base: *File, comptime tag: Tag) if (dev.env.supports(tag.devFeature())) ?*tag.Type() else ?noreturn {
@@ -635,7 +541,6 @@ pub const File = struct {
         const gpa = comp.gpa;
         const io = comp.io;
         switch (base.tag) {
-            .lld, .llvm => assert(base.file == null),
             .elf, .macho, .wasm => {
                 dev.checkAny(&.{ .coff_linker, .elf_linker, .macho_linker, .plan9_linker, .wasm_linker });
                 if (base.file != null) return;
@@ -736,7 +641,6 @@ pub const File = struct {
         if (!base.canMakeExecutable())
             return;
         switch (base.tag) {
-            .lld, .llvm => assert(base.file == null),
             .elf => if (base.file) |f| {
                 dev.check(.elf_linker);
                 f.close(io);
@@ -819,7 +723,6 @@ pub const File = struct {
     pub fn getGlobalSymbol(base: *File, name: []const u8, lib_name: ?[]const u8) Error!SymbolId {
         log.debug("getGlobalSymbol '{s}' (expected in '{?s}')", .{ name, lib_name });
         switch (base.tag) {
-            .lld => unreachable,
             .spirv => unreachable,
             .c => unreachable,
             inline else => |tag| {
@@ -838,10 +741,7 @@ pub const File = struct {
     /// * `updateFunc`
     /// * `updateContainerType`
     /// * `updateLineNumber`
-    ///
-    /// Asserts that the ZCU is not using the LLVM backend.
     fn zcuFilesReady(base: *File, zcu: *const Zcu) Error!void {
-        assert(zcu.llvm_object == null);
         switch (base.tag) {
             else => {},
             inline .elf2 => |tag| {
@@ -852,7 +752,6 @@ pub const File = struct {
     }
 
     fn zcuFileRootTypeReady(base: *File, pt: Zcu.PerThread, file_index: Zcu.File.Index) Error!void {
-        assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
             else => {},
             inline .elf2 => |tag| {
@@ -862,15 +761,11 @@ pub const File = struct {
         }
     }
 
-    /// Asserts that the ZCU is not using the LLVM backend.
     fn updateNav(base: *File, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) Error!void {
-        assert(pt.zcu.llvm_object == null);
         const nav = pt.zcu.intern_pool.getNav(nav_index);
         assert(nav.resolved.?.value != .none);
 
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
@@ -879,11 +774,8 @@ pub const File = struct {
         }
     }
 
-    /// Never called when LLVM is codegenning the ZCU.
     fn updateContainerType(base: *File, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) Error!void {
-        assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
             else => {},
             inline .elf, .elf2, .c, .coff => |tag| {
                 dev.check(tag.devFeature());
@@ -893,8 +785,7 @@ pub const File = struct {
     }
 
     /// The active tag of `mir` is determined by the backend used for the module this function is in.
-    /// Never called when LLVM is codegenning the ZCU.
-    fn updateFunc(
+    pub fn updateFunc(
         base: *File,
         pt: Zcu.PerThread,
         func_index: InternPool.Index,
@@ -903,10 +794,7 @@ pub const File = struct {
         /// take ownership of an embedded slice and replace it with `&.{}` in `mir`.
         mir: *codegen.AnyMir,
     ) Error!void {
-        assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
@@ -917,9 +805,7 @@ pub const File = struct {
 
     /// On an incremental update, fixup the line number of all `Nav`s at the given `TrackedInst`, because
     /// its line number has changed. The ZIR instruction `ti_id` has tag `.declaration`.
-    /// Never called when LLVM is codegenning the ZCU.
     fn updateLineNumber(base: *File, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index, line: u32) Error!void {
-        assert(pt.zcu.llvm_object == null);
         {
             const ti = ti_id.resolveFull(&pt.zcu.intern_pool).?;
             const file = pt.zcu.fileByIndex(ti.file);
@@ -941,8 +827,6 @@ pub const File = struct {
             }
         }
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .plan9 => unreachable,
             .spirv => {},
             .coff => {},
@@ -955,9 +839,7 @@ pub const File = struct {
     }
 
     fn lostTracking(base: *File, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index) Error!void {
-        assert(base.comp.zcu.?.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
             .plan9 => unreachable,
             else => {},
             inline .elf2 => |tag| {
@@ -986,8 +868,8 @@ pub const File = struct {
         const io = base.comp.io;
         base.releaseLock();
         if (base.file) |f| f.close(io);
+        base.unused.deinit(base.comp.zcu, base.comp.gpa);
         switch (base.tag) {
-            .llvm => {},
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
@@ -1007,7 +889,6 @@ pub const File = struct {
     }
 
     pub fn updateErrorData(base: *File, pt: Zcu.PerThread) Error!void {
-        if (base.comp.zcu.?.llvm_object != null) return;
         switch (base.tag) {
             else => {},
             inline .elf2, .coff, .macho2 => |tag| {
@@ -1026,12 +907,9 @@ pub const File = struct {
         const comp = base.comp;
         const io = comp.io;
         if (comp.clang_preprocessor_mode == .yes or comp.clang_preprocessor_mode == .pch) {
-            dev.check(.clang_command);
+            dev.check(.c_compiler);
             const emit = base.emit;
-            // TODO: avoid extra link step when it's just 1 object file (the `zig cc -c` case)
-            // Until then, we do `lld -r -o output.o input.o` even though the output is the same
-            // as the input. For the preprocessing case (`zig cc -E -o foo`) we copy the file
-            // to the final location. See also the corresponding TODO in Coff linking.
+            // Nothing is linked: `sig cc -E -o foo` copies the preprocessed file to its place.
             assert(comp.c_objects.items.len == 1);
             const the_key = comp.c_objects.items[0];
             const cached_pp_file_path = the_key.status.success.object_path;
@@ -1051,7 +929,6 @@ pub const File = struct {
         assert(base.post_prelink);
         try @import("link/global_asm.sig").add(base, arena);
         switch (base.tag) {
-            .llvm => {},
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
@@ -1065,27 +942,28 @@ pub const File = struct {
     /// `export_indices` contains the index of every export from the ZCU which should be performed
     /// on this update. "Removal" of exports is signaled implicitly by the export being in this
     /// slice on one update but not the next.
-    ///
-    /// Never called when LLVM is codegenning the ZCU.
     pub fn updateExports(
         base: *File,
         pt: Zcu.PerThread,
         export_indices: []const Zcu.Export.Index,
     ) Error!void {
-        assert(pt.zcu.llvm_object == null);
 
         crash_report.LinkerOp.start(base);
         defer crash_report.LinkerOp.stop(base);
 
+        for (export_indices) |index| switch (index.ptr(pt.zcu).exported) {
+            .nav => |nav| try Unused.want(base, nav),
+            .uav => {},
+        };
+        try Unused.release(base, pt);
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .plan9 => unreachable,
             inline else => |tag| {
                 dev.check(tag.devFeature());
-                return @as(*tag.Type(), @fieldParentPtr("base", base)).updateExports(pt, export_indices);
+                try @as(*tag.Type(), @fieldParentPtr("base", base)).updateExports(pt, export_indices);
             },
         }
+        try Unused.release(base, pt);
     }
 
     pub const RelocInfo = struct {
@@ -1101,12 +979,8 @@ pub const File = struct {
         };
     };
 
-    /// Never called when LLVM is codegenning the ZCU.
     pub fn relocSymAddr(base: *File, reloc_info: RelocInfo) Error!void {
-        assert(base.comp.zcu.?.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
@@ -1119,17 +993,13 @@ pub const File = struct {
         }
     }
 
-    /// Never called when LLVM is codegenning the ZCU.
     pub fn uavSymbol(
         base: *File,
         pt: Zcu.PerThread,
         uav_val: InternPool.Index,
         uav_align: InternPool.Alignment,
     ) Error!SymbolId {
-        assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
@@ -1142,12 +1012,9 @@ pub const File = struct {
         }
     }
 
-    /// Never called when LLVM is codegenning the ZCU.
     pub fn navSymbol(base: *File, nav: InternPool.Nav.Index) Error!SymbolId {
-        assert(base.comp.zcu.?.llvm_object == null);
+        try Unused.want(base, nav);
         switch (base.tag) {
-            .lld => unreachable,
-            .llvm => unreachable,
             .c => unreachable,
             .spirv => unreachable,
             .wasm => unreachable,
@@ -1176,8 +1043,6 @@ pub const File = struct {
             .wasm,
             .spirv,
             .plan9,
-            .lld,
-            .llvm,
             .spork8,
             .sb0,
             => return .unimplemented,
@@ -1190,7 +1055,6 @@ pub const File = struct {
 
     /// Opens a path as an object file and parses it into the linker.
     fn openLoadObject(base: *File, path: Path) anyerror!void {
-        if (base.tag == .lld) return;
         const io = base.comp.io;
         const diags = &base.comp.link_diags;
         const input = try openObjectInput(io, diags, path);
@@ -1200,7 +1064,6 @@ pub const File = struct {
 
     /// Opens a path as a static library and parses it into the linker.
     fn openLoadArchive(base: *File, path: Path, must_link: bool) anyerror!void {
-        if (base.tag == .lld) return;
         const io = base.comp.io;
         const archive = try openObject(io, path, must_link, false);
         errdefer archive.file.close(io);
@@ -1209,7 +1072,6 @@ pub const File = struct {
 
     /// Opens a path as a static library and parses it into the linker. Allows GNU ld scripts.
     fn openLoadArchiveQuery(base: *File, path: Path, query: UnresolvedInput.Query) anyerror!void {
-        if (base.tag == .lld) return;
         const io = base.comp.io;
         const archive = try openObject(io, path, query.must_link, query.hidden);
         errdefer archive.file.close(io);
@@ -1227,7 +1089,6 @@ pub const File = struct {
     /// Opens a path as a shared library and parses it into the linker.
     /// Handles GNU ld scripts.
     fn openLoadDso(base: *File, path: Path, query: UnresolvedInput.Query) anyerror!void {
-        if (base.tag == .lld) return;
         const io = base.comp.io;
         const dso = try openDso(io, path, query.needed, query.weak, query.reexport);
         errdefer dso.file.close(io);
@@ -1287,15 +1148,13 @@ pub const File = struct {
     }
 
     pub fn loadInput(base: *File, input: Input) anyerror!void {
-        if (base.tag != .lld) {
-            assert(!base.post_prelink);
-        }
+        assert(!base.post_prelink);
         switch (base.tag) {
             inline else => |tag| {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).loadInput(input);
             },
-            .c, .spork8, .plan9, .lld, .llvm => {},
+            .c, .spork8, .plan9 => {},
         }
     }
 
@@ -1355,12 +1214,7 @@ pub const File = struct {
     /// Called when all linker inputs have been sent via `loadInput`. After
     /// this, `loadInput` will not be called anymore.
     pub fn prelink(base: *File) Error!void {
-        // The guard on this assertion is a temporary hack to make the LLVM backend with LLD work with
-        // `-fincremental`. This works only because `File.Lld` does nothing in prelink.
-        // Related: https://codeberg.org/ziglang/zig/issues/32081
-        if (base.tag != .lld) {
-            assert(!base.post_prelink);
-        }
+        assert(!base.post_prelink);
 
         switch (base.tag) {
             inline .elf2, .coff, .macho2, .wasm, .c => |tag| {
@@ -1383,7 +1237,7 @@ pub const File = struct {
 
     /// Legacy function for old linker code
     pub fn copyRangeAll2(io: Io, src_file: Io.File, dst_file: Io.File, old_offset: u64, new_offset: u64, size: u64) !void {
-        var write_buffer: [2048]u8 = undefined;
+        var write_buffer: [1 << 16]u8 = undefined;
         var file_reader = src_file.reader(io, &.{});
         file_reader.pos = old_offset;
         var file_writer = dst_file.writer(io, &write_buffer);
@@ -1408,7 +1262,6 @@ pub const File = struct {
         coff,
         elf,
         elf2,
-        llvm,
         macho,
         macho2,
         c,
@@ -1417,20 +1270,17 @@ pub const File = struct {
         spork8,
         sb0,
         plan9,
-        lld,
 
         pub fn Type(comptime tag: Tag) type {
             return switch (tag) {
                 .coff => Coff,
                 .elf => Elf,
                 .elf2 => Elf2,
-                .llvm => File,
                 .macho => MachO,
                 .macho2 => MachO2,
                 .c => C,
                 .wasm => Wasm,
                 .spirv => Spirv,
-                .lld => Lld,
                 .plan9 => unreachable,
                 .spork8 => Spork8,
                 .sb0 => Sb0,
@@ -1441,21 +1291,21 @@ pub const File = struct {
             return switch (target.ofmt) {
                 .coff => .coff,
                 .elf => if (use_new_linker) .elf2 else .elf,
-                .llvmbc, .llvmir => .llvm,
+                .llvmbc, .llvmir => unreachable, // refused when the command line is read
                 .macho => if (use_new_linker) .macho2 else .macho,
                 .wasm => .wasm,
                 .plan9 => .plan9,
                 .c => .c,
                 .spirv => .spirv,
-                .hex => @panic("TODO implement hex object format"),
+                // See `Config.Image`: programs are linked as ELF.
+                .hex => unreachable,
                 // Both `.sb0` and `.spork8` are raw bare-machine-code linkers.
                 // The native SB0 target (`aarch64-sb0`) uses the SB0 linker,
                 // which emits the SB0X/SB0K container with its bounded segment
                 // layout and reset-vector-first placement; spork8 has a linker
-                // of its own that emits flat machine code. Everything else is
-                // linked as ELF, and the ELF linker then writes only the loaded
-                // contents.
-                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else .elf,
+                // of its own that emits flat machine code. Everything else has
+                // the format ELF here: `Config.Image`.
+                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else unreachable,
             };
         }
 
@@ -1532,7 +1382,6 @@ pub const File = struct {
         return base.comp.zcu.?.codegenFail(nav_index, format, args);
     }
 
-    pub const Lld = @import("link/Lld.sig");
     pub const C = @import("link/C.sig");
     pub const Coff = @import("link/Coff.sig");
     pub const Spork8 = @import("link/Spork8.sig");
@@ -1601,12 +1450,7 @@ pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
         return;
     };
 
-    // The guard on this assertion is a temporary hack to make the LLVM backend with LLD work with
-    // `-fincremental`. This works only because `File.Lld` does nothing in prelink.
-    // Related: https://codeberg.org/ziglang/zig/issues/32081
-    if (base.tag != .lld) {
-        assert(!base.post_prelink);
-    }
+    assert(!base.post_prelink);
 
     var timer = comp.startTimer();
     defer if (timer.finish(io)) |ns| {
@@ -1900,7 +1744,6 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
 
     const maybe_nav: ?InternPool.Nav.Index = switch (task) {
         .files_ready => {
-            if (zcu.llvm_object != null) return;
             const lf = comp.bin_file orelse return;
             lf.zcuFilesReady(zcu) catch |err| switch (err) {
                 error.Canceled => io.recancel(),
@@ -1910,7 +1753,6 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             return;
         },
         .file_root_type_ready => |file_index| nav: {
-            if (zcu.llvm_object != null) return;
             const lf = comp.bin_file orelse return;
             lf.zcuFileRootTypeReady(pt, file_index) catch |err| switch (err) {
                 error.Canceled => io.recancel(),
@@ -1923,11 +1765,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const fqn_slice = ip.getNav(nav_index).fqn.toSlice(ip);
             const nav_prog_node = comp.link_prog_node.start(fqn_slice, 0);
             defer nav_prog_node.end();
-            if (zcu.llvm_object) |llvm_object| {
-                llvm_object.updateNav(pt, nav_index) catch |err| switch (err) {
-                    error.OutOfMemory => diags.setAllocFailure(),
-                };
-            } else if (comp.bin_file) |lf| {
+            if (comp.bin_file) |lf| {
                 lf.updateNav(pt, nav_index) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
                     error.AlreadyReported => return,
@@ -1944,7 +1782,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
                     return;
                 },
             };
-            defer mir.deinit(zcu);
+            var held = false;
+            defer if (!held) mir.deinit(zcu);
             timer.@"resume"(io);
 
             const nav = zcu.funcInfo(func).owner_nav;
@@ -1953,9 +1792,9 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const nav_prog_node = comp.link_prog_node.start(fqn_slice, 0);
             defer nav_prog_node.end();
 
-            assert(zcu.llvm_object == null); // LLVM codegen doesn't produce MIR
             if (comp.bin_file) |lf| {
-                lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
+                held = Unused.hold(lf, func, nav, mir) catch return diags.setAllocFailure();
+                if (!held) lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
                     error.AlreadyReported => return,
                     error.OutOfMemory => return diags.setAllocFailure(),
@@ -1967,43 +1806,40 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const fqn = Type.fromInterned(container_update.ty).containerTypeName(ip).fqn.toSlice(ip);
             const ty_prog_node = comp.link_prog_node.start(fqn, 0);
             defer ty_prog_node.end();
-            (if (zcu.llvm_object) |llvm_object|
-                llvm_object.updateContainerType(pt, container_update.ty, container_update.success)
-            else if (comp.bin_file) |lf|
-                lf.updateContainerType(pt, container_update.ty, container_update.success)) catch |err| switch (err) {
-                error.OutOfMemory => diags.setAllocFailure(),
-                error.Canceled => io.recancel(),
-                error.AlreadyReported => {},
-            };
+            if (comp.bin_file) |lf| {
+                lf.updateContainerType(pt, container_update.ty, container_update.success) catch |err| switch (err) {
+                    error.OutOfMemory => diags.setAllocFailure(),
+                    error.Canceled => io.recancel(),
+                    error.AlreadyReported => {},
+                };
+            }
             break :nav null;
         },
         .debug_update_line_number => |line_update| nav: {
             const nav_prog_node = comp.link_prog_node.start("Update line number", 0);
             defer nav_prog_node.end();
-            if (pt.zcu.llvm_object == null) {
-                if (comp.bin_file) |lf| {
-                    lf.updateLineNumber(pt, line_update.inst, line_update.line) catch |err| switch (err) {
-                        error.OutOfMemory => diags.setAllocFailure(),
-                        else => |e| log.err("update line number failed: {t}", .{e}),
-                    };
-                }
+            if (comp.bin_file) |lf| {
+                lf.updateLineNumber(pt, line_update.inst, line_update.line) catch |err| switch (err) {
+                    error.OutOfMemory => diags.setAllocFailure(),
+                    else => |e| log.err("update line number failed: {t}", .{e}),
+                };
             }
             break :nav null;
         },
         .lost_tracking => |ti| nav: {
             const nav_prog_node = comp.link_prog_node.start("Lost tracking", 0);
             defer nav_prog_node.end();
-            if (pt.zcu.llvm_object == null) {
-                if (comp.bin_file) |lf| {
-                    lf.lostTracking(pt, ti) catch |err| switch (err) {
-                        error.OutOfMemory => diags.setAllocFailure(),
-                        else => |e| log.err("lost tracking failed: {t}", .{e}),
-                    };
-                }
+            if (comp.bin_file) |lf| {
+                lf.lostTracking(pt, ti) catch |err| switch (err) {
+                    error.OutOfMemory => diags.setAllocFailure(),
+                    else => |e| log.err("lost tracking failed: {t}", .{e}),
+                };
             }
             break :nav null;
         },
     };
+
+    releaseUnused(comp, pt);
 
     if (timer.finish(io)) |ns_link| report_time: {
         comp.mutex.lockUncancelable(io);
@@ -2023,8 +1859,32 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         }
     }
 }
+fn releaseUnused(comp: *Compilation, pt: Zcu.PerThread) void {
+    const lf = comp.bin_file orelse return;
+    Unused.release(lf, pt) catch |err| switch (err) {
+        error.Canceled => comp.io.recancel(),
+        error.AlreadyReported => {},
+        error.OutOfMemory => comp.link_diags.setAllocFailure(),
+    };
+}
 pub fn doIdleTask(comp: *Compilation) Error!bool {
     return if (comp.bin_file) |lf| lf.idle() else false;
+}
+/// Constants that are written only now can name functions as well. The linker thread is done.
+pub fn finishUnused(pt: Zcu.PerThread) void {
+    const comp = pt.zcu.comp;
+    const lf = comp.bin_file orelse return;
+    if (!Unused.applies(lf)) return;
+    while (true) {
+        releaseUnused(comp, pt);
+        const more = lf.idle() catch |err| switch (err) {
+            error.Canceled => return comp.io.recancel(),
+            error.AlreadyReported => return,
+            error.OutOfMemory => return comp.link_diags.setAllocFailure(),
+        };
+        if (!more and lf.unused.seen == lf.unused.wanted.count()) break;
+    }
+    Unused.finish(lf) catch comp.link_diags.setAllocFailure();
 }
 /// After the main pipeline is done, but before flush, the compilation may need to link one final
 /// `Nav` into the binary: the `builtin.test_functions` value. Since the link thread isn't running
@@ -2033,11 +1893,7 @@ pub fn linkTestFunctionsNav(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) 
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const diags = &comp.link_diags;
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateNav(pt, nav_index) catch |err| switch (err) {
-            error.OutOfMemory => diags.setAllocFailure(),
-        };
-    } else if (comp.bin_file) |lf| {
+    if (comp.bin_file) |lf| {
         lf.updateNav(pt, nav_index) catch |err| switch (err) {
             error.Canceled => comp.io.recancel(),
             error.AlreadyReported => return,
@@ -3136,15 +2992,6 @@ pub fn countObjectInputs(inputs: []const Input) usize {
         .res, .object, .archive => count += 1,
     };
     return count;
-}
-
-/// Returns the first input of type object or archive.
-pub fn firstObjectInput(inputs: []const Input) ?Input.Object {
-    for (inputs) |input| switch (input) {
-        .object, .archive => |obj| return obj,
-        .res, .dso, .tbd => continue,
-    };
-    return null;
 }
 
 pub const DarwinSdkVersion = bitpack struct(u32) {

@@ -11,10 +11,11 @@ const ir = opt.ir;
 const none = ir.none;
 const cpu = opt.m68k;
 const as = cpu.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
+const soft = @import("soft.sig");
 const isOwn = @import("more_text.sig").isOwn;
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -36,7 +37,7 @@ const Text = struct {
         },
     };
 
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     items: std.ArrayList(as.M) = .empty,
@@ -103,8 +104,7 @@ const Text = struct {
             const m = &list[k];
             if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                 t.loc = m.loc;
-                const where = t.l.locs.items[m.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(m.loc);
             }
             open = switch (m.op) {
                 .bra, .jmp, .jmp_sym, .rts, .rtd, .rte, .rtr, .illegal => false,
@@ -182,10 +182,11 @@ const Text = struct {
     }
 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const pic = m.o.pic or m.o.pie;
+    try soft.run(l);
     const how = try l.arena.alloc(as.How, m.syms.items.len);
     for (how, m.syms.items) |*h, *x| h.* = switch (x.kind) {
         .blob => .absolute,
@@ -198,11 +199,13 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     var t: Text = .{ .l = l, .m = m, .number = m.number };
     try cpu.generate(f, s, .{
         .saved_gp = saved.gp,
-        .saved_sse = saved.sse,
+        .saved_sse = if (m.o.soft) 0 else saved.sse,
+        .float = !m.o.soft,
         .round = m.m68k.round,
         .in_align = machine.stackAlign(.m68k),
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .dynamic = l.dynamic,
+        .probe = m.o.probe,
         .how = how,
     }, &t);
     try t.finish();

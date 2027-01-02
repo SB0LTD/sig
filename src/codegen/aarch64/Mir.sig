@@ -17,6 +17,8 @@ owned_reloc_names: []const [*:0]const u8 = &.{},
 marks: []const Mark = &.{},
 /// The names of variables in `marks`.
 mark_names: []const u8 = &.{},
+/// Where variables are in optimized code. Points count the instructions of the body in front of them.
+places: @import("../debug_places.sig").Places = .{},
 
 pub const Mark = struct {
     /// How many instructions of the body follow.
@@ -117,6 +119,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.owned_reloc_names);
     gpa.free(mir.marks);
     gpa.free(mir.mark_names);
+    mir.places.deinit(gpa);
     mir.* = undefined;
 }
 
@@ -159,19 +162,46 @@ fn emitAll(
         },
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
-    const code_len = mir.prologue.len + mir.body.len + mir.epilogue.len;
+    var wrapper: shell.Shell = .{};
+    if (shell.needed(target, zcu.typeToFunc(.fromInterned(func.ty)).?.cc)) wrapper = shell.make(zcu, mod, func.ty, null);
+    const code_len = wrapper.n / Instruction.size + mir.prologue.len + mir.body.len + mir.epilogue.len;
     const literals_align_gap = -%code_len & (@divExact(
         @as(u5, @intCast(func_align.minStrict(.@"16").toByteUnits().?)),
         Instruction.size,
     ) - 1);
     try w.rebase(w.end, Instruction.size * (code_len + literals_align_gap + mir.literals.len));
+    w.writeAll(wrapper.bytes()) catch unreachable;
     emitInstructionsForward(w, mir.prologue) catch unreachable;
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
     switch (debug_output) {
+        inline .dwarf2, .eh_frame => |dwarf| {
+            // The key for signed return addresses is said once for the whole program.
+            const branches = mod.branches();
+            const other_key = branches.sign != .none and branches.key_b != zcu.comp.root_mod.branches().key_b;
+            if (other_key or zcu.typeToFunc(.fromInterned(func.ty)).?.cc == .naked)
+                try frame.describeUnknown(dwarf)
+            else
+                try frame.describe(dwarf, w, wrapper.n, target.cpu.arch.endian() == .big);
+        },
+        .dwarf, .code_view, .none => {},
+    }
+    if (mir.places.vars.len != 0) {
+        const starts = try zcu.gpa.alloc(u32, mir.places.points.len);
+        defer zcu.gpa.free(starts);
+        for (mir.places.points, starts) |p, *start| start.* = body_end - Instruction.size * (@as(u32, @intCast(mir.body.len)) - p.at) - @intFromBool(p.less);
+        const endian = target.cpu.arch.endian();
+        switch (debug_output) {
+            .dwarf => |dwarf| try mir.places.describe(zcu.gpa, link.File.Dwarf.Loc, dwarf, starts, endian),
+            .dwarf2 => |dwarf| try mir.places.describe(zcu.gpa, link.File.Dwarf2.Loc, dwarf, starts, endian),
+            .code_view => |wip| try mir.places.describeCodeView(wip, starts),
+            .eh_frame, .none => {},
+        }
+    }
+    switch (debug_output) {
         .code_view => |wip| {
-            wip.setPrologueEnd(Instruction.size * mir.prologue.len);
+            wip.setPrologueEnd(wrapper.n + Instruction.size * mir.prologue.len);
             var it = std.mem.reverseIterator(mir.marks);
             while (it.next()) |mark| {
                 const pc = body_end - Instruction.size * mark.label;
@@ -293,7 +323,31 @@ fn emitAll(
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
 
-    for (mir.nav_relocs) |nav_reloc| try emitReloc(
+    // The other code models.
+    var far: Far = .{
+        .gpa = zcu.gpa,
+        .lf = lf,
+        .atom = atom_index,
+        .w = w,
+        .model = switch (mod.code_model) {
+            .tiny => .tiny,
+            .large => .large,
+            else => .small,
+        },
+    };
+    defer far.deinit();
+
+    for (mir.nav_relocs) |nav_reloc| if (ip.getNav(nav_reloc.nav).resolved.?.@"threadlocal" and
+        zcu.comp.config.any_non_single_threaded and
+        @import("../aarch64.sig").hasTlsDescriptor(zcu, nav_reloc.nav)) try emitDescriptorReloc(
+        lf,
+        zcu,
+        atom_index,
+        try lf.navSymbol(nav_reloc.nav),
+        mir.body[nav_reloc.reloc.label],
+        body_end - Instruction.size * (1 + nav_reloc.reloc.label),
+    ) else try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -306,6 +360,7 @@ fn emitAll(
         else if (@import("../aarch64.sig").isIndirect(target, ip, nav_reloc.nav)) .got_load else .direct,
     );
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -320,12 +375,15 @@ fn emitAll(
         .direct,
     );
     for (mir.lazy_relocs) |lazy_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
         if (lf.cast(.elf)) |ef|
             @fromBackingInt(@intCast(ef.zigObjectPtr().?.getOrCreateMetadataForLazySymbol(ef, pt, lazy_reloc.symbol) catch |err|
                 return zcu.codegenFail(func.owner_nav, "{s} creating lazy symbol", .{@errorName(err)})))
+        else if (lf.cast(.elf2)) |elf|
+            try elf.lazySymbol(lazy_reloc.symbol)
         else if (lf.cast(.macho)) |mf|
             @fromBackingInt(@intCast(mf.getZigObject().?.getOrCreateMetadataForLazySymbol(mf, pt, lazy_reloc.symbol) catch |err|
                 return zcu.codegenFail(func.owner_nav, "{s} creating lazy symbol", .{@errorName(err)})))
@@ -341,6 +399,7 @@ fn emitAll(
         .direct,
     );
     for (mir.global_relocs) |global_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -354,8 +413,12 @@ fn emitAll(
     for (0..mir.coverage.len) |number| {
         // `adrp`, `add`, then the counting
         const label = mir.coverage[mir.coverage.len - 1 - number];
-        const counters = try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
+        const counters = if (zcu.coverage.counters) |x|
+            try lf.navSymbol(x)
+        else
+            try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
         for ([_]u32{ label + 4, label + 3 }) |address_label| try emitReloc(
+            &far,
             lf,
             zcu,
             atom_index,
@@ -378,11 +441,14 @@ fn emitAll(
             w.buffered()[body_end - Instruction.size * (1 + literal_reloc.label) ..][0..Instruction.size],
         );
     }
+    try far.finish();
 }
 
 fn globalSymbol(lf: *link.File, zcu: *Zcu, owner_nav: InternPool.Nav.Index, name: [:0]const u8) !link.File.SymbolId {
     return if (lf.cast(.elf)) |ef|
         @fromBackingInt(@intCast(try ef.getGlobalSymbol(name, null)))
+    else if (lf.cast(.elf2)) |elf|
+        try elf.externSymbol(.{ .name = name, .lib_name = null, .type = .NOTYPE })
     else if (lf.cast(.macho)) |mf|
         @fromBackingInt(@intCast(try mf.getGlobalSymbol(name, null)))
     else if (lf.cast(.sb0)) |sb0|
@@ -421,7 +487,30 @@ fn emitInstruction(w: *std.Io.Writer, instruction: Instruction) !void {
     instruction.write(try w.writableArray(Instruction.size));
 }
 
+/// For an instruction of `tlsDescriptorCode`.
+fn emitDescriptorReloc(
+    lf: *link.File,
+    zcu: *Zcu,
+    atom_index: link.File.AtomId,
+    sym_index: link.File.SymbolId,
+    instruction: Instruction,
+    offset: u32,
+) !void {
+    const r_type: std.elf.R_AARCH64 = switch (instruction.decode()) {
+        else => unreachable,
+        .data_processing_immediate => |decoded| switch (decoded.decode()) {
+            else => unreachable,
+            .pc_relative_addressing => .TLSDESC_ADR_PAGE21,
+            .add_subtract_immediate => .TLSDESC_ADD_LO12,
+        },
+        .load_store => .TLSDESC_LD64_LO12,
+        .branch_exception_generating_system => .TLSDESC_CALL,
+    };
+    try Far.addReloc(lf, zcu.gpa, atom_index, offset, sym_index, 0, r_type);
+}
+
 fn emitReloc(
+    far: *Far,
     lf: *link.File,
     zcu: *Zcu,
     atom_index: link.File.AtomId,
@@ -433,6 +522,7 @@ fn emitReloc(
     /// (local-exec TLS: `add #hi12, lsl #12` then `add #lo12`); in Mach-O files, its descriptor.
     kind: enum { direct, got_load, tprel },
 ) !void {
+    if (kind != .tprel and try far.take(instruction, offset, sym_index, addend, if (kind == .got_load) .got_load else .direct)) return;
     const gpa = zcu.gpa;
     if (lf.cast(.coff)) |coff| return coff.addReloc(
         @bitCast(atom_index),
@@ -462,9 +552,7 @@ fn emitReloc(
     );
     switch (instruction.decode()) {
         else => unreachable,
-        .data_processing_immediate => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .data_processing_immediate => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode()) {
                 else => unreachable,
                 .pc_relative_addressing => |pc_relative_addressing| switch (pc_relative_addressing.group.op) {
@@ -490,11 +578,7 @@ fn emitReloc(
                     .sub => unreachable,
                 },
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
@@ -547,7 +631,8 @@ fn emitReloc(
             const kind_sb0: @TypeOf(sb0.*).RelocKind = switch (decoded.decode()) {
                 else => unreachable,
                 .pc_relative_addressing => |pc| switch (pc.group.op) {
-                    .adr, .adrp => .adr_prel_pg_hi21,
+                    .adr => .adr_prel_lo21,
+                    .adrp => .adr_prel_pg_hi21,
                 },
                 .add_subtract_immediate => |add_subtract_immediate| switch (kind) {
                     .direct, .got_load => .add_abs_lo12,
@@ -560,18 +645,12 @@ fn emitReloc(
             };
             try sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), kind_sb0);
         },
-        .branch_exception_generating_system => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .branch_exception_generating_system => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode().unconditional_branch_immediate.group.op) {
                 .b => .JUMP26,
                 .bl => .CALL26,
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
@@ -591,9 +670,7 @@ fn emitReloc(
         } else if (lf.cast(.sb0)) |sb0| {
             try sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), .branch26);
         },
-        .load_store => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .load_store => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode().register_unsigned_immediate.decode()) {
                 .integer => |integer| switch (integer.decode()) {
                     .unallocated, .prfm => unreachable,
@@ -633,11 +710,7 @@ fn emitReloc(
                     .got_load, .tprel => unreachable,
                 },
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
@@ -695,6 +768,9 @@ fn emitReloc(
 const Air = @import("../../Air.sig");
 const assert = std.safety.assert;
 const mir_log = std.log.scoped(.mir);
+const Far = @import("far.sig");
+const frame = @import("frame.sig");
+const shell = @import("../shell.sig");
 const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");
 const link = @import("../../link.sig");

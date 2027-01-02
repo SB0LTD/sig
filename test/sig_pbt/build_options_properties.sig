@@ -157,13 +157,7 @@ fn generateBuildOptionsToBuffer(
     buf: *[BUILD_OPTIONS_BUF_SIZE]u8,
 ) ![]const u8 {
     // 1. Read option flags with defaults
-    const have_llvm = build_ctx.options.getValue("enable-llvm") != null or
-        build_ctx.options.getValue("static-llvm") != null;
     const skip_non_native = optBool(&build_ctx.options, "skip-non-native", false);
-    const llvm_has_m68k = if (have_llvm) optBool(&build_ctx.options, "llvm-has-m68k", false) else false;
-    const llvm_has_csky = if (have_llvm) optBool(&build_ctx.options, "llvm-has-csky", false) else false;
-    const llvm_has_arc = if (have_llvm) optBool(&build_ctx.options, "llvm-has-arc", false) else false;
-    const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
     const log_level = logLevel(build_ctx.options.getValue("log"));
@@ -209,11 +203,6 @@ fn generateBuildOptionsToBuffer(
     const result = std.fmt.bufPrint(buf,
         \\pub const mem_leak_frames: u32 = {d};
         \\pub const skip_non_native: bool = {s};
-        \\pub const have_llvm: bool = {s};
-        \\pub const llvm_has_m68k: bool = {s};
-        \\pub const llvm_has_csky: bool = {s};
-        \\pub const llvm_has_arc: bool = {s};
-        \\pub const llvm_has_xtensa: bool = {s};
         \\pub const debug_gpa: bool = {s};
         \\pub const version: [:0]const u8 = "{s}";
         \\pub const sig_version: [:0]const u8 = "{s}";
@@ -262,11 +251,6 @@ fn generateBuildOptionsToBuffer(
     , .{
         mem_leak_frames,
         boolStr(skip_non_native),
-        boolStr(have_llvm),
-        boolStr(llvm_has_m68k),
-        boolStr(llvm_has_csky),
-        boolStr(llvm_has_arc),
-        boolStr(llvm_has_xtensa),
         boolStr(debug_gpa),
         version,
         sig_version_str,
@@ -438,9 +422,7 @@ fn randomBuildContext(random: std.Random, ctx: *Build_Context) void {
 
     // Randomly set boolean -D flags
     const bool_flags = [_][]const u8{
-        "skip-non-native",    "enable-llvm",       "static-llvm",
-        "llvm-has-m68k",      "llvm-has-csky",     "llvm-has-arc",
-        "llvm-has-xtensa",    "debug-allocator",   "debug-extensions",
+        "skip-non-native",    "debug-allocator",   "debug-extensions",
         "log",                "link-snapshot",     "tracy",
         "tracy-callstack",    "tracy-allocation",  "value-tracing",
         "strip",
@@ -504,15 +486,10 @@ test "property: generated file contains all required constants with correct type
             var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
             const output = try generateBuildOptionsToBuffer(&ctx, version, &buf);
 
-            // All 22 required constants with their expected type annotations
+            // All 17 required constants with their expected type annotations
             const expected = [_][]const u8{
                 "pub const mem_leak_frames: u32",
                 "pub const skip_non_native: bool",
-                "pub const have_llvm: bool",
-                "pub const llvm_has_m68k: bool",
-                "pub const llvm_has_csky: bool",
-                "pub const llvm_has_arc: bool",
-                "pub const llvm_has_xtensa: bool",
                 "pub const debug_gpa: bool",
                 "pub const version: [:0]const u8",
                 "pub const sig_version: [:0]const u8",
@@ -579,17 +556,6 @@ test "property: flag values are correctly forwarded with defaults" {
             var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
             const output = try generateBuildOptionsToBuffer(&ctx, version, &buf);
 
-            // Determine expected have_llvm: true iff enable-llvm or static-llvm is present
-            const have_llvm_expected = ctx.options.getValue("enable-llvm") != null or
-                ctx.options.getValue("static-llvm") != null;
-
-            // Verify have_llvm
-            const have_llvm_actual = parseBoolConst(output, "have_llvm") orelse return error.CapacityExceeded;
-            if (have_llvm_actual != have_llvm_expected) {
-                std.debug.print("have_llvm mismatch: expected={}, actual={}\n", .{ have_llvm_expected, have_llvm_actual });
-                return error.CapacityExceeded;
-            }
-
             // Simple boolean flags: (option_key, output_const_name, default)
             const Flag = struct { key: []const u8, name: []const u8, default: bool };
             const simple_flags = [_]Flag{
@@ -611,26 +577,6 @@ test "property: flag values are correctly forwarded with defaults" {
                 };
                 if (actual != expected) {
                     std.debug.print("Flag mismatch: {s} expected={}, actual={}\n", .{ flag.name, expected, actual });
-                    return error.CapacityExceeded;
-                }
-            }
-
-            // LLVM sub-flags: when have_llvm is false, all must be false regardless of -D flags
-            const llvm_flags = [_]Flag{
-                .{ .key = "llvm-has-m68k", .name = "llvm_has_m68k", .default = false },
-                .{ .key = "llvm-has-csky", .name = "llvm_has_csky", .default = false },
-                .{ .key = "llvm-has-arc", .name = "llvm_has_arc", .default = false },
-                .{ .key = "llvm-has-xtensa", .name = "llvm_has_xtensa", .default = false },
-            };
-
-            for (llvm_flags) |flag| {
-                const expected = if (have_llvm_expected) optBool(&ctx.options, flag.key, flag.default) else false;
-                const actual = parseBoolConst(output, flag.name) orelse {
-                    std.debug.print("Missing llvm bool const: {s}\n", .{flag.name});
-                    return error.CapacityExceeded;
-                };
-                if (actual != expected) {
-                    std.debug.print("LLVM flag mismatch: {s} expected={}, actual={} (have_llvm={})\n", .{ flag.name, expected, actual, have_llvm_expected });
                     return error.CapacityExceeded;
                 }
             }
@@ -939,16 +885,16 @@ test "property: compiler command includes correct module dependencies" {
             @memcpy(bo_import.path[0..bo_path.len], bo_path);
             bo_import.path_len = bo_path.len;
 
-            // Create aro import entry
-            var aro_import: Import_Entry = .{};
-            const aro_name = "aro";
-            @memcpy(aro_import.name[0..aro_name.len], aro_name);
-            aro_import.name_len = aro_name.len;
-            const aro_path = "lib/compiler/aro/aro.sig";
-            @memcpy(aro_import.path[0..aro_path.len], aro_path);
-            aro_import.path_len = aro_path.len;
+            // Create std import entry
+            var std_import: Import_Entry = .{};
+            const std_name = "std";
+            @memcpy(std_import.name[0..std_name.len], std_name);
+            std_import.name_len = std_name.len;
+            const std_path = "lib/std/std.sig";
+            @memcpy(std_import.path[0..std_path.len], std_path);
+            std_import.path_len = std_path.len;
 
-            const imports = [_]Import_Entry{ bo_import, aro_import };
+            const imports = [_]Import_Entry{ bo_import, std_import };
 
             // Build the command
             var cmd: Command_Buffer = .{};
@@ -962,9 +908,9 @@ test "property: compiler command includes correct module dependencies" {
                 .compiler_path = "sig",
             });
 
-            // ── Verify --dep build_options and --dep aro appear before -Mroot= ──
+            // ── Verify --dep build_options and --dep std appear before -Mroot= ──
             var dep_bo_idx: ?usize = null;
-            var dep_aro_idx: ?usize = null;
+            var dep_std_idx: ?usize = null;
             var mroot_idx: ?usize = null;
 
             for (0..cmd.arg_count) |i| {
@@ -975,9 +921,9 @@ test "property: compiler command includes correct module dependencies" {
                         dep_bo_idx = i;
                     }
                 }
-                if (std.mem.eql(u8, arg, "aro")) {
+                if (std.mem.eql(u8, arg, "std")) {
                     if (i > 0 and std.mem.eql(u8, cmd.getArg(i - 1), "--dep")) {
-                        dep_aro_idx = i;
+                        dep_std_idx = i;
                     }
                 }
                 if (arg.len >= 7 and std.mem.eql(u8, arg[0..7], "-Mroot=")) {
@@ -989,8 +935,8 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("Missing '--dep build_options' in command\n", .{});
                 return error.CapacityExceeded;
             }
-            if (dep_aro_idx == null) {
-                std.debug.print("Missing '--dep aro' in command\n", .{});
+            if (dep_std_idx == null) {
+                std.debug.print("Missing '--dep std' in command\n", .{});
                 return error.CapacityExceeded;
             }
             if (mroot_idx == null) {
@@ -1003,21 +949,21 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("'--dep build_options' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_bo_idx.?, mroot_idx.? });
                 return error.CapacityExceeded;
             }
-            if (dep_aro_idx.? >= mroot_idx.?) {
-                std.debug.print("'--dep aro' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_aro_idx.?, mroot_idx.? });
+            if (dep_std_idx.? >= mroot_idx.?) {
+                std.debug.print("'--dep std' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_std_idx.?, mroot_idx.? });
                 return error.CapacityExceeded;
             }
 
-            // ── Verify -Mbuild_options=... and -Maro=... are present ──
+            // ── Verify -Mbuild_options=... and -Mstd=... are present ──
             var found_mbo = false;
-            var found_maro = false;
+            var found_mstd = false;
             for (0..cmd.arg_count) |i| {
                 const arg = cmd.getArg(i);
                 if (arg.len >= 16 and std.mem.eql(u8, arg[0..16], "-Mbuild_options=")) {
                     found_mbo = true;
                 }
-                if (arg.len >= 5 and std.mem.eql(u8, arg[0..5], "-Maro=")) {
-                    found_maro = true;
+                if (arg.len >= 5 and std.mem.eql(u8, arg[0..5], "-Mstd=")) {
+                    found_mstd = true;
                 }
             }
 
@@ -1025,8 +971,8 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("Missing '-Mbuild_options=...' in command\n", .{});
                 return error.CapacityExceeded;
             }
-            if (!found_maro) {
-                std.debug.print("Missing '-Maro=...' in command\n", .{});
+            if (!found_mstd) {
+                std.debug.print("Missing '-Mstd=...' in command\n", .{});
                 return error.CapacityExceeded;
             }
 

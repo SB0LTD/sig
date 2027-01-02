@@ -64,6 +64,32 @@ test "write a file, read it, then delete it" {
     try tmp.dir.deleteFile(io, tmp_file_name);
 }
 
+test "File.Writer: one byte many times" {
+    const io = std.testing.io;
+    var tmp = tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |streaming| {
+        var file = try tmp.dir.createFile(io, "splat", .{ .read = true });
+        defer file.close(io);
+        var buffer: [16]u8 = undefined;
+        for ([_]usize{ 0, 1, 16, 10_000 }) |n| {
+            try file.setLength(io, 0);
+            var w = if (streaming) file.writerStreaming(io, buffer[0..@min(n, 16)]) else file.writer(io, buffer[0..@min(n, 16)]);
+            if (streaming) try io.vtable.fileSeekTo(io.userdata, file, 0);
+            try w.interface.writeAll("ab");
+            try w.interface.splatByteAll('x', n);
+            try w.interface.writeAll("c");
+            try w.interface.flush();
+            var got: [10_100]u8 = undefined;
+            const len = try file.readPositionalAll(io, &got, 0);
+            try expectEqual(n + 3, len);
+            try expectEqualStrings("ab", got[0..2]);
+            try expectEqual(n, std.mem.countScalar(u8, got[2..][0..n], 'x'));
+            try expectEqual('c', got[n + 2]);
+        }
+    }
+}
+
 test "File.Writer.seekTo" {
     var tmp = tmpDir(.{});
     defer tmp.cleanup();

@@ -36,11 +36,11 @@ pub fn main(init: std.process.Init) !void {
     var argv = try init.minimal.args.iterateAllocator(arena);
     defer argv.deinit();
     assert(argv.skip());
-    const ZIG_LIB_DIRectory = mem.cutPrefix(u8, argv.next().?, "--Sig-lib=") orelse @panic("bad --Sig-lib= arg");
+    const sig_lib_directory = mem.cutPrefix(u8, argv.next().?, "--Sig-lib=") orelse @panic("bad --Sig-lib= arg");
     const zig_exe_path = mem.cutPrefix(u8, argv.next().?, "--Sig=") orelse @panic("bad --Sig= arg");
     const global_cache_path = mem.cutPrefix(u8, argv.next().?, "--global-cache=") orelse @panic("bad --global-cache= arg");
 
-    var lib_dir = try Io.Dir.cwd().openDir(io, ZIG_LIB_DIRectory, .{});
+    var lib_dir = try Io.Dir.cwd().openDir(io, sig_lib_directory, .{});
     defer lib_dir.close(io);
 
     var listen_port: u16 = 0;
@@ -129,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
         .zig_exe_path = zig_exe_path,
         .global_cache_path = global_cache_path,
         .lib_dir = lib_dir,
-        .zig_lib_directory = ZIG_LIB_DIRectory,
+        .sig_lib_directory = sig_lib_directory,
     };
 
     var group: Io.Group = .init;
@@ -179,7 +179,7 @@ const Context = struct {
     gpa: Allocator,
     io: Io,
     lib_dir: Io.Dir,
-    ZIG_LIB_DIRectory: []const u8,
+    sig_lib_directory: []const u8,
     zig_exe_path: []const u8,
     global_cache_path: []const u8,
 };
@@ -385,11 +385,11 @@ fn buildWasmBinary(
         "--dep", "Walk", //
         try arena.print(
             "-Mroot={s}/docs/wasm/main.sig",
-            .{context.zig_lib_directory},
+            .{context.sig_lib_directory},
         ),
         try arena.print(
             "-MWalk={s}/docs/wasm/Walk.sig",
-            .{context.zig_lib_directory},
+            .{context.sig_lib_directory},
         ),
         "--listen=-", //
     });

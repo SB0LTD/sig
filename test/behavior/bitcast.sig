@@ -21,7 +21,6 @@ test "@bitCast iX -> uX (32, 64)" {
 
 test "@bitCast iX -> uX (8, 16, 128)" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     const bit_values = [_]usize{ 8, 16, 128 };
 
     inline for (bit_values) |bits| {
@@ -32,7 +31,6 @@ test "@bitCast iX -> uX (8, 16, 128)" {
 
 test "@bitCast iX -> uX exotic integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const bit_values = [_]usize{ 1, 48, 27, 512, 493, 293, 125, 204, 112 };
 
@@ -104,8 +102,6 @@ test "bitcast generates a temporary value" {
 }
 
 test "@bitCast bitpack structs at runtime and comptime" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const Full = bitpack struct {
         number: u16,
     };
@@ -129,8 +125,6 @@ test "@bitCast bitpack structs at runtime and comptime" {
 }
 
 test "bitcast bitpack struct to integer and back" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const LevelUpMove = bitpack struct {
         move_id: u9,
         level: u7,
@@ -151,7 +145,6 @@ test "bitcast bitpack struct to integer and back" {
 
 test "implicit cast to error union by returning" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry() !void {
@@ -201,7 +194,6 @@ test "triple level result location with bitcast sandwich passed as tuple element
 }
 
 test "@bitCast bitpack struct of floats" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Foo = bitpack struct {
@@ -234,8 +226,6 @@ test "@bitCast bitpack struct of floats" {
 }
 
 test "comptime @bitCast bitpack struct to int and back" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = bitpack struct {
         void: void = {},
         uint: u8 = 13,
@@ -296,7 +286,6 @@ test "bitcast vector to integer and back" {
 
 test "bitcast vector elementwise" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest(comptime len: comptime_int) !void {
@@ -388,7 +377,6 @@ test "bitcast nan float does not modify signaling bit" {
 }
 
 test "@bitCast of bitpack struct of bools all true" {
-
     const P = bitpack struct {
         b0: bool,
         b1: bool,
@@ -404,7 +392,6 @@ test "@bitCast of bitpack struct of bools all true" {
 }
 
 test "@bitCast of bitpack struct of bools all false" {
-
     const P = bitpack struct {
         b0: bool,
         b1: bool,
@@ -664,4 +651,21 @@ test "@bitCast to vectors of f80 and f128" {
     };
     try static.doTheTest();
     try comptime static.doTheTest();
+}
+
+test "@bitCast of an f80 has no bits but its own" {
+    const S = struct {
+        const R = struct { s: f80, e: i32 };
+        noinline fn give(x: u80, e: i32) R {
+            return .{ .s = @bitCast(x), .e = e };
+        }
+        // An f16 among them: some processors then have another generator of code.
+        noinline fn take(x: u80, h: f16) bool {
+            const r = give(x, @trunc(h + 1));
+            return @as(u80, @bitCast(r.s)) == x and @as(i80, @bitCast(r.s)) == @as(i80, @bitCast(x)) and r.e == 4;
+        }
+    };
+    try expect(S.take(1 << 79, 3));
+    try expect(S.take(0xbfff_8000_0000_0000_0000, 3));
+    try expect(S.take(0x3fff_8000_0000_0000_0000, 3));
 }

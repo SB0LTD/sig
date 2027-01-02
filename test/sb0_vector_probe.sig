@@ -9,7 +9,7 @@
 //! arithmetic/bitwise/shift/comparison operator, `@splat`, `@reduce` with every operator, `@select`,
 //! `@shuffle`, bool vectors bit cast to and from integers, element reads and writes with comptime and
 //! run-time indices, float vectors, and vectors of 1 to 512 bytes. Expected values are computed with
-//! scalar loops on arrays in this file; the same file runs as a host `test` with LLVM.
+//! scalar loops on arrays in this file; the same file runs as a host `test`.
 //!
 //! Build with -target aarch64-sb0 --script test/sb0_runner.ld and boot on QEMU virt. Success is the
 //! runtime marker SB0-VECTOR-PASS; a mismatch prints SB0-VECTOR-FAIL <case>.

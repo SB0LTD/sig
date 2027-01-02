@@ -1,9 +1,9 @@
-#zig build-exe {
+#sig build-exe {
 --name strings
--Mroot=strings.zig
+-Mroot=strings.sig
 #}
 
-#write strings.zig {
+#write strings.sig {
 const Strings = struct {
     c_ptr: [*c]const u8 = "c_ptr\x07\x08\t",
     many_ptr: [*:0]const u8 = "many_ptr\n\x0b\x0c",
@@ -19,13 +19,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file strings.zig --source-pattern-regexp '_ = strings;'
-Breakpoint 1: where = strings`strings.testStrings + ? at strings.zig:9:1, address = 0x?
+(lldb) breakpoint set --file strings.sig --source-pattern-regexp '_ = strings;'
+Breakpoint 1: where = strings`strings.testStrings + ? at strings.sig:9:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'strings', stop reason = breakpoint 1.1
-       frame #0: strings`strings.testStrings(strings=Strings @ 0x?) at strings.zig:9:1
+       frame #0: strings`strings.testStrings(strings=Strings @ 0x?) at strings.sig:9:1
 (lldb) frame variable --show-all-children --show-types -- strings.slice
 strings.slice: [:0]const u8 = len=9 .{
   [0]: u8 = 115

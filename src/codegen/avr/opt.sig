@@ -1,4 +1,4 @@
-//! AVR (8 bits, from AVR2 on) without LLVM, in every mode of optimization: the machine code of
+//! AVR (8 bits, from AVR2 on), in every mode of optimization: the machine code of
 //! zpm's optimizer (`sig_opt`) and where its addresses go. The translation to the optimizer's form
 //! is ../opt.sig; zpm's assembler reads inline assembly. The library's functions are in
 //! lib/compiler_rt/avr.sig.
@@ -7,6 +7,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -69,13 +70,13 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "AVR without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "AVR without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "AVR: the linker {t} is not supported", .{lf.tag});
+    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "AVR: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "AVR without LLVM: not supported: {s}", .{front.why});
+    return zcu.codegenFail(func.owner_nav, "AVR: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -335,7 +336,7 @@ const Job = struct {
         try checkAssembly(b.syms[0..b.nsym], b.cc == .naked);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         // Only those that are called end up in the file.
         var lib: avr.Lib = .{};
@@ -426,7 +427,7 @@ const Job = struct {
         front.why = "an address out of reach";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, j.func.owner_nav, f.places, &sink, syms, texts, flash, cc == .naked);
+        j.out.* = try finish(cx, j.func.owner_nav, &f, &sink, syms, texts, flash, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -585,7 +586,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .tls, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .tls, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 /// Its address counts words.
@@ -598,7 +599,7 @@ fn isCode(zcu: *const Zcu, sym: front.Sym) bool {
     };
 }
 
-fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, places: []const ir.Place, p: *avr.Code, syms: []const front.Sym, texts: []const ?Text, flash: Flash, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, func: *const ir.Func, p: *avr.Code, syms: []const front.Sym, texts: []const ?Text, flash: Flash, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     const zcu = cx.pt.zcu;
     // As much as it can be: a branch around a long jump is the most.
@@ -665,20 +666,15 @@ fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, places: []const i
             },
             .count => return no("counters for the fuzzer"),
             .guard => return no("a stack protector"),
-            .uav, .lazy, .tls, .cas16, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |*m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |*m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(avr.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -688,7 +684,7 @@ fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, places: []const i
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
@@ -697,11 +693,11 @@ fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, places: []const i
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer, debug_output: link.File.DebugInfoOutput) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "AVR without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "AVR without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "AVR: the linker {t} is not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "AVR: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "AVR without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "AVR: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.put(lf, pt, atom_index, w);

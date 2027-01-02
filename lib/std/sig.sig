@@ -40,7 +40,6 @@ pub const WindowsSdk = @import("sig/WindowsSdk.sig");
 pub const LibCDirs = @import("sig/LibCDirs.sig");
 pub const PkgConfig = @import("sig/PkgConfig.sig");
 pub const target = @import("sig/target.sig");
-pub const llvm = @import("sig/llvm.sig");
 pub const Cabir = @import("sig/Cabir.sig");
 
 pub const parser_generated_oracle = @import("sig/parser_generated_oracle.sig");
@@ -286,6 +285,49 @@ pub const SanitizeC = enum {
     off,
     trap,
     full,
+};
+
+/// `-fcf-protection`, for x86.
+pub const CfProtection = enum {
+    none,
+    /// The targets of indirect branches are marked.
+    branch,
+    /// The code works with a shadow stack.
+    @"return",
+    full,
+};
+
+/// `-mbranch-protection`, for ARM64.
+pub const BranchProtection = struct {
+    /// The targets of indirect branches are marked.
+    bti: bool = false,
+    /// Which functions sign their return address: those that store it, or all.
+    sign: Sign = .none,
+    /// With the second key.
+    b_key: bool = false,
+
+    pub const Sign = enum(u2) { none, non_leaf, all };
+    pub const none: BranchProtection = .{};
+    pub const standard: BranchProtection = .{ .bti = true, .sign = .non_leaf };
+
+    /// As the value of the option.
+    pub fn format(p: BranchProtection, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!p.bti and p.sign == .none) return w.writeAll("none");
+        if (p.bti) try w.writeAll("bti");
+        if (p.sign == .none) return;
+        if (p.bti) try w.writeByte('+');
+        try w.writeAll("pac-ret");
+        if (p.sign == .all) try w.writeAll("+leaf");
+        if (p.b_key) try w.writeAll("+b-key");
+    }
+
+    test format {
+        const expect = std.testing.expectFmt;
+        try expect("none", "{f}", .{BranchProtection.none});
+        try expect("bti", "{f}", .{BranchProtection{ .bti = true }});
+        try expect("bti+pac-ret", "{f}", .{BranchProtection.standard});
+        try expect("pac-ret+leaf+b-key", "{f}", .{BranchProtection{ .sign = .all, .b_key = true }});
+    }
 };
 
 pub const BuildId = union(enum) {
@@ -2008,15 +2050,17 @@ pub fn buildExeSubprocess(
                 while (it.next()) |prefixed_path| {
                     const prefix: Server.Message.PathPrefix = @fromBackingInt(@intCast(prefixed_path[0] - 1));
                     const sub_path = prefixed_path[1..];
+                    var diagnostic: Cache.Manifest.AddDiscoveredPathDiagnostic = undefined;
                     man.addDiscoveredPath(.{
                         .discovered_path = .{ .prefixed = .{
                             .prefix = @intCast(@backingInt(prefix)),
                             .sub_path = sub_path,
                         } },
+                        .diagnostic = &diagnostic,
                     }) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
-                        else => |e| {
-                            log.err("adding {t} {s} to cache failed: {t}", .{ prefix, sub_path, e });
+                        error.FileSystemFailure => {
+                            log.err("adding {t} {s} to cache failed: {f}", .{ prefix, sub_path, diagnostic });
                             return error.AlreadyReported;
                         },
                     };
@@ -2111,14 +2155,13 @@ pub fn buildExeSubprocess(
     };
 }
 
-pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBackend {
-    if (use_llvm) return .stage2_llvm;
+pub fn compilerBackend(t: *const std.Target) std.lang.CompilerBackend {
     if (t.ofmt == .c) return .stage2_c;
     return switch (t.cpu.arch) {
         .aarch64, .aarch64be => .stage2_aarch64,
         .arm, .armeb, .thumb, .thumbeb => .stage2_arm,
         .avr => .stage2_avr,
-        .bpfel => .stage2_bpf,
+        .bpfel, .bpfeb => .stage2_bpf,
         .loongarch32, .loongarch64 => .stage2_loongarch,
         .m68k => .stage2_m68k,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
@@ -2126,7 +2169,7 @@ pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBa
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
         => .stage2_mips,
         .powerpc, .powerpcle, .powerpc64, .powerpc64le => .stage2_powerpc,
-        .riscv32, .riscv64 => .stage2_riscv64,
+        .riscv32, .riscv32be, .riscv64, .riscv64be => .stage2_riscv64,
         .s390x => .stage2_s390x,
         .sparc, .sparc64 => .stage2_sparc64,
         .spirv32, .spirv64 => .stage2_spirv,
@@ -2179,6 +2222,5 @@ test {
     _ = target;
     _ = c_translation;
     _ = Cabir;
-    _ = llvm;
     _ = @import("sig/parser_fuzz.sig");
 }

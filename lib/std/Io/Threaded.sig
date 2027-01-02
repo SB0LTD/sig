@@ -7322,10 +7322,11 @@ fn fileHardLink(
             else
                 posix.AT.EMPTY_PATH;
 
-            return linkat(file.handle, "", new_dir.handle, new_sub_path_posix, flags) catch |err| switch (err) {
+            // Without the right to do it this way it says that the file is not there. The way below needs none.
+            if (linkat(file.handle, "", new_dir.handle, new_sub_path_posix, flags)) |_| return else |err| switch (err) {
                 error.FileNotFound => {},
                 else => |e| return e,
-            };
+            }
         },
         .netbsd, .openbsd => {},
     }
@@ -10951,6 +10952,14 @@ fn processExecutablePath(userdata: ?*anyopaque, out_buffer: []u8) process.Execut
     }
 }
 
+/// A system call for each byte would take forever.
+const windows_splat_buffer_size = 4096;
+fn repeated(buffer: []u8, byte: u8, n: usize) []const u8 {
+    const all = buffer[0..@min(buffer.len, n)];
+    @memset(all, byte);
+    return all;
+}
+
 fn fileWritePositional(
     userdata: ?*anyopaque,
     file: File,
@@ -10972,6 +10981,10 @@ fn fileWritePositional(
         }
         const pattern = data[data.len - 1];
         if (pattern.len == 0 or splat == 0) return 0;
+        if (pattern.len == 1 and splat > 1) {
+            var buffer: [windows_splat_buffer_size]u8 = undefined;
+            return writeFilePositionalWindows(file, repeated(&buffer, pattern[0], splat), offset);
+        }
         return writeFilePositionalWindows(file, pattern, offset);
     }
 
@@ -11157,6 +11170,11 @@ fn fileWriteStreaming(
     if (is_windows) {
         const buffer = windowsWriteBuffer(header, data, splat);
         if (buffer.len == 0) return 0;
+        const pattern = data[data.len - 1];
+        if (pattern.len == 1 and splat > 1 and buffer.ptr == pattern.ptr) {
+            var splat_buffer: [windows_splat_buffer_size]u8 = undefined;
+            return fileWriteStreamingWindows(file, repeated(&splat_buffer, pattern[0], splat));
+        }
         return fileWriteStreamingWindows(file, buffer);
     }
 
@@ -19422,7 +19440,7 @@ fn createFileMap(
             .WRITE = protection.write,
             .EXEC = protection.execute,
         };
-        const flags: posix.MAP = switch (native_os) {
+        var flags: posix.MAP = switch (native_os) {
             .linux => .{
                 .TYPE = .SHARED_VALIDATE,
                 .POPULATE = populate,
@@ -19465,7 +19483,14 @@ fn createFileMap(
                 .TXTBSY => return error.FileBusy,
                 .OVERFLOW => return error.Unseekable,
                 .BADF => return errnoBug(err), // Always a race condition.
-                .INVAL => return errnoBug(err), // Invalid parameters to mmap()
+                .INVAL => {
+                    // Kernels before 4.15 and some emulators do not know MAP.SHARED_VALIDATE.
+                    if (native_os == .linux and flags.TYPE == .SHARED_VALIDATE) {
+                        flags.TYPE = .SHARED;
+                        continue;
+                    }
+                    return errnoBug(err); // Invalid parameters to mmap()
+                },
                 .OPNOTSUPP => return errnoBug(err), // Bad flags with MAP.SHARED_VALIDATE on Linux.
                 else => return posix.unexpectedErrno(err),
             }

@@ -887,16 +887,23 @@ test "cancel_fd" {
     };
     defer io_ring.deinit();
 
+    // Nobody writes to it, so the reads wait.
+    var fds: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+
     const read_flags = 0;
     var buffer: [8]u8 = undefined;
     const total_reads: u16 = entries - 1;
 
     // Submit all reads and one cancel_fd.
     for (0..total_reads) |i| {
-        _ = try io_ring.read(i, linux.STDIN_FILENO, .{ .buffer = &buffer }, read_flags);
+        _ = try io_ring.read(i, fds[0], .{ .buffer = &buffer }, read_flags);
     }
     const cancel_user_data: u64 = total_reads;
-    _ = try io_ring.cancel_fd(cancel_user_data, linux.STDIN_FILENO, linux.IORING_ASYNC_CANCEL_ALL);
+    _ = try io_ring.cancel_fd(cancel_user_data, fds[0], linux.IORING_ASYNC_CANCEL_ALL);
 
     const submitted_count = try io_ring.submit();
     try std.testing.expectEqual(@as(u32, entries), submitted_count);

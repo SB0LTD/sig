@@ -1,8 +1,8 @@
-#zig build-exe {
+#sig build-exe {
 --name basic
--Mroot=basic.zig
+-Mroot=basic.sig
 #}
 
-#write basic.zig @basic.zig
+#write basic.sig @basic.sig
 #update
 #check lldb @lldb

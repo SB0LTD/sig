@@ -5,31 +5,24 @@
 # immediate (FEAT-004 / PC-SYS).
 #
 # The authoritative assertions are raw byte reads (od), so this script needs no
-# external disassembler — the cross LLVM release closures are built with
-# LLVM_BUILD_TOOLS=OFF and ship no bin/llvm-objdump. If an llvm-objdump IS on
-# PATH (or in an optional LLVM_PREFIX/bin), it is used for a human-readable
-# cross-check only; its absence never fails the gate.
+# external disassembler.
 #
-# Usage: test-sbpf-solana-target.sh SIG [SIG_SOURCE_ROOT] [LLVM_PREFIX]
+# Usage: test-sbpf-solana-target.sh SIG [SIG_SOURCE_ROOT]
 #
 #   SIG              the Sig compiler under test
 #   SIG_SOURCE_ROOT  repository root (defaults to this script's parent)
-#   LLVM_PREFIX      optional LLVM closure root; if it has bin/llvm-objdump it is
-#                    used for a cross-check only
 #
-# SBPF_SIG_FLAGS (environment) is added to the compiler's arguments; `-fno-llvm`
-# there tests the compiler's own BPF backend instead of LLVM's.
+# SBPF_SIG_FLAGS (environment) is added to the compiler's arguments.
 set -euo pipefail
 
-if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
-  echo "usage: $0 SIG [SIG_SOURCE_ROOT] [LLVM_PREFIX]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  echo "usage: $0 SIG [SIG_SOURCE_ROOT]" >&2
   exit 2
 fi
 
 SIG="$(cd "$(dirname "$1")" && printf '%s/%s\n' "$PWD" "$(basename "$1")")"
 ROOT="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ROOT="$(cd "$ROOT" && pwd)"
-LLVM_PREFIX="${3:-}"
 TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/sig-sbpf-solana.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -39,10 +32,8 @@ test -f "$ROOT/test/sbpf_solana_entrypoint_probe.sig"
 OUT="$TMP/sbpf-solana-program.so"
 
 # sBPF programs are shared objects (ET_DYN). The Solana target is served
-# exclusively by the self-hosted ELF linker (Elf2) — the vendored LLD rejects
-# EM_BPF (247), so -flld must NOT be used. compiler_rt is off by default for
-# the solana os/tag (its soft-float helpers fail to lower for BPF); the whole
-# syscall surface is resolved by the loader, so no runtime libraries are linked.
+# by src/link/Elf2.sig. The syscalls are resolved by the loader, so no runtime
+# libraries are linked.
 echo "sbpf-solana: compiling entrypoint probe to a loadable .so ..."
 "$SIG" build-lib \
   -dynamic \
@@ -129,7 +120,7 @@ echo "sbpf-solana: SIMD-0189 program-header layout assertions passed"
 #   (1) the call lowered to a fixed immediate equal to the murmur3 hash, and
 #   (2) no syscall relocation was emitted — a relocated call would carry a zero
 #       (or placeholder) immediate plus a reloc entry, not the baked hash.
-# This is tool-free (no llvm-objdump needed) and version-independent.
+# No other tool is needed for it.
 image_hex="$(od -An -tx1 "$OUT" | tr -d ' \n')"
 # 85 00 00 00 (call, src reg 0) + bd 59 75 20 (imm 0x207559bd little-endian).
 needle="85000000bd597520"
@@ -150,18 +141,51 @@ if [ -n "${SBPF_SOLANA_OUTPUT:-}" ]; then
   cp "$OUT" "$SBPF_SOLANA_OUTPUT"
 fi
 
-# ── Optional human-readable cross-check (never gates) ─────────────────────
-objdump=""
-if [ -n "$LLVM_PREFIX" ] && [ -x "$LLVM_PREFIX/bin/llvm-objdump" ]; then
-  objdump="$LLVM_PREFIX/bin/llvm-objdump"
-elif command -v llvm-objdump >/dev/null 2>&1; then
-  objdump="$(command -v llvm-objdump)"
-fi
-if [ -n "$objdump" ]; then
-  echo "sbpf-solana: llvm-objdump cross-check ($objdump) ->"
-  "$objdump" -d --mcpu=v3 "$OUT" 2>/dev/null | grep -iE '\bcall\b' || true
-else
-  echo "sbpf-solana: no llvm-objdump available; byte-level assertion above is authoritative"
-fi
+# ── Every version of sBPF: e_flags says which (u32 LE at 48) ──────────────
+# Before version 3 the file has sections and a table of dynamic symbols; a call of the
+# system's functions is `call -1` there, which the loader completes by the symbol's name.
+build() { # kind, version, file, source
+  "$SIG" build-$1 $5 \
+    -target sbf-solana-solana -mcpu "$2" -OReleaseSafe \
+    ${SBPF_SIG_FLAGS:-} \
+    --Sig-lib-dir "$ROOT/lib" --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" \
+    -femit-bin="$3" "$ROOT/test/$4"
+}
+for v in 0 1 2 3; do
+  for source in sbpf_solana_entrypoint_probe.sig sbpf_solana_deep_probe.sig; do
+    so="$TMP/$v.so"
+    build lib "sbpfv$v" "$so" "$source" -dynamic
+    test "$(od -An -tx1 -j16 -N4 "$so" | tr -d ' \n')" = 0300f700
+    test "$(od -An -tx1 -j48 -N4 "$so" | tr -d ' \n')" = "0${v}000000"
+    hex="$(od -An -v -tx1 "$so" | tr -d ' \n')"
+    if [ "$v" = 3 ]; then
+      printf '%s' "$hex" | grep -q 85000000bd597520
+    else
+      printf '%s' "$hex" | grep -q 85000000ffffffff
+      grep -aqF sol_log_ "$so"
+      grep -aqF .dynsym "$so"
+    fi
+    echo "sbpf-solana: version $v, $source passed"
+  done
+  # C, by the compiler's own front end.
+  so="$TMP/c$v.so"
+  build lib "sbpfv$v" "$so" sbpf_solana_probe.c -dynamic
+  test "$(od -An -tx1 -j16 -N4 "$so" | tr -d ' \n')" = 0300f700
+  test "$(od -An -tx1 -j48 -N4 "$so" | tr -d ' \n')" = "0${v}000000"
+  grep -aqF 'hello from C' "$so"
+  echo "sbpf-solana: version $v, C passed"
+  obj="$TMP/$v.o"
+  build obj "sbpfv$v" "$obj" sbpf_solana_deep_probe.sig ""
+  test "$(od -An -tx1 -j16 -N4 "$obj" | tr -d ' \n')" = 0100f700
+  build lib "sbpfv$v" "$TMP/$v.a" sbpf_solana_deep_probe.sig -static
+  test "$(head -c 7 "$TMP/$v.a")" = '!<arch>'
+  # Each function in a section of its own, as the compiler's library has them: a program in C and
+  # one in Sig that link that object say whether there is anything in these sections.
+  build obj "sbpfv$v" "$obj" sbpf_solana_deep_probe.sig -ffunction-sections
+  "$SIG" build-lib -dynamic -target sbf-solana-solana -mcpu "sbpfv$v" -OReleaseSafe --Sig-lib-dir "$ROOT/lib" \
+    --cache-dir "$TMP/cache" --global-cache-dir "$TMP/global-cache" -femit-bin="$TMP/o$v.so" "$obj"
+  test "$(wc -c < "$TMP/o$v.so")" -gt 400
+  echo "sbpf-solana: version $v, object file and static library passed"
+done
 
 echo "sbf-solana-solana target contract passed: $SIG"

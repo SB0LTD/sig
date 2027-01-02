@@ -433,12 +433,9 @@ pub fn createEmpty(
     assert(comp.root_mod.resolved_target.result.ofmt == .c);
     const io = comp.io;
     const optimize_mode = comp.root_mod.optimize_mode;
-    const use_llvm = comp.config.use_llvm;
     const output_mode = comp.config.output_mode;
 
     // These are caught by `Compilation.Config.resolve`.
-    assert(!comp.config.use_lld);
-    assert(!use_llvm);
 
     const file = try emit.root_dir.handle.createFile(io, emit.sub_path, .{
         // Truncation is done on `flush`.

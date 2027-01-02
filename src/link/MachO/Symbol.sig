@@ -52,7 +52,9 @@ pub fn weakRef(symbol: Symbol, macho_file: *MachO) bool {
         .dylib => |x| x.weak,
         else => false,
     };
-    return is_dylib_weak or symbol.flags.weak_ref;
+    if (is_dylib_weak or symbol.flags.weak_import) return true;
+    // One reference that needs the symbol is enough for dyld to insist on it.
+    return symbol.flags.weak_ref and !symbol.flags.strong_ref;
 }
 
 pub fn getName(symbol: Symbol, macho_file: *MachO) [:0]const u8 {
@@ -367,6 +369,12 @@ pub const Flags = bitpack struct {
 
     /// Whether this symbol is weakly referenced.
     weak_ref: bool = false,
+
+    /// Whether there are references to this symbol that are not weak.
+    strong_ref: bool = false,
+
+    /// Whether the dynamic library says that the symbol may be missing.
+    weak_import: bool = false,
 
     /// Whether this symbol is dynamically referenced.
     dyn_ref: bool = false,

@@ -5,18 +5,62 @@ pub const encoding = @import("aarch64/encoding.sig");
 pub const Mir = @import("aarch64/Mir.sig");
 pub const Select = @import("aarch64/Select.sig");
 
-pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
+pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
+    if (Zcu.have_optimizer and onlyOptimizer(target)) return &@import("opt.sig").legalize;
     return &all_features;
 }
 
-/// Whether a program finds its thread-local variables at fixed offsets from the thread pointer.
-/// Shared libraries do not: the linker reports that.
+/// Whether functions go through the optimizer in every mode: it is what knows how to work without the
+/// registers for floats, and with the most significant byte first.
+pub fn onlyOptimizer(target: *const std.Target) bool {
+    return target.cpu.arch == .aarch64be or general_only.needed(target);
+}
+
+/// Whether a program finds its own thread-local variables at fixed offsets from the thread pointer.
+/// For others see `hasTlsDescriptor`.
 pub fn hasLocalExecTls(target: *const std.Target) bool {
     return switch (target.ofmt) {
-        .elf => target.os.tag == .linux,
+        .elf => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd => !target_util.useEmulatedTls(target),
+            else => false,
+        },
         else => target.os.tag == .sb0,
     };
 }
+
+/// The offset of a thread-local variable that may be in a shared library: `tlsDescriptorCode`.
+pub fn hasTlsDescriptor(zcu: *const Zcu, nav: InternPool.Nav.Index) bool {
+    const target = zcu.getTarget();
+    if (target.ofmt != .elf or !hasLocalExecTls(target)) return false;
+    const config = &zcu.comp.config;
+    return (config.pic and config.output_mode != .Exe) or zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) != null;
+}
+
+/// The address of a thread-local variable in the general register `d`. The function that its
+/// descriptor names keeps all registers but x0, x1 and the link register, which are saved here.
+/// Linkers replace the four instructions with relocations when they know the offset: these have to
+/// use the registers they use.
+pub fn tlsDescriptorCode(d: u5) [13]u32 {
+    return .{
+        0xa9be_07e0, // stp x0, x1, [sp, #-32]!
+        0xf900_0bfe, // str x30, [sp, #16]
+        0x9000_0000, // adrp x0, :tlsdesc:
+        0xf940_0001, // ldr x1, [x0, #:tlsdesc_lo12:]
+        0x9100_0000, // add x0, x0, #:tlsdesc_lo12:
+        0xd63f_0020, // blr x1
+        0xd53b_d041, // mrs x1, tpidr_el0
+        0x8b01_0000, // add x0, x0, x1
+        0xf900_0fe0, // str x0, [sp, #24]
+        0xf940_0bfe, // ldr x30, [sp, #16]
+        0xa940_07e0, // ldp x0, x1, [sp]
+        0xf940_0fe0 | @as(u32, d), // ldr d, [sp, #24]
+        0x9100_83ff, // add sp, sp, #32
+    };
+}
+/// The instructions of `tlsDescriptorCode` with relocations: from the first to before the second.
+pub const tls_descriptor_relocs = [2]usize{ 2, 6 };
+
+const only_text = "a vector or a union of floats in a function of the C convention, together with something else that is not supported there: {s}";
 
 /// Thread-local variables of the program itself work.
 pub fn hasThreadLocal(target: *const std.Target) bool {
@@ -38,12 +82,21 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
     const mod = zcu.navFileScope(nav).mod.?;
-    return mod.sanitize_thread or @import("opt.sig").Inliner.usable(mod);
+    if (onlyOptimizer(&mod.resolved_target.result)) return false;
+    return mod.sanitize_thread or zcu.coverage.guards != null or @import("opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
     var set = all_features;
     for ([_]Air.Legalize.Feature{
         .expand_loop_switch_br,
+        .expand_vector_splat,
+        .scalarize_cmp_vector,
+        .scalarize_cmp_vector_optimized,
+        .scalarize_select,
+        .scalarize_shr,
+        .scalarize_shr_exact,
+        .scalarize_shl,
+        .scalarize_shl_exact,
         .scalarize_bit_cast_array,
         .scalarize_bit_cast_padded_elems,
         .scalarize_add,
@@ -73,10 +126,17 @@ pub const vector_features: *const Air.Legalize.Features = features: {
         .scalarize_reduce,
         .scalarize_reduce_optimized,
         .scalarize_mul_add,
+        .scalarize_add_safe,
+        .scalarize_sub_safe,
     }) |x| set.remove(x);
+    // The optimizer knows the check and the call by themselves.
+    set.insert(.expand_add_safe);
+    set.insert(.expand_sub_safe);
     const final = set;
     break :features &final;
 };
+
+const checks: Air.Legalize.Features = .initMany(&.{ .expand_add_safe, .expand_sub_safe });
 
 const all_features: Air.Legalize.Features = .initMany(&.{
     .expand_loop_switch_br,
@@ -112,11 +172,14 @@ const all_features: Air.Legalize.Features = .initMany(&.{
     .expand_shl_with_overflow,
     // There is no lazy table of enum names for this target: `@tagName` is a compare chain.
     .expand_tag_name,
+    .expand_is_known_value,
     // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
     .expand_memset_elem,
-    // `@intCast` with a safety check between integers wider than 64 bits (compiler_rt's
-    // f80/f128 helpers in safe modes) is a range comparison, a panic and a plain `int_cast`.
-    .expand_wide_int_cast_safe,
+    // `@intCast`, `@enumFromInt` and `@intFromFloat` with a safety check are comparisons, a panic
+    // and the plain conversion.
+    .expand_int_cast_safe,
+    .expand_int_from_float_safe,
+    .expand_int_from_float_optimized_safe,
 
     // Vectors: every operation is a loop over the elements, which this backend reads and writes
     // with `legalize_vec_elem_val` and `legalize_vec_store_elem`. Vector values themselves move,
@@ -195,12 +258,9 @@ const all_features: Air.Legalize.Features = .initMany(&.{
     .scalarize_fptrunc,
     .scalarize_fpext,
     .scalarize_int_cast,
-    .scalarize_int_cast_safe,
     .scalarize_trunc,
     .scalarize_int_from_float,
     .scalarize_int_from_float_optimized,
-    .scalarize_int_from_float_safe,
-    .scalarize_int_from_float_optimized_safe,
     .scalarize_float_from_int,
     .scalarize_reduce,
     .scalarize_reduce_optimized,
@@ -217,6 +277,35 @@ pub fn generate(
     whole: *const Air,
     liveness: *const ?Air.Liveness,
 ) !Mir {
+    var selecting = false;
+    return translate(pt, func_index, whole, liveness, &selecting) catch |err| {
+        if (!Zcu.have_optimizer or !selecting or err != error.AlreadyReported) return err;
+        // `Select` cannot do everything. What it refuses goes the optimizer's way, whatever the mode is.
+        const zcu = pt.zcu;
+        const gpa = zcu.gpa;
+        const nav = zcu.funcInfo(func_index).owner_nav;
+        const refusal = take: {
+            zcu.comp.mutex.lockUncancelable(zcu.comp.io);
+            defer zcu.comp.mutex.unlock(zcu.comp.io);
+            break :take (zcu.failed_codegen.fetchSwapRemove(nav) orelse return err).value;
+        };
+        var split: Air = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+        defer split.deinit(gpa);
+        try split.legalize(pt, &checks);
+        const mir = try @import("aarch64/opt.sig").generate(pt, func_index, &split, true);
+        if (zcu.comp.environ_map.get("SIG_OPTIMIZER_WHY") != null) std.debug.print("{s}: {f}: {s}\n", .{
+            if (mir == null) "refused" else "only optimized", zcu.intern_pool.getNav(nav).fqn.fmt(&zcu.intern_pool), refusal.msg,
+        });
+        if (mir) |done| {
+            refusal.destroy(gpa);
+            return done;
+        }
+        return zcu.codegenFailMsg(nav, refusal);
+    };
+}
+
+/// `selecting` is set where the optimizer has nothing to do with it any more.
+fn translate(pt: Zcu.PerThread, func_index: InternPool.Index, whole: *const Air, liveness: *const ?Air.Liveness, selecting: *bool) !Mir {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -226,30 +315,74 @@ pub fn generate(
     const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
     const func_type = ip.indexToKey(func.ty).func_type;
     assert(liveness.* == null);
+    {
+        const mod = zcu.navFileScope(func.owner_nav).mod.?;
+        if (@import("code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what|
+            return zcu.codegenFail(func.owner_nav, "{s} is not supported", .{what});
+        if (@import("shell.sig").refusal(zcu, &mod.resolved_target.result, func.ty)) |what|
+            return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{what});
+    }
+    // Why the optimizer did not translate a function that may only use general registers.
+    var refused: []const u8 = "";
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
+    // The code below only knows the other order of bytes. Naked functions are nothing but inline
+    // assembly, where there is no difference.
+    const turned = zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result.cpu.arch == .aarch64be and func_type.cc != .naked;
     const air = air: {
-        if (!Zcu.have_optimizer) break :air whole;
-        if (!keepsVectors(zcu, func.owner_nav)) break :air whole;
+        if (!Zcu.have_optimizer) {
+            if (turned) return zcu.codegenFail(func.owner_nav, "this compiler was built without the code generation for aarch64_be", .{});
+            break :air whole;
+        }
         const opt = @import("aarch64/opt.sig");
-        if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+        const front = @import("opt.sig");
+        const jumps = front.mustJump(whole);
+        // Its arguments, or those of what it calls, are where only the optimizer's way looks for them.
+        const only = opt.onlyHere(zcu, func.ty, whole);
+        if (onlyOptimizer(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
+            // In every mode: it is what knows how to work without the other registers.
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &checks);
+            if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
+            if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+            if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
+            if (turned) return zcu.codegenFail(func.owner_nav, "not supported for aarch64_be: {s}", .{front.why});
+            refused = front.why;
+            try split.?.legalize(pt, &all_features);
+            break :air &split.?;
+        }
+        if (!keepsVectors(zcu, func.owner_nav)) {
+            if (!jumps and !only) break :air whole;
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &checks);
+            if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
+            if (!jumps) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
+            return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+        }
+        if (try opt.generate(pt, func_index, whole, false)) |mir| return mir;
         split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
         try split.?.legalize(pt, &all_features);
         // Nothing was a vector: it would be refused again.
-        if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
-        const front = @import("opt.sig");
+        if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?, false)) |mir| return mir;
+        if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+        if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
-            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
+            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{front.why});
+        // SIG_OPTIMIZER_WHY: for whoever looks for release code that is slow.
+        if (front.Inliner.usable(zcu.navFileScope(func.owner_nav).mod.?) and zcu.comp.environ_map.get("SIG_OPTIMIZER_WHY") != null)
+            std.debug.print("not optimized: {f}: {s}\n", .{ ip.getNav(func.owner_nav).fqn.fmt(ip), front.why });
         break :air &split.?;
     };
 
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     encoding.current_function = ip.getNav(func.owner_nav).fqn.toSlice(ip);
+    selecting.* = true;
     var isel: Select = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result);
     defer isel.deinit();
     isel.wants_marks = !mod.strip;
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
+    const saves_vectors = is_sysv_var_args and !isel.only_general;
     const is_windows_var_args = isel.target.os.tag == .windows and func_type.is_var_args;
 
     const air_main_body = air.getMainBody();
@@ -284,7 +417,7 @@ pub fn generate(
     const saved_gra_len = @backingInt(saved_gra_end) - @backingInt(saved_gra_start);
 
     const saved_vra_start = if (mod.strip) param_it.nsrn else Select.CallAbiIterator.nsrn_start;
-    const saved_vra_end = if (is_sysv_var_args) Select.CallAbiIterator.nsrn_end else param_it.nsrn;
+    const saved_vra_end = if (saves_vectors) Select.CallAbiIterator.nsrn_end else param_it.nsrn;
     const saved_vra_len = @backingInt(saved_vra_end) - @backingInt(saved_vra_start);
 
     const frame_record = 2;
@@ -304,7 +437,7 @@ pub fn generate(
         .__gr_top = gr_top,
         .__vr_top = vr_top,
         .__gr_offs = @as(i32, @backingInt(Select.CallAbiIterator.ngrn_end) - @backingInt(param_it.ngrn)) * -8,
-        .__vr_offs = @as(i32, @backingInt(Select.CallAbiIterator.nsrn_end) - @backingInt(param_it.nsrn)) * -16,
+        .__vr_offs = if (isel.only_general) 0 else @as(i32, @backingInt(Select.CallAbiIterator.nsrn_end) - @backingInt(param_it.nsrn)) * -16,
     } } else .{ .other = stack_var_args };
 
     // translate arg locations from caller-based to callee-based
@@ -423,6 +556,8 @@ pub fn generate(
     // The arguments are not in these registers.
     if (isel.counts) try isel.coveragePoint(.ip0, .ip1);
     if (guarded) try isel.saveStackGuard();
+    // The body is written from its end.
+    if (func_type.cc == .naked and mod.branches().landing) try isel.emit(.hint(34)); // bti c
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
     // its own body (typically inline asm), with no register saves, no stack
@@ -433,7 +568,9 @@ pub fn generate(
     const epilogue = if (func_type.cc == .naked)
         prologue
     else
-        try isel.layout(param_it, is_sysv_var_args or is_windows_var_args, is_sysv_var_args, saved_gra_len, saved_vra_len, mod);
+        try isel.layout(param_it, is_sysv_var_args or is_windows_var_args, saves_vectors, saved_gra_len, saved_vra_len, mod);
+
+    if (isel.uses_vectors) return zcu.codegenFail(func.owner_nav, general_only.what, .{ ip.getNav(func.owner_nav).fqn.fmt(ip), refused });
 
     try isel.instructions.shrinkToLen(gpa);
     try isel.literals.shrinkToLen(gpa);
@@ -468,15 +605,19 @@ pub fn generate(
 
 test {
     _ = Assemble;
+    _ = @import("aarch64/far.sig");
+    _ = @import("aarch64/frame.sig");
     _ = @import("aarch64/assembler.sig");
 }
 
 const Air = @import("../Air.sig");
 const assert = std.safety.assert;
+const general_only = @import("general_only.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const stack_protector = @import("stack_protector.sig");
 const std = @import("std");
+const target_util = @import("../target.sig");
 const tracking_log = std.log.scoped(.tracking);
 const Type = @import("../Type.sig");
 const Zcu = @import("../Zcu.sig");

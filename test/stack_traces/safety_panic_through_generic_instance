@@ -1,5 +1,5 @@
 #require !incremental
-#zig build-exe {
+#sig build-exe {
 --name test
 -Mroot=test.sig
 #}

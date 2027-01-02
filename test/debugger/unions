@@ -1,9 +1,9 @@
-#zig build-exe {
+#sig build-exe {
 --name unions
--Mroot=unions.zig
+-Mroot=unions.sig
 #}
 
-#write unions.zig {
+#write unions.sig {
 const Unions = struct {
     const Enum = enum { first, second, third };
     const Untagged = extern union {
@@ -35,13 +35,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file unions.zig --source-pattern-regexp '_ = unions;'
-Breakpoint 1: where = unions`unions.testUnions + ? at unions.zig:25:1, address = 0x?
+(lldb) breakpoint set --file unions.sig --source-pattern-regexp '_ = unions;'
+Breakpoint 1: where = unions`unions.testUnions + ? at unions.sig:25:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'unions', stop reason = breakpoint 1.1
-       frame #0: unions`unions.testUnions(unions=Unions @ 0x?) at unions.zig:25:1
+       frame #0: unions`unions.testUnions(unions=Unions @ 0x?) at unions.sig:25:1
 (lldb) expression --show-types -- Unions
 $0: type = struct {
   Untagged: type = union {}

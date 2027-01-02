@@ -1,13 +1,14 @@
-# Full Sig release train. Sig builds Sig; upstream Zig is never used here.
+# Full Sig release train. Sig builds Sig: a published Sig and zpm at ci/zpm.commit are the only inputs.
+# LLVM, a C++ compiler and upstream Zig are never used here.
 #
 # Release targets:
 #   x86_64-linux-musl, aarch64-linux-musl,
 #   aarch64-macos-none, x86_64-windows-gnu.
 #
-# Every compiler is LLVM-backed. Publication is gated on packaged execution,
-# strict .sig parsing, AArch64 code generation, archive hashes, and an exact
-# four-target manifest. Stable releases are manual; sync dispatches are always
-# prereleases but pass the identical build and verification graph.
+# compilers.yml builds the compiler with itself until two generations are the same file, and with it the
+# compilers for the other platforms. Publication is gated on running the packaged compilers on Linux
+# (both processors) and Windows, archive hashes, and an exact four-target manifest. Stable releases are
+# manual; sync dispatches are always prereleases but pass the identical build and verification graph.
 name: release
 
 on:
@@ -18,23 +19,12 @@ on:
       version:
         description: 'Sig semantic version; must match source (kept in sync with build.sig)'
         required: true
-        default: '0.5.0'
         type: string
       prerelease:
         description: 'Publish as a prerelease'
         required: false
         default: false
         type: boolean
-      bootstrap_tag:
-        description: 'Verified bootstrap release tag'
-        required: true
-        default: 'bootstrap-sig-v84'
-        type: string
-      llvm_tag:
-        description: 'Verified LLVM closure release tag'
-        required: true
-        default: 'llvm-23.1.8-sig-0.7.0'
-        type: string
 
 concurrency:
   # Release identities include the source SHA. Serialize duplicate dispatches
@@ -44,11 +34,11 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  BOOTSTRAP_TAG: ${{ github.event.client_payload.bootstrap_tag || inputs.bootstrap_tag || 'bootstrap-sig-v84' }}
-  LLVM_ARTIFACT_TAG: ${{ github.event.client_payload.llvm_tag || inputs.llvm_tag || 'llvm-23.1.8-sig-0.7.0' }}
+  WORKFLOW_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  SOURCE_COMMIT: ${{ github.sha }}
 
 jobs:
   prepare:
@@ -59,31 +49,30 @@ jobs:
       sig_version: ${{ steps.release.outputs.sig_version }}
       zig_version: ${{ steps.release.outputs.zig_version }}
       prerelease: ${{ steps.release.outputs.prerelease }}
+      bootstrap_tag: ${{ steps.release.outputs.bootstrap_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Prove shared release argument vectors
+      - name: Prove the build arguments and the source
         run: |
-          chmod +x ci/build-self-hosted-release.sh ci/test-build-self-hosted-release.sh ci/prove-sovereign-source.sh
-          ci/test-build-self-hosted-release.sh
-          ci/prove-sovereign-source.sh
+          bash ci/test-build-compiler.sh
+          bash ci/prove-sovereign-source.sh
 
       - name: Resolve and validate release identity
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REQUESTED_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+          REQUESTED_PRERELEASE: ${{ inputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
           sig_version="$(sed -n 's/^const sig_version_string = "\([^"]*\)".*/\1/p' build.sig | head -1)"
           zig_version="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' build.sig | head -1)"
-          zig_build_version="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' build.sig | head -1)"
           test -n "$sig_version"
           test -n "$zig_version"
-          test "$zig_version" = "$zig_build_version"
           grep -Fqx "const sig_version_string = \"${sig_version}\";" build.sig
           [[ "$sig_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [ -n "${REQUESTED_VERSION:-}" ] && [ "$REQUESTED_VERSION" != "$sig_version" ]; then
@@ -103,560 +92,148 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = repository_dispatch ]; then
             prerelease=true
           else
-            prerelease='${{ inputs.prerelease }}'
+            prerelease="$REQUESTED_PRERELEASE"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sig_version=$sig_version" >> "$GITHUB_OUTPUT"
           echo "zig_version=$zig_version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          # The published Sig that builds the first generation; ci/install-bootstrap.sh checks it.
+          bootstrap_tag="$(sed -n 's/^BOOTSTRAP_TAG=//p' ci/bootstrap.env)"
+          test "$(gh release view "$bootstrap_tag" --json isDraft --jq .isDraft)" = false
+          echo "bootstrap_tag=$bootstrap_tag" >> "$GITHUB_OUTPUT"
           printf 'Sig %s; tag %s; prerelease=%s\n' "$sig_version" "$tag" "$prerelease"
 
-      - name: Verify immutable upstream artifact manifests
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+  compilers:
+    needs: prepare
+    uses: ./.github/workflows/compilers.yml
+    with:
+      platforms: '["aarch64-linux", "aarch64-macos", "x86_64-windows"]'
+      release: true
+
+  package:
+    needs: [prepare, compilers]
+    name: package ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x86_64-linux, aarch64-linux, aarch64-macos, x86_64-windows]
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
+      BOOTSTRAP_TAG: ${{ needs.prepare.outputs.bootstrap_tag }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: compiler-${{ matrix.platform }}
+          path: compiler
+      - name: Pack
         run: |
           set -euo pipefail
-          test "$(gh release view "${BOOTSTRAP_TAG}" --json isDraft --jq .isDraft)" = false
-          test "$(gh release view "${LLVM_ARTIFACT_TAG}" --json isDraft --jq .isDraft)" = false
-          bootstrap_assets="$(gh release view "${BOOTSTRAP_TAG}" --json assets)"
-          llvm_assets="$(gh release view "${LLVM_ARTIFACT_TAG}" --json assets)"
-          mkdir -p /tmp/upstream-manifests/bootstrap /tmp/upstream-manifests/llvm
-          gh release download "${BOOTSTRAP_TAG}" --pattern bootstrap-build-manifest.json --dir /tmp/upstream-manifests/bootstrap
-          gh release download "${LLVM_ARTIFACT_TAG}" --pattern llvm-build-manifest.json --dir /tmp/upstream-manifests/llvm
-          bootstrap_manifest=/tmp/upstream-manifests/bootstrap/bootstrap-build-manifest.json
-          llvm_manifest=/tmp/upstream-manifests/llvm/llvm-build-manifest.json
-          jq -e \
-            --arg tag "${BOOTSTRAP_TAG}" \
-            --arg llvm_tag "${LLVM_ARTIFACT_TAG}" \
-            '.schema == "sb0.sig.bootstrap-release.v1" and
-             .tag == $tag and .llvm_artifact_tag == $llvm_tag and
-             (.sig_source_commit | test("^[0-9a-f]{40}$")) and
-             (.assets | length) == 12' \
-            "$bootstrap_manifest" >/dev/null
-          jq -e \
-            --arg tag "${LLVM_ARTIFACT_TAG}" \
-            '.schema == "sb0.sig.llvm-release.v1" and
-             .tag == $tag and .llvm_version == "23.1.8" and
-             .llvm_source_commit == "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3" and
-             ((.assets | length) == 18 or (.assets | length) == 21)' \
-            "$llvm_manifest" >/dev/null
-          for name in \
-            bootstrap-sig-x86_64-linux.tar.zst \
-            bootstrap-sig-aarch64-linux.tar.zst \
-            bootstrap-sig-aarch64-macos.tar.zst \
-            bootstrap-sig-x86_64-windows.tar.zst; do
-            digest="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<<"$bootstrap_assets")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            jq -e --arg name "$name" --arg digest "$digest" \
-              '.assets[] | select(.name == $name and .digest == $digest)' \
-              "$bootstrap_manifest" >/dev/null
-          done
-          for name in \
-            llvm-23-x86_64-linux.tar.xz \
-            llvm-23-aarch64-linux.tar.xz \
-            llvm-23-aarch64-macos.tar.xz \
-            llvm-23-x86_64-windows.tar.xz; do
-            digest="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<<"$llvm_assets")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            jq -e --arg name "$name" --arg digest "$digest" \
-              '.assets[] | select(.name == $name and .digest == $digest)' \
-              "$llvm_manifest" >/dev/null
-          done
+          binary=sig
+          if [[ "$PLATFORM" == *-windows ]]; then binary=sig.exe; fi
+          bash ci/package-release.sh "$VERSION" "$PLATFORM" "compiler/$binary" packages
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sig-${{ matrix.platform }}
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
 
-  build-linux:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 240
+  verify-linux:
+    needs: [prepare, package]
+    name: verify ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: x86_64-linux
-            target: x86_64-linux-musl
-            llvm_archive: llvm-23-x86_64-linux.tar.xz
-            binary: sig
-            qemu: ''
-          - platform: aarch64-linux
-            target: aarch64-linux-musl
-            llvm_archive: llvm-23-aarch64-linux.tar.xz
-            binary: sig
-            qemu: qemu-aarch64
+          - { platform: x86_64-linux, runner: ubuntu-latest }
+          - { platform: aarch64-linux, runner: ubuntu-24.04-arm } # GitHub has no "latest" of its ARM64 machines
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
       ZIG_VERSION: ${{ needs.prepare.outputs.zig_version }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
-          sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
-          sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
-          sudo apt-get clean
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Install verification tools
-        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user qemu-system-arm xz-utils zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
-
-      - name: Download and verify Linux bootstrap
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive=bootstrap-sig-x86_64-linux.tar.zst
-          gh release download "${BOOTSTRAP_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/bootstrap-download
-          (cd /tmp/bootstrap-download && sha256sum --check --strict "$archive.sha256")
-          mkdir .bootstrap
-          zstd -d "/tmp/bootstrap-download/$archive" --stdout | tar -x -C .bootstrap
-          SIG="$PWD/.bootstrap/bootstrap-sig-x86_64-linux/bin/sig"
-          # The bootstrap is only the stage0 that compiles the current source; its
-          # own reported version need not equal the target release version (a prior
-          # release's compiler builds the next release's source fine). Verify only
-          # that it is a functioning Sig compiler reporting a valid semver.
-          "$SIG" version | grep -Eq "^sig [0-9]+\.[0-9]+\.[0-9]+ "
-          echo "SIG=$SIG" >> "$GITHUB_ENV"
-
-      - name: Download and verify target LLVM closure
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive='${{ matrix.llvm_archive }}'
-          gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
-          (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
-          mkdir llvm-target
-          tar -xJf "/tmp/llvm-download/$archive" -C llvm-target --strip-components=1
-          test -f llvm-target/include/llvm/Config/llvm-config.h
-          test -f llvm-target/lib/libLLVMCore.a
-          echo "LLVM_PREFIX=$PWD/llvm-target" >> "$GITHUB_ENV"
-
-      - name: Build full LLVM-backed compiler
-        shell: bash
-        run: |
-          chmod +x ci/build-self-hosted-release.sh
-          ci/build-self-hosted-release.sh \
-            "$SIG" \
-            "$LLVM_PREFIX" \
-            '${{ matrix.target }}' \
-            'stage3-out/bin/${{ matrix.binary }}' \
-            '.sig-cache/release-${{ matrix.platform }}'
-
-      - name: Execute compiler and prove strict/AArch64 compilation
-        shell: bash
-        run: |
-          set -euo pipefail
-          compiler='stage3-out/bin/${{ matrix.binary }}'
-          chmod +x "$compiler"
-          file "$compiler"
-          if [ -n '${{ matrix.qemu }}' ]; then
-            file "$compiler" | grep -q 'statically linked'
-            runner='${{ matrix.qemu }}'
-          else
-            runner=''
-          fi
-          $runner "$compiler" version | tee /tmp/version.txt
-          grep -q "sig ${SIG_VERSION}" /tmp/version.txt
-          $runner "$compiler" ast-check compiler/core/target.sig
-          $runner "$compiler" test compiler/test_all.sig \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-tests-local \
-            --global-cache-dir /tmp/sig-tests-global \
-            --stack 33554432
-          $runner "$compiler" build-obj compiler/core/target.sig \
-            -target aarch64-freestanding-none \
-            -mcpu=baseline \
-            -OReleaseFast \
-            -fno-stack-check \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-release-local \
-            --global-cache-dir /tmp/sig-release-global \
-            -femit-bin=/tmp/release-aarch64.o
-          file /tmp/release-aarch64.o | grep -q 'ARM aarch64'
-          # Standard-library regression gate (compile-only, works under qemu):
-          # the whole std must still compile. Catches std public-API breakage
-          # such as a removed/renamed namespace that leaves the library
-          # uncompilable — the class of regression the compiler/test_all.sig
-          # suite above does not cover.
-          $runner "$compiler" test lib/std/std.sig \
-            --Sig-lib-dir lib \
-            --test-no-exec \
-            --cache-dir /tmp/sig-stdcheck-local \
-            --global-cache-dir /tmp/sig-stdcheck-global \
-            --stack 33554432
-          if [ '${{ matrix.platform }}' = x86_64-linux ]; then
-            # Language behavior regression suite (native run: compile+link+run
-            # the full behavior corpus). Gated to the native platform so it does
-            # not require a qemu round-trip.
-            "$compiler" test test/behavior.sig \
-              --Sig-lib-dir lib \
-              --cache-dir /tmp/sig-behavior-local \
-              --global-cache-dir /tmp/sig-behavior-global \
-              --stack 33554432
-            # The suite above runs in Debug only. Integer casts carry LLVM flags
-            # that mostly matter to the optimizer, so run them optimized too.
-            for mode in ReleaseSafe ReleaseFast ReleaseSmall; do
-              "$compiler" test test/behavior/cast_int.sig "-O$mode" \
-                --Sig-lib-dir lib \
-                --cache-dir /tmp/sig-behavior-local \
-                --global-cache-dir /tmp/sig-behavior-global
-            done
-            bash ci/test-sb0-target.sh "$compiler" "$PWD"
-            sb0_runner="sig-${VERSION}-aarch64-sb0-runner.sb0k"
-            SB0_RUNNER_OUTPUT="$PWD/$sb0_runner" \
-              bash ci/test-sb0-runner.sh "$compiler" "$PWD"
-            sha256sum "$sb0_runner" > "$sb0_runner.sha256"
-            printf '%s\n' \
-              'schema=sb0.sig.release-artifact.v1' \
-              "artifact=$sb0_runner" \
-              'platform=aarch64-sb0' \
-              'target=aarch64-sb0' \
-              'artifact_kind=SB0K' \
-              "sig_version=${SIG_VERSION}" \
-              "source_commit=${GITHUB_SHA}" \
-              "bootstrap_tag=${BOOTSTRAP_TAG}" \
-              "llvm_artifact_tag=${LLVM_ARTIFACT_TAG}" \
-              "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              > "$sb0_runner.provenance.txt"
-            sha256sum --check --strict "$sb0_runner.sha256"
-
-            # Solana sBPF on-chain program. Build the entrypoint probe into a
-            # loadable ELF .so for -target sbf-solana-solana and byte-verify the
-            # loader-contract layout (PC3) + the SIMD-0178 static-syscall
-            # immediate (FEAT-004). The LLVM-backed stage3 compiler emits BPF;
-            # the self-hosted ELF linker (Elf2) produces the .so (LLD rejects
-            # EM_BPF). SBPF_SOLANA_OUTPUT publishes the exact byte-verified .so
-            # as the release artifact (same pattern as SB0_RUNNER_OUTPUT above).
-            sbpf_program="sig-${VERSION}-sbpf-solana-program.so"
-            SBPF_SOLANA_OUTPUT="$PWD/$sbpf_program" \
-              bash ci/test-sbpf-solana-target.sh "$compiler" "$PWD" "$LLVM_PREFIX"
-            sha256sum "$sbpf_program" > "$sbpf_program.sha256"
-            printf '%s\n' \
-              'schema=sb0.sig.release-artifact.v1' \
-              "artifact=$sbpf_program" \
-              'platform=sbf-solana-solana' \
-              'target=sbf-solana-solana' \
-              'artifact_kind=SBPF_SOLANA_SO' \
-              "sig_version=${SIG_VERSION}" \
-              "source_commit=${GITHUB_SHA}" \
-              "bootstrap_tag=${BOOTSTRAP_TAG}" \
-              "llvm_artifact_tag=${LLVM_ARTIFACT_TAG}" \
-              "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              > "$sbpf_program.provenance.txt"
-            sha256sum --check --strict "$sbpf_program.sha256"
-          fi
-
-      - name: Package Linux toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="sig-${VERSION}-${{ matrix.platform }}"
-          archive="${root}.tar.xz"
-          mkdir -p "$root/bin" "$root/tools"
-          cp 'stage3-out/bin/${{ matrix.binary }}' "$root/bin/sig"
-          # Case-sensitive Linux runners keep a real bin/Sig hardlink; guard the
-          # ln so a case-insensitive FS (should the runner ever change) degrades
-          # to the case-preserving lookup of sig instead of failing.
-          if ln "$root/bin/sig" "$root/bin/Sig" 2>/dev/null; then
-            :
-          else
-            echo "case-insensitive FS: Sig alias served by case-preserving lookup of sig"
-          fi
-          cp -r lib "$root/lib"
-          cp -r tools/sig_build "$root/tools/sig_build"
-          tar -cJf "$archive" "$root"
-          sha256sum "$archive" > "$archive.sha256"
-          cat > "$archive.provenance.txt" <<EOF
-          schema=sb0.sig.release-artifact.v1
-          artifact=$archive
-          platform=${{ matrix.platform }}
-          target=${{ matrix.target }}
-          sig_version=${SIG_VERSION}
-          source_commit=${GITHUB_SHA}
-          bootstrap_tag=${BOOTSTRAP_TAG}
-          llvm_artifact_tag=${LLVM_ARTIFACT_TAG}
-          workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          EOF
-          sha256sum --check --strict "$archive.sha256"
-          mkdir /tmp/package-check
-          tar -xJf "$archive" -C /tmp/package-check
-          packaged="/tmp/package-check/$root/bin/sig"
-          if [ -n '${{ matrix.qemu }}' ]; then runner='${{ matrix.qemu }}'; else runner=''; fi
-          $runner "$packaged" version | grep -q "sig ${SIG_VERSION}"
-          zig_output="$($runner "/tmp/package-check/$root/bin/Sig" version)"
-          [[ "$zig_output" = "$ZIG_VERSION" || "$zig_output" = "$ZIG_VERSION"-* || "$zig_output" = "$ZIG_VERSION"+* ]]
-          [[ "$zig_output" != *sig* ]]
-          if [ '${{ matrix.platform }}' = x86_64-linux ]; then
-            bash ci/prove-native-build.sh \
-              "$packaged" \
-              "/tmp/package-check/$root/lib"
-          fi
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: sig-${{ matrix.platform }}
-          path: |
-            sig-${{ env.VERSION }}-${{ matrix.platform }}.tar.xz
-            sig-${{ env.VERSION }}-${{ matrix.platform }}.tar.xz.sha256
-            sig-${{ env.VERSION }}-${{ matrix.platform }}.tar.xz.provenance.txt
-          compression-level: 0
+          path: packages
+      - name: Run the packaged compiler
+        run: |
+          set -euo pipefail
+          archive="sig-${VERSION}-${PLATFORM}.tar.xz"
+          (cd packages && sha256sum --check --strict "$archive.sha256")
+          bash ci/verify-release.sh "packages/$archive" "$SIG_VERSION" "$ZIG_VERSION" "$RUNNER_TEMP/verify"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: matrix.platform == 'x86_64-linux'
-        with:
-          name: sig-aarch64-sb0
-          path: |
-            sig-${{ env.VERSION }}-aarch64-sb0-runner.sb0k
-            sig-${{ env.VERSION }}-aarch64-sb0-runner.sb0k.sha256
-            sig-${{ env.VERSION }}-aarch64-sb0-runner.sb0k.provenance.txt
-          compression-level: 0
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: matrix.platform == 'x86_64-linux'
-        with:
-          name: sig-sbpf-solana
-          path: |
-            sig-${{ env.VERSION }}-sbpf-solana-program.so
-            sig-${{ env.VERSION }}-sbpf-solana-program.so.sha256
-            sig-${{ env.VERSION }}-sbpf-solana-program.so.provenance.txt
-          compression-level: 0
-
-  # The macOS compiler is cross-built on Linux, like the Windows one: GitHub's
-  # arm64 macOS runners are often unavailable for hours. A Mac runs it after
-  # publication (verify-macos), which does not block the release.
-  build-macos:
-    needs: prepare
+  # The compiler for SB0 and a program for Solana, built by the packaged compiler.
+  targets:
+    needs: [prepare, package]
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
-      ZIG_VERSION: ${{ needs.prepare.outputs.zig_version }}
+      BOOTSTRAP_TAG: ${{ needs.prepare.outputs.bootstrap_tag }}
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
-          sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
-          sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
-          sudo apt-get clean
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          fetch-depth: 0
-
-      - name: Install packaging tools
-        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq zstd xz-utils file && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
-
-      - name: Download and verify Linux bootstrap
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+          name: sig-x86_64-linux
+          path: packages
+      - name: Build and check
         run: |
           set -euo pipefail
-          archive=bootstrap-sig-x86_64-linux.tar.zst
-          gh release download "${BOOTSTRAP_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/bootstrap-download
-          (cd /tmp/bootstrap-download && sha256sum --check --strict "$archive.sha256")
-          mkdir .bootstrap
-          zstd -d "/tmp/bootstrap-download/$archive" --stdout | tar -x -C .bootstrap
-          SIG="$PWD/.bootstrap/bootstrap-sig-x86_64-linux/bin/sig"
-          "$SIG" version | grep -Eq "^sig [0-9]+\.[0-9]+\.[0-9]+ "
-          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/toolchain" out
+          tar -xJf "packages/sig-${VERSION}-x86_64-linux.tar.xz" -C "$RUNNER_TEMP/toolchain"
+          sig="$RUNNER_TEMP/toolchain/sig-${VERSION}-x86_64-linux/bin/sig"
 
-      - name: Download and verify macOS LLVM closure
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive=llvm-23-aarch64-macos.tar.xz
-          gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
-          (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
-          mkdir llvm-target
-          tar -xJf "/tmp/llvm-download/$archive" -C llvm-target --strip-components=1
-          test -f llvm-target/include/llvm/Config/llvm-config.h
-          test -f llvm-target/lib/libLLVMCore.a
-          echo "LLVM_PREFIX=$PWD/llvm-target" >> "$GITHUB_ENV"
+          bash ci/test-sb0-target.sh "$sig" "$PWD"
+          SB0_RUNNER_OUTPUT="$PWD/out/sig-${VERSION}-aarch64-sb0-runner.sb0k" \
+            bash ci/test-sb0-runner.sh "$sig" "$PWD"
+          # The loader's rules for the file and the static system calls are checked byte by byte.
+          SBPF_SOLANA_OUTPUT="$PWD/out/sig-${VERSION}-sbpf-solana-program.so" \
+            bash ci/test-sbpf-solana-target.sh "$sig" "$PWD"
 
-      - name: Build full LLVM-backed macOS compiler with Sig
-        shell: bash
-        run: |
-          chmod +x ci/build-self-hosted-release.sh
-          ci/build-self-hosted-release.sh \
-            "$SIG" \
-            "$LLVM_PREFIX" \
-            aarch64-macos-none \
-            stage3-out/bin/sig \
-            .sig-cache/release-macos
-
-      - name: Package macOS toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="sig-${VERSION}-aarch64-macos"
-          archive="${root}.tar.xz"
-          mkdir -p "$root/bin" "$root/tools"
-          cp stage3-out/bin/sig "$root/bin/sig"
-          # No bin/Sig alias: macOS volumes are case-insensitive, so a second
-          # case-variant entry collides with bin/sig on extraction. The
-          # case-preserving lookup of `sig` already serves `Sig`.
-          cp -R lib "$root/lib"
-          cp -R tools/sig_build "$root/tools/sig_build"
-          tar -cJf "$archive" "$root"
-          sha256sum "$archive" > "$archive.sha256"
-          cat > "$archive.provenance.txt" <<EOF
-          schema=sb0.sig.release-artifact.v1
-          artifact=$archive
-          platform=aarch64-macos
-          target=aarch64-macos-none
-          sig_version=${SIG_VERSION}
-          source_commit=${GITHUB_SHA}
-          bootstrap_tag=${BOOTSTRAP_TAG}
-          llvm_artifact_tag=${LLVM_ARTIFACT_TAG}
-          workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          EOF
-          sha256sum --check --strict "$archive.sha256"
-          rm -rf /tmp/package-check
-          mkdir /tmp/package-check
-          tar -xJf "$archive" -C /tmp/package-check
-          test ! -e "/tmp/package-check/$root/bin/Sig"
-          file "/tmp/package-check/$root/bin/sig" | tee /tmp/file.txt
-          grep -q 'Mach-O 64-bit' /tmp/file.txt
-          grep -q 'arm64' /tmp/file.txt
-
+          cd out
+          provenance() {
+            sha256sum "$1" > "$1.sha256"
+            printf '%s\n' \
+              'schema=sb0.sig.release-artifact.v1' \
+              "artifact=$1" \
+              "platform=$2" \
+              "target=$2" \
+              "artifact_kind=$3" \
+              "sig_version=${SIG_VERSION}" \
+              "source_commit=${SOURCE_COMMIT}" \
+              "zpm_commit=$(tr -d ' \r\n' < ../ci/zpm.commit)" \
+              "bootstrap_tag=${BOOTSTRAP_TAG}" \
+              "workflow_run=${WORKFLOW_RUN}" \
+              > "$1.provenance.txt"
+            sha256sum --check --strict "$1.sha256"
+          }
+          provenance "sig-${VERSION}-aarch64-sb0-runner.sb0k" aarch64-sb0 SB0K
+          provenance "sig-${VERSION}-sbpf-solana-program.so" sbf-solana-solana SBPF_SOLANA_SO
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: sig-aarch64-macos
-          path: |
-            sig-${{ env.VERSION }}-aarch64-macos.tar.xz
-            sig-${{ env.VERSION }}-aarch64-macos.tar.xz.sha256
-            sig-${{ env.VERSION }}-aarch64-macos.tar.xz.provenance.txt
-          compression-level: 0
-
-  build-windows:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 240
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
-      ZIG_VERSION: ${{ needs.prepare.outputs.zig_version }}
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
-          sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
-          sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
-          sudo apt-get clean
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Install packaging tools
-        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full zstd xz-utils && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
-
-      - name: Download and verify Linux bootstrap
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive=bootstrap-sig-x86_64-linux.tar.zst
-          gh release download "${BOOTSTRAP_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/bootstrap-download
-          (cd /tmp/bootstrap-download && sha256sum --check --strict "$archive.sha256")
-          mkdir .bootstrap
-          zstd -d "/tmp/bootstrap-download/$archive" --stdout | tar -x -C .bootstrap
-          SIG="$PWD/.bootstrap/bootstrap-sig-x86_64-linux/bin/sig"
-          # stage0 compiler that produces the Windows binary; its version need not
-          # match the target release (see the x86_64-linux job). Verify it is a
-          # working Sig compiler reporting a valid semver.
-          "$SIG" version | grep -Eq "^sig [0-9]+\.[0-9]+\.[0-9]+ "
-          echo "SIG=$SIG" >> "$GITHUB_ENV"
-
-      - name: Download and verify Windows LLVM closure
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive=llvm-23-x86_64-windows.tar.xz
-          gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
-          (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
-          mkdir llvm-target
-          tar -xJf "/tmp/llvm-download/$archive" -C llvm-target --strip-components=1
-          test -f llvm-target/include/llvm/Config/llvm-config.h
-          test -f llvm-target/lib/libLLVMCore.a
-          echo "LLVM_PREFIX=$PWD/llvm-target" >> "$GITHUB_ENV"
-
-      - name: Build full LLVM-backed Windows compiler with Sig
-        shell: bash
-        run: |
-          chmod +x ci/build-self-hosted-release.sh
-          ci/build-self-hosted-release.sh \
-            "$SIG" \
-            "$LLVM_PREFIX" \
-            x86_64-windows-gnu \
-            stage3-out/bin/sig.exe \
-            .sig-cache/release-windows
-
-      - name: Package Windows toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="sig-${VERSION}-x86_64-windows"
-          archive="${root}.zip"
-          mkdir -p "$root/bin" "$root/tools"
-          cp stage3-out/bin/sig.exe "$root/bin/sig.exe"
-          # Do NOT ship a separate bin/Sig.exe alias entry in the Windows
-          # archive. Windows NTFS is case-insensitive, so a second entry named
-          # Sig.exe collides with sig.exe on extraction — Windows bsdtar/
-          # Expand-Archive aborts (or drops sig.exe) when it tries to create
-          # the case-variant file. The compat-alias keys off argv[0]'s basename
-          # (invoking the binary as Sig.exe prints the bare Zig-base version),
-          # so a case-preserving lookup of sig.exe already serves `Sig.exe`.
-          # Consumers that want an explicit alias copy it after extraction.
-          cp -r lib "$root/lib"
-          cp -r tools/sig_build "$root/tools/sig_build"
-          7z a -tzip -mx=9 "$archive" "$root"
-          7z t "$archive"
-          sha256sum "$archive" > "$archive.sha256"
-          cat > "$archive.provenance.txt" <<EOF
-          schema=sb0.sig.release-artifact.v1
-          artifact=$archive
-          platform=x86_64-windows
-          target=x86_64-windows-gnu
-          sig_version=${SIG_VERSION}
-          source_commit=${GITHUB_SHA}
-          bootstrap_tag=${BOOTSTRAP_TAG}
-          llvm_artifact_tag=${LLVM_ARTIFACT_TAG}
-          workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          EOF
-          sha256sum --check --strict "$archive.sha256"
-          rm -rf /tmp/package-check
-          7z x -o/tmp/package-check "$archive" >/dev/null
-          # Single canonical entry: only bin/sig.exe ships (no bin/Sig.exe alias
-          # — see packaging note above). Verify it is a real PE (MZ magic) and
-          # that the collision-prone alias entry is absent.
-          test ! -e "/tmp/package-check/$root/bin/Sig.exe"
-          test "$(od -An -tx1 -N2 "/tmp/package-check/$root/bin/sig.exe" | tr -d ' \n')" = 4d5a
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: sig-x86_64-windows
-          path: |
-            sig-${{ env.VERSION }}-x86_64-windows.zip
-            sig-${{ env.VERSION }}-x86_64-windows.zip.sha256
-            sig-${{ env.VERSION }}-x86_64-windows.zip.provenance.txt
+          name: sig-targets
+          path: out/*
+          if-no-files-found: error
           compression-level: 0
 
   verify-windows:
-    needs: [prepare, build-windows]
+    needs: [prepare, package]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
@@ -723,15 +300,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows AArch64 compilation failed' }
           $magic = [IO.File]::ReadAllBytes("$env:RUNNER_TEMP\release-aarch64.o")[0..3]
           if ([BitConverter]::ToString($magic) -ne '7F-45-4C-46') { throw 'AArch64 output is not ELF' }
+          # The language tests, without the optimizer and with it.
+          foreach ($mode in 'Debug', 'ReleaseSafe', 'ReleaseFast', 'ReleaseSmall') {
+            & $sigExe test test\behavior.sig "-O$mode" `
+              --Sig-lib-dir lib `
+              --cache-dir "$env:RUNNER_TEMP\sig-local" `
+              --global-cache-dir "$env:RUNNER_TEMP\sig-global" `
+              --stack 33554432
+            if ($LASTEXITCODE -ne 0) { throw "language tests failed in $mode" }
+          }
 
   publish:
-    needs: [prepare, build-linux, build-macos, build-windows, verify-windows]
+    needs: [prepare, package, targets, verify-linux, verify-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      BOOTSTRAP_TAG: ${{ needs.prepare.outputs.bootstrap_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -794,10 +383,10 @@ jobs:
             --arg sig_version "$SIG_VERSION" \
             --arg source_commit "$GITHUB_SHA" \
             --arg bootstrap_tag "$BOOTSTRAP_TAG" \
-            --arg llvm_artifact_tag "$LLVM_ARTIFACT_TAG" \
-            --arg workflow_run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg zpm_commit "$(tr -d ' \r\n' < ../ci/zpm.commit)" \
+            --arg workflow_run "$WORKFLOW_RUN" \
             --argjson assets "$assets_json" \
-            '{schema:$schema, version:$version, sig_version:$sig_version, source_commit:$source_commit, bootstrap_tag:$bootstrap_tag, llvm_artifact_tag:$llvm_artifact_tag, workflow_run:$workflow_run, assets:$assets}' \
+            '{schema:$schema, version:$version, sig_version:$sig_version, source_commit:$source_commit, bootstrap_tag:$bootstrap_tag, zpm_commit:$zpm_commit, workflow_run:$workflow_run, assets:$assets}' \
             > release-manifest.json
           sha256sum "${versioned[@]}" "${aliases[@]}" "${provenance[@]}" release-manifest.json > SHA256SUMS.txt
           test "$(wc -l < SHA256SUMS.txt)" -eq 19
@@ -816,17 +405,17 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           Sig ${VERSION}
 
-          Four LLVM-backed host toolchains, one allocator-free native SB0K
-          compiler runner, and one Solana sBPF on-chain program (.so) — all
-          built by Sig itself. The runner is boot-verified on system QEMU and
+          Four host toolchains, one allocator-free native SB0K compiler
+          runner, and one Solana sBPF on-chain program (.so) — all built by
+          Sig itself. The runner is boot-verified on system QEMU and
           emits SB0X in-guest; the sBPF program is a loadable ELF .so for
           sbf-solana-solana whose ELF layout and SIMD-0178 static-syscall
           encoding are byte-verified in CI. Exact build inputs:
 
           - source: ${GITHUB_SHA}
           - bootstrap: ${BOOTSTRAP_TAG}
-          - LLVM closure: ${LLVM_ARTIFACT_TAG}
-          - workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - zpm: $(tr -d ' \r\n' < ci/zpm.commit)
+          - workflow: ${WORKFLOW_RUN}
 
           EOF
           cat /tmp/changelog-section.md >> /tmp/release-notes.md
@@ -901,7 +490,7 @@ jobs:
   verify-macos:
     needs: [prepare, publish]
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIG_VERSION: ${{ needs.prepare.outputs.sig_version }}
@@ -920,31 +509,4 @@ jobs:
           # Publish folds the per-archive checksums into SHA256SUMS.txt.
           gh release download "sig-${VERSION}" --pattern "$archive" --pattern SHA256SUMS.txt --dir /tmp/macos-release
           (cd /tmp/macos-release && grep "  $archive\$" SHA256SUMS.txt > "$archive.sha256" && shasum -a 256 -c "$archive.sha256")
-          mkdir /tmp/macos-package
-          tar -xJf "/tmp/macos-release/$archive" -C /tmp/macos-package
-          sig="/tmp/macos-package/$root/bin/sig"
-          lib="/tmp/macos-package/$root/lib"
-          file "$sig" | grep -q 'Mach-O 64-bit executable arm64'
-          "$sig" version | tee /tmp/version.txt
-          grep -q "sig ${SIG_VERSION}" /tmp/version.txt
-          mkdir /tmp/alias && cp "$sig" /tmp/alias/Sig
-          zig_output="$(/tmp/alias/Sig version)"
-          [[ "$zig_output" = "$ZIG_VERSION" || "$zig_output" = "$ZIG_VERSION"-* || "$zig_output" = "$ZIG_VERSION"+* ]]
-          [[ "$zig_output" != *sig* ]]
-          bash ci/prove-native-build.sh "$sig" "$lib"
-          "$sig" ast-check compiler/core/target.sig
-          "$sig" test compiler/test_all.sig \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-tests-local \
-            --global-cache-dir /tmp/sig-tests-global \
-            --stack 33554432
-          "$sig" build-obj compiler/core/target.sig \
-            -target aarch64-freestanding-none \
-            -mcpu=baseline \
-            -OReleaseFast \
-            -fno-stack-check \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-release-local \
-            --global-cache-dir /tmp/sig-release-global \
-            -femit-bin=/tmp/release-aarch64.o
-          file /tmp/release-aarch64.o | grep -q 'ARM aarch64'
+          bash ci/verify-release.sh "/tmp/macos-release/$archive" "$SIG_VERSION" "$ZIG_VERSION" "$RUNNER_TEMP/verify"

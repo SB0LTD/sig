@@ -22,11 +22,17 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
             if (cpu.has(.x86, .sse)) break :blk 128;
             if (cpu.hasAny(.x86, &.{ .mmx, .@"3dnow" })) break :blk 64;
         } else if (cpu.arch.isArm()) {
+            // With the most significant byte first vectors are in registers only to be copied.
+            if (cpu.arch.endian() == .big) return null;
             if (cpu.has(.arm, .neon)) break :blk 128;
         } else if (cpu.arch.isAarch64()) {
-            // The self-hosted AArch64 backend (the only one for aarch64-sb0) scalarizes vector
-            // operations through memory, which is slower than the scalar fallbacks callers have.
-            if (builtin.zig_backend == .stage2_aarch64) return null;
+            if (builtin.zig_backend == .stage2_aarch64) {
+                // Without optimization comparisons and shifts of vectors go through memory element by
+                // element, which is slower than the scalar code callers have.
+                // The same with the most significant byte first.
+                if (builtin.optimize == .debug or !cpu.has(.aarch64, .neon) or cpu.arch == .aarch64be) return null;
+                break :blk 128;
+            }
             // NVIDIA Grace supports 128-bit SVE
             // AWS Graviton3 supports 256-bit SVE
             // Fujitsu A64FX supports 512-bit SVE
@@ -91,7 +97,18 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
 /// Suggests a target-dependant vector length for a given type, or null if scalars are recommended.
 /// Not yet implemented for every CPU architecture.
 pub fn suggestVectorLength(comptime T: type) ?comptime_int {
-    return suggestVectorLengthForCpu(T, builtin.cpu);
+    switch (builtin.zig_backend) {
+        // Their code works on vectors element by element, whatever the processor has.
+        .stage2_arm,
+        .stage2_loongarch,
+        .stage2_mips,
+        .stage2_powerpc,
+        .stage2_riscv64,
+        .stage2_s390x,
+        .stage2_sparc64,
+        => return null,
+        else => return suggestVectorLengthForCpu(T, builtin.cpu),
+    }
 }
 
 test "suggestVectorLengthForCpu works with signed and unsigned values" {

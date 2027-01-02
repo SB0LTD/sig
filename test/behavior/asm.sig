@@ -31,7 +31,6 @@ comptime {
 test "module level assembly" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -63,7 +62,6 @@ test "discarded volatile asm register output" {
 test "output constraint modifiers" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
@@ -83,7 +81,6 @@ test "output constraint modifiers" {
 test "alternative constraints" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
@@ -98,7 +95,6 @@ test "alternative constraints" {
 
 test "sized integer/float in asm input" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -138,7 +134,6 @@ test "sized integer/float in asm input" {
 
 test "struct/array/union types as input values" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -281,4 +276,105 @@ test "integer constants as sse register asm inputs" {
     try S.check(u64, std.math.maxInt(u64));
     try S.check(i64, -1);
     try S.check(i64, -2);
+}
+
+test "an input that is where the output is" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn same(comptime T: type, x: T) T {
+            return asm (""
+                : [ret] "=r" (-> T),
+                : [x] "0" (x),
+            );
+        }
+    };
+    try expect(S.same(u8, 200) == 200);
+    try expect(S.same(u32, 0x8765_4321) == 0x8765_4321);
+    try expect(S.same(usize, 77) == 77);
+}
+
+test "values of 64 bits, in two registers of 32" {
+    switch (builtin.target.cpu.arch) {
+        .arm, .armeb, .thumb, .thumbeb, .x86, .mips, .mipsel, .powerpc, .powerpcle, .riscv32, .sparc, .m68k => {},
+        else => return error.SkipZigTest,
+    }
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    var x: u64 = 0x1122_3344_5566_7788;
+    _ = &x;
+    // The text changes nothing: what goes in comes out, and in the same order.
+    const same = asm volatile (""
+        : [ret] "=r" (-> u64),
+        : [in] "0" (x),
+    );
+    try expectEqual(x, same);
+    var both = x;
+    var small: u32 = 7;
+    asm volatile (""
+        : [both] "+r" (both),
+          [small] "+r" (small),
+    );
+    try expectEqual(x, both);
+    try expectEqual(7, small);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(@as(f64, @floatFromInt(small)));
+    asm volatile (""
+        :
+        : [in] "rm" (x),
+    );
+}
+
+test "values of 64 bits, in two registers of 32 (MIPS)" {
+    if (!builtin.target.cpu.arch.isMips32()) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    var x: u64 = 0x1122_3344_5566_7788;
+    _ = &x;
+    const first = asm ("move %[ret], %[in]"
+        : [ret] "=r" (-> u32),
+        : [in] "r" (x),
+    );
+    try expectEqual(@as(u32, if (builtin.target.cpu.arch == .mips) 0x1122_3344 else 0x5566_7788), first);
+}
+
+test "next to arithmetic of floats" {
+    // Without registers for floats (`-Dtarget=aarch64-linux-muslsf`) both have to go through the optimizer.
+    if (builtin.target.cpu.arch != .aarch64 or builtin.target.abi.float() != .soft) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    const S = struct {
+        var place: u64 = 9;
+
+        noinline fn mix(x: f64, y: u32) f64 {
+            var low: u32 = 0;
+            var high: u64 = 0;
+            const sum = asm volatile (
+                \\  cbz %[y], 1f
+                \\  mov %[low], #3
+                \\1:
+                \\  add %[sum], %[y], #5
+                \\  mov %[high], #0x10000
+                \\  add %[high], %[high], %[k]
+                : [sum] "=r" (-> u32),
+                  [low] "+r" (low),
+                  [high] "=r" (high),
+                : [y] "r" (y),
+                  [k] "i" (@as(u16, 40)),
+                : .{ .x0 = true, .x19 = true, .nzcv = true });
+            return x * @as(f64, @floatFromInt(sum)) + @as(f64, @floatFromInt(low)) + @as(f64, @floatFromInt(high));
+        }
+        noinline fn place_and(x: f32) f32 {
+            const at = asm (
+                \\  adrp %[at], %[place]
+                \\  add %[at], %[at], :lo12:%[place]
+                : [at] "=r" (-> *u64),
+                : [place] "S" (&place),
+            );
+            return x + @as(f32, @floatFromInt(at.*));
+        }
+    };
+    try expectEqual(@as(f64, 2.5 * 7 + 3 + 0x10028), S.mix(2.5, 2));
+    try expectEqual(@as(f64, 2.5 * 5 + 0 + 0x10028), S.mix(2.5, 0));
+    if (builtin.target.ofmt == .elf) try expectEqual(@as(f32, 10.5), S.place_and(1.5));
 }

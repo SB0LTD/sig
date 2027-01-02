@@ -12,9 +12,10 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -150,7 +151,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -314,8 +315,7 @@ fn Text(comptime A: type) type {
                 const m = &list[k];
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m.op);
                 const slot: ?*const M = if (filled[k]) &list[k - 1] else null;
@@ -419,8 +419,10 @@ fn Text(comptime A: type) type {
 
         /// $28 <- its value, from this function's address in $25.
         fn mipsTable(t: *Self) Error!void {
-            if (!t.m.arch.is64()) return t.p("\t.cpload $25\n", .{});
             const name = try t.m.quoted(t.l.g.link);
+            // `_gp_disp` counts from where it is used. `.cpload` would be wrong here: $25 is the
+            // address of the function, and its frame is made in front of this.
+            if (!t.m.arch.is64()) return t.p(".LG{d}:\n\tlui $28, %hi(_gp_disp+(.LG{d}-{s}))\n\taddiu $28, $28, %lo(_gp_disp+(.LG{d}-{s}))\n\taddu $28, $28, $25\n", .{ t.number, t.number, name, t.number, name });
             try t.p("\tlui $28, %hi(%neg(%gp_rel({s})))\n\tdaddiu $28, $28, %lo(%neg(%gp_rel({s})))\n\tdaddu $28, $28, $25\n", .{ name, name });
         }
         fn mipsCall(t: *Self, s: *const Module.Sym, slot: ?*const M) Error!void {
@@ -521,11 +523,8 @@ fn Text(comptime A: type) type {
 
 /// A function that is compiled here and that nobody replaces: it is called by its own address.
 pub fn isOwn(m: *const Module, link: []const u8) bool {
-    if (m.owner) |x| return x.isOwn(x.ctx, link);
-    const g = m.globals.get(link) orelse return false;
-    if (g.kind != .function or g.def == null or g.weak or g.ifunc != null or !std.mem.eql(u8, g.link, link)) return false;
-    if (g.isLocal() or !m.o.pic or m.o.pie) return true;
-    return (g.visibility orelse m.o.visibility) != .default;
+    const x = m.owner orelse return false;
+    return x.isOwn(x.ctx, link);
 }
 
 /// The backend's view of the registers, with `taken` taken out as well.
@@ -545,10 +544,11 @@ pub fn Without(comptime T: type, comptime taken: []const u8) type {
 /// o32: the upper halves of the floats' registers.
 const odd = [_]u8{ 33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const pic = m.o.pic or m.o.pie;
+    try soft.run(l);
     if (!m.arch.is64()) {
         try opt.split64.run(f, s);
         try opt.split64.simple(f, s);
@@ -560,11 +560,13 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
                 .wide = wide,
                 .release = m.mips.release,
                 .even = !wide,
+                .float = !m.o.soft,
                 .stack_align = if (wide) 16 else 8,
-                .saved_sse = machine.saved(m.arch).sse,
-                .frame = true,
+                .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
+                .frame = soft.keepsFrame(l),
                 .varargs = if (!l.va.on) .no else if (wide) .above else .home,
                 .gp = if (!pic) .none else if (wide) .kept else .lost,
+                .probe = m.o.probe,
             };
             try Mips.cpu.select(f, s, conf);
             const T = Mips.cpu.Target;
@@ -579,6 +581,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
             const x = m.ppc;
             const conf: Ppc.cpu.Config = .{
                 .ppc32 = !m.arch.is64(),
+                .f = !m.o.soft,
+                .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
                 .fsqrt = x.fsqrt,
                 .fprnd = x.fprnd,
                 .fpcvt = x.fpcvt,
@@ -588,7 +592,9 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
                 .part = x.part,
                 .ldbrx = x.ldbrx,
                 .p9 = x.p9,
-                .frame = true,
+                .elfv1 = x.elfv1,
+                .frame = soft.keepsFrame(l),
+                .probe = m.o.probe,
             };
             try Ppc.cpu.select(f, s, conf);
             const T = Ppc.cpu.Target;
@@ -596,15 +602,16 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
             const r = if (l.dynamic) try opt.regalloc.For(Without(T, &own)).run(f, s, conf) else try opt.regalloc.For(T).run(f, s, conf);
             try body(Ppc, l, s, conf, r, pic);
         },
-        else => unreachable, // Lower.sig chose this file
+        else => unreachable, // cpp.sig chose this file
     }
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result, table: bool) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf0: A.cpu.Config, r0: opt.regalloc.Result, table: bool) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);
     var r = r0;
+    var conf = conf0;
     r.used_gp |= l.touched_gp & saved.gp;
     r.used_sse |= l.touched_sse & saved.sse;
     if (l.dynamic) {
@@ -613,11 +620,12 @@ fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt
         if ((l.touched_gp >> @intCast(own)) & 1 != 0 or f.out_args > 2000) return error.Unsupported;
         r.used_gp |= @as(u32, 1) << @intCast(own);
     }
+    conf.frame = conf.frame or try soft.usesStack(l, &r, saved.gp, saved.sse);
     const x: Around = try .begin(l);
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number, .table = table };
     try A.cpu.run(f, s, conf, &r, &t);
-    if (A == Ppc and m.arch.is64() and t.wantsTable()) {
+    if (A == Ppc and m.arch.is64() and !x.described and t.wantsTable()) {
         // Callers with the same table of contents come in behind these two.
         try m.print("\taddis 2, 12, .TOC.-{s}@ha\n\taddi 2, 2, .TOC.-{s}@l\n\t.localentry {s}, 8\n", .{ x.name, x.name, x.name });
     }

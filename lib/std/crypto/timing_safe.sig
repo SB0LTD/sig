@@ -218,7 +218,7 @@ const Protected = struct {
         if (builtin.cpu.arch.isSpirv()) return x;
         if (builtin.cpu.arch.isWasm()) {
             // Barriers are pretty much useless in WebAssembly, so only enable them with full mitigations.
-            if (std.options.side_channels_mitigations != .full or builtin.zig_backend != .stage2_llvm) return x;
+            if (std.options.side_channels_mitigations != .full) return x;
         }
         if (T == bool) return Protected.valueBarrier(@intFromBool(x)) != 0;
         const bits = @typeInfo(T).int.bits;

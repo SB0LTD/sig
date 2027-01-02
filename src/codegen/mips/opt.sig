@@ -1,4 +1,4 @@
-//! MIPS without LLVM, 32 and 64 bits, both byte orders, releases 1 to 6, in every mode of
+//! MIPS, 32 and 64 bits, both byte orders, releases 1 to 6, in every mode of
 //! optimization: the machine code of zpm's optimizer (`sig_opt`) and where its addresses go. The
 //! translation to the optimizer's form is ../opt.sig; zpm's assembler reads inline assembly.
 //!
@@ -7,9 +7,12 @@
 //! somebody else may have compiled through $t9 all the same, because those want it there.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -107,13 +110,18 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "MIPS: the linker {t} is not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
+    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "MIPS: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
-    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: not supported: {s}", .{front.why});
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, mod, func.ty, &out);
+        return out;
+    }
+    return zcu.codegenFail(func.owner_nav, "MIPS: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -179,10 +187,10 @@ pub const Abi = struct {
             out.stack = std.mem.alignForward(u32, s.stack, x.stackAlign());
             return;
         }
-        if (back and ret.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+        const abi: vector_calls.cabi.Abi = if (x.wide) .n64 else .o32;
         var s: C = .{ .hard = x.float };
         if (back) {
-            if (try x.result(b, ret)) |r| {
+            if (if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, abi) else try x.result(b, ret)) |r| {
                 out.ret = .{ .value = r };
             } else {
                 out.ret = .{ .memory = .{ .in = general(0), .out = ir.Loc.gp(v0) } };
@@ -197,7 +205,15 @@ pub const Abi = struct {
             if (k == named.len and info.is_var_args) out.va = x.varArgs(s.at);
             const ty: Type = if (k < named.len) .fromInterned(named[k]) else more[k - named.len];
             if (!ty.hasRuntimeBits(zcu)) continue;
-            if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+            if (ty.zigTypeTag(zcu) == .vector) {
+                var t = vector_calls.start(b, abi, info.is_var_args);
+                t.gp = s.at / x.word();
+                t.sse = s.nf;
+                out.args[k] = try vector_calls.argument(b, ty, &t, k < named.len);
+                s.at = t.gp * x.word();
+                if (!x.wide) s.nf = t.sse;
+                continue;
+            }
             out.args[k] = if (x.wide) try x.n64(b, ty, &s, k < named.len) else try x.o32(b, ty, &s);
         }
         if (more.len == 0 and info.is_var_args) out.va = x.varArgs(s.at);
@@ -327,7 +343,7 @@ pub const Abi = struct {
             try r.pieces.add(if (x.float) ir.Loc.sse(0) else ir.Loc.gp(v0), 0, t);
             return r;
         }
-        if (aggregate and x.float and ty.zigTypeTag(zcu) == .@"struct") {
+        if (aggregate and x.float and ty.zigTypeTag(zcu) == .@"struct" and ty.containerLayout(zcu) != .@"bitpack") {
             // One or two fields, floats both.
             var n: usize = 0;
             const all = for (0..ty.structFieldCount(zcu)) |i| {
@@ -424,6 +440,7 @@ pub const Abi = struct {
     /// Whether an f64 is a field `off` bytes into the struct.
     fn isDouble(b: *front.Build, ty: Type, off: u32) bool {
         const zcu = b.cg.pt.zcu;
+        if (ty.containerLayout(zcu) == .@"bitpack") return false;
         for (0..ty.structFieldCount(zcu)) |i| {
             if (ty.structFieldIsComptime(i, zcu)) continue;
             const f = ty.fieldType(i, zcu);
@@ -578,7 +595,7 @@ const Job = struct {
         const halves: ir.Halves = if (abi.wide) .{} else try halvesOf(&b, abi);
         if (!abi.wide) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        try opt.optimize(&f, &s, .{ .bytes = 0, .off = front.passesOff(zcu.comp) });
         if (!abi.wide) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);
@@ -667,11 +684,12 @@ const Job = struct {
             .varargs = if (!zcu.typeToFunc(cx.fn_type).?.is_var_args) .no else if (abi.wide) .above else .home,
             .gp = if (!pic) .none else if (abi.wide) .kept else .lost,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, j.func.owner_nav, f.places, &sink, syms, texts, cc == .naked);
+        j.out.* = try finish(cx, j.func.owner_nav, &f, &sink, syms, texts, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -1004,11 +1022,11 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
-fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.Place, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, func: *const ir.Func, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     // As much as it can be: a branch around a long jump is the most.
     var most: usize = 0;
@@ -1078,20 +1096,15 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
                     .self => .{ .nav = self },
                 }, x.off + @as(i64, if (x.target == .self) r.at else 0));
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(mips.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -1101,7 +1114,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
@@ -1110,11 +1123,11 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer, debug_output: link.File.DebugInfoOutput) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "MIPS without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "MIPS without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "MIPS: the linker {t} is not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "MIPS: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "MIPS without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "MIPS: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.put(lf, pt, atom_index, w);

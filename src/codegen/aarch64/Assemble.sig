@@ -100,14 +100,14 @@ pub const SymbolBranch = struct {
 /// add -> abs-lo12).
 pub const SymbolRef = struct {
     pub const Part = enum { page, lo12 };
+    /// Of `add`: what the offset is added to.
+    from: ?aarch64.encoding.Register = null,
     /// Which half of the address this line materializes.
     part: Part,
     /// True when the source mnemonic was `adr` (full ±1MB PC-relative address)
     /// rather than `adrp` (page address). Only meaningful for `.part == .page`.
-    /// The external-relocation path treats both identically (page-hi21); the
-    /// caller uses this to emit a real `adr` when the target is a *local* label.
     is_adr: bool = false,
-    /// Destination register (and source for the `add` low-12 form).
+    /// Destination register.
     reg: aarch64.encoding.Register,
     /// The referenced symbol name (borrowed from the asm source buffer).
     name: []const u8,
@@ -687,10 +687,8 @@ pub fn nextLine(as: *Assemble) !Line {
     // left to the pattern assembler.
     if (eqlIgnoreCase(mnemonic, "adrp") or eqlIgnoreCase(mnemonic, "adr")) {
         const is_adr = eqlIgnoreCase(mnemonic, "adr");
-        var rbuf: [16]u8 = undefined;
-        const rtok = as.rawToken(&rbuf);
-        if (aarch64.encoding.Register.parse(rtok)) |reg| {
-            if (reg.format.general == .doubleword) {
+        if (as.registerToken()) |reg| {
+            if (reg.format == .general and reg.format.general == .doubleword) {
                 const sym_probe = as.source;
                 const sym_tok = as.rawSourceToken();
                 // `adr <reg>, <n>f`/`<n>b`: address of a GNU numeric local
@@ -722,12 +720,9 @@ pub fn nextLine(as: *Assemble) !Line {
     // symbol. Recognized only in the `:lo12:` form; ordinary immediate/register
     // adds fall through to the pattern assembler.
     if (eqlIgnoreCase(mnemonic, "add")) {
-        var dbuf: [16]u8 = undefined;
-        const dtok = as.rawToken(&dbuf);
-        var nbuf: [16]u8 = undefined;
-        const ntok = as.rawToken(&nbuf);
-        if (aarch64.encoding.Register.parse(dtok)) |dreg| {
-            if (dreg.format.general == .doubleword and aarch64.encoding.Register.parse(ntok) != null) {
+        if (as.registerToken()) |dreg| {
+            const nreg = as.registerToken();
+            if (dreg.format == .general and dreg.format.general == .doubleword and nreg != null and nreg.?.format == .general and nreg.?.format.general == .doubleword) {
                 while (true) switch (as.source[0]) {
                     ' ', '\t', '\r', ',' => as.source = as.source[1..],
                     else => break,
@@ -740,6 +735,7 @@ pub fn nextLine(as: *Assemble) !Line {
                     if (as.resolveSymbolName(sym_tok)) |name| return .{ .symbol_ref = .{
                         .part = .lo12,
                         .reg = dreg,
+                        .from = nreg,
                         .name = name,
                     } };
                 }
@@ -906,8 +902,9 @@ pub fn nextLine(as: *Assemble) !Line {
         shape = .b;
         kind = .bl;
     } else if (mnemonic.len >= 3 and (mnemonic[0] == 'b' or mnemonic[0] == 'B') and mnemonic[1] == '.') {
+        // Outside of the block below, whose variables are gone when `stringToEnum` reads.
+        var cbuf: [2]u8 = undefined;
         if (std.meta.stringToEnum(aarch64.encoding.ConditionCode, blk: {
-            var cbuf: [2]u8 = undefined;
             const suffix = mnemonic[2..];
             if (suffix.len != 2) break :blk "";
             cbuf[0] = std.ascii.toLower(suffix[0]);
@@ -1210,6 +1207,25 @@ fn toUpperEqlAssertUpper(lhs: []const u8, rhs: []const u8) bool {
 /// operand reference `%[name]`. Advances `as.source` past the token. Returns an
 /// empty slice at end-of-operand. Used for symbol operands whose name must
 /// outlive a transient token buffer (for relocation emission).
+/// The next operand if it is a register: by its name, or `%[name]` that stands for one.
+fn registerToken(as: *Assemble) ?aarch64.encoding.Register {
+    const start = as.source;
+    const token = as.rawSourceToken();
+    if (std.mem.startsWith(u8, token, "%[") and token[token.len - 1] == ']') {
+        const inside = token["%[".len .. token.len - 1];
+        const colon = std.mem.findScalar(u8, inside, ':') orelse inside.len;
+        if (as.operands.get(inside[0..colon])) |operand| if (operand == .register) {
+            if (colon == inside.len) return operand.register;
+            if (std.mem.eql(u8, inside[colon..], ":x")) return operand.register.alias.x();
+        };
+    } else {
+        var buf: [16]u8 = undefined;
+        as.source = start;
+        if (aarch64.encoding.Register.parse(as.rawToken(&buf))) |reg| return reg;
+    }
+    as.source = start;
+    return null;
+}
 fn rawSourceToken(as: *Assemble) []const u8 {
     while (true) switch (as.source[0]) {
         ' ', '\t', '\r', ',' => as.source = as.source[1..],
@@ -1678,9 +1694,12 @@ test "cmp cmn aliases" {
         ,
         .operands = .empty,
     };
-    var count: usize = 0;
-    while (try as.nextInstruction()) |_| : (count += 1) {}
-    try std.testing.expectEqual(@as(usize, 9), count);
+    // `nextLine` knows the aliases, not the patterns of `nextInstruction`.
+    for ([_]u32{
+        0x6b0a013f, 0xeb13001f, 0x7100053f, 0x7108013f, 0xf100a81f, 0x7140053f,
+        0x2b01001f, 0xab03005f, 0xb100409f,
+    }) |word| try std.testing.expectEqual(word, instWord((try as.nextLine()).instruction));
+    try std.testing.expectEqual(Line.end, try as.nextLine());
 }
 
 test "add sub cmp regression" {
@@ -4641,6 +4660,30 @@ test "nextLine parses local-label definitions" {
     try std.testing.expectFmt("wfe", "{f}", .{(try as.nextLine()).instruction});
     try std.testing.expectEqual(@as(u8, 2), (try as.nextLine()).label_def);
     try std.testing.expectEqual(Line.end, try as.nextLine());
+}
+
+test "nextLine recognizes symbols next to operands" {
+    var operands: std.StringHashMapUnmanaged(Operand) = .empty;
+    defer operands.deinit(std.testing.allocator);
+    try operands.put(std.testing.allocator, "ret", .{ .register = aarch64.encoding.Register.Alias.x(.r9) });
+    var as: Assemble = .{
+        .source =
+        \\ adrp %[ret], _DYNAMIC
+        \\ add %[ret], %[ret], #:lo12:_DYNAMIC
+        \\ adrp x3, symbol
+        \\ add %[ret:x], x3, :lo12:symbol
+        ,
+        .operands = operands,
+    };
+    const Want = struct { SymbolRef.Part, aarch64.encoding.Register.Alias, []const u8 };
+    for ([_]Want{ .{ .page, .r9, "_DYNAMIC" }, .{ .lo12, .r9, "_DYNAMIC" }, .{ .page, .r3, "symbol" }, .{ .lo12, .r9, "symbol" } }) |want| {
+        const ref = (try as.nextLine()).symbol_ref;
+        try std.testing.expectEqual(want[0], ref.part);
+        try std.testing.expectEqual(want[1], ref.reg.alias);
+        try std.testing.expectEqualStrings(want[2], ref.name);
+        if (want[0] == .lo12) try std.testing.expectEqual(if (want[2][0] == '_') want[1] else .r3, ref.from.?.alias);
+    }
+    try std.testing.expect((try as.nextLine()) == .end);
 }
 
 test "nextLine recognizes local-label branches (b/bl/b.cond)" {

@@ -1,10 +1,11 @@
-//! LoongArch, 64 bits, without LLVM, in every mode of optimization: the machine code of zpm's
+//! LoongArch, 64 bits and 32, in every mode of optimization: the machine code of zpm's
 //! optimizer (`sig_opt`) and where its addresses go. The translation to the optimizer's form is
 //! ../opt.sig; inline assembly is asm.sig.
 
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const Dwarf2 = link.File.Dwarf2;
 const codegen = @import("../../codegen.sig");
@@ -60,7 +61,7 @@ pub const Code = struct {
         lazy: link.File.LazySymbol,
         name: struct { at: u32, len: u32 },
     };
-    pub const Line = struct { at: u32, line: u32, column: u32 };
+    pub const Line = debug_lines.Line;
 
     pub fn deinit(c: *Code, gpa: std.mem.Allocator) void {
         gpa.free(c.bytes);
@@ -142,7 +143,12 @@ pub const Code = struct {
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
-    const float = hasFloat(target);
+    const abi: Abi = .of(target);
+    // Those of 32 bits may be all the processor computes with; the library does the others then.
+    // Where a float has the registers of a convention without floats, a processor of 32 bits
+    // needs two for an f64: such programs compute with the library.
+    const float = target.cpu.has(.loongarch, .f) and (abi.word == 8 or abi.float >= 4);
+    const double = hasDouble(target) and (abi.word == 8 or abi.float >= 8);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -152,24 +158,31 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // Counting ones takes a few more instructions than the others.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .clz = true, .ctz = true, .popcnt = true },
-        .arch = .{ .loongarch64 = .{ .hard = target.abi.float() != .soft } },
+        .can = .{ .strict = @import("../../cfront/cfront.sig").strict(&target.cpu), .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
+        .arch = .{ .loongarch64 = abi },
         .registers = &registers,
-        .va_list = .{ .kind = .pointer },
+        .va_list = .{ .kind = .pointer, .max_align = if (abi.word == 8) 16 else 8 },
         // As zpm wants it: the return address, which the epilogue reads again.
         .tail = ir.Loc.gp(as.ra),
         .trace = .{ .loc = ir.Loc.gp(s8) },
     };
 }
-fn hasFloat(target: *const std.Target) bool {
+fn hasDouble(target: *const std.Target) bool {
     return target.cpu.has(.loongarch, .f) and target.cpu.has(.loongarch, .d);
+}
+/// Bytes of the largest float that has a register as an argument.
+fn floatOf(target: *const std.Target) u8 {
+    return switch (target.abi.float()) {
+        .soft => 0,
+        .hard32 => 4,
+        .hard64 => 8,
+    };
 }
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.cpu.has(.loongarch, .f) and !target.cpu.has(.loongarch, .d)) return "processors with floats of 32 bits only";
-    if (target.abi.float() == .hard64 and !hasFloat(target)) return "the lp64d convention without floats";
-    if (target.abi.float() == .hard32) return "the lp64f convention";
+    if (target.abi.float() == .hard64 and !hasDouble(target)) return "a convention for floats of 64 bits without the feature d";
+    if (target.abi.float() == .hard32 and !target.cpu.has(.loongarch, .f)) return "a convention for floats without the feature f";
     return switch (mod.code_model) {
         .large, .extreme => "the extreme code model",
         else => null,
@@ -181,14 +194,14 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "LoongArch without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "LoongArch without LLVM: {s} not supported", .{x});
+    if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "LoongArch: the linker {t} is not supported", .{lf.tag});
+    if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "LoongArch: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     cx.func = &func;
     var out: Code = undefined;
     front.why = "too large";
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
-    return zcu.codegenFail(func.owner_nav, "LoongArch without LLVM: not supported: {s}", .{front.why});
+    return zcu.codegenFail(func.owner_nav, "LoongArch: not supported: {s}", .{front.why});
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -200,10 +213,27 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     return job.run(&cx);
 }
 
-/// The calling conventions lp64s and lp64d of the psABI. The compiler's own convention is the same.
+/// The calling conventions lp64s, lp64f, lp64d, ilp32s, ilp32f and ilp32d of the psABI. The compiler's
+/// own convention is the same.
 pub const Abi = struct {
-    /// Floats travel in registers of their own.
-    hard: bool,
+    /// Bytes of a general register.
+    word: u8,
+    /// Without the feature 32s: the smallest processor of 32 bits.
+    reduced: bool,
+    /// Floats of up to so many bytes travel in registers of their own.
+    float: u8,
+
+    fn of(target: *const std.Target) Abi {
+        const small = target.ptrBitWidth() == 32;
+        return .{
+            .word = if (small) 4 else 8,
+            .reduced = small and !target.cpu.has(.loongarch, .@"32s"),
+            .float = floatOf(target),
+        };
+    }
+    fn wordTy(x: Abi) Ty {
+        return if (x.word == 4) .i32 else .i64;
+    }
 
     const State = struct {
         gp: u8 = 0,
@@ -217,8 +247,8 @@ pub const Abi = struct {
         size: [2]u32 = undefined,
         float: [2]bool = undefined,
 
-        fn add(x: *Parts, off: u64, size: u64, float: bool) bool {
-            if (x.n == 2 or size > 8) return false;
+        fn add(x: *Parts, off: u64, size: u64, most: u8, float: bool) bool {
+            if (x.n == 2 or size > most) return false;
             x.off[x.n] = @intCast(off);
             x.size[x.n] = @intCast(size);
             x.float[x.n] = float;
@@ -233,7 +263,8 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (b.tySize(ret) > 16) {
+            var p: Parts = .{};
+            if (b.tySize(ret) > 2 * x.word and !x.inFloats(b, ret, &p)) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0) } };
                 s.gp = 1;
             } else {
@@ -247,7 +278,7 @@ pub const Abi = struct {
             if (ty.hasRuntimeBits(zcu)) o.* = try x.place(b, ty, &s, true, c);
         }
         if (info.is_var_args) out.va = .{
-            .stack = 64,
+            .stack = 8 * @as(u32, x.word),
             .named = s.stack,
             .gp = .{ .regs = &.{ 4, 5, 6, 7, 8, 9, 10, 11 }, .used = s.gp },
             .home = .prologue,
@@ -262,16 +293,9 @@ pub const Abi = struct {
     /// `named`: not a variable argument. `c`: another language's compiler has to agree.
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool, c: bool) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };
-        const zcu = b.cg.pt.zcu;
-        if (c and ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
         const size = b.tySize(ty);
-        if (size > 16) {
-            r.by_ref = true;
-            try words(s, &r.pieces, 8, 8, named);
-            return r;
-        }
         var p: Parts = .{};
-        if (x.hard and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
+        if (named and x.inFloats(b, ty, &p)) regs: {
             var floats: u8 = 0;
             for (p.float[0..p.n]) |f| floats += @intFromBool(f);
             const ints = @as(u8, @intCast(p.n)) - floats;
@@ -297,7 +321,7 @@ pub const Abi = struct {
                         try r.pieces.add(ir.Loc.sse(s.fp), off, if (n == 8) .f64 else .f32);
                         s.fp += 1;
                     } else {
-                        const t: Ty = if (same) .i64 else Ty.int(@intCast(n));
+                        const t: Ty = if (same) x.wordTy() else Ty.int(@intCast(n));
                         if (t == .void) return no("argument of an odd size");
                         try r.pieces.add(ir.Loc.gp(a0 + s.gp), off, t);
                         s.gp += 1;
@@ -306,24 +330,48 @@ pub const Abi = struct {
                 return r;
             }
         }
-        try words(s, &r.pieces, size, b.tyAlign(ty).toByteUnits().?, named);
+        if (size > 2 * x.word) {
+            r.by_ref = true;
+            try x.words(s, &r.pieces, x.word, x.word, false, named);
+            return r;
+        }
+        // A number of 64 bits stays one where both halves of it are next to each other.
+        const whole = x.word == 4 and size > 4 and if (b.flat(ty)) |fl| fl.n == 1 else false;
+        try x.words(s, &r.pieces, size, b.tyAlign(ty).toByteUnits().?, whole, named);
         return r;
     }
     /// General registers, then the stack.
-    fn words(s: *State, r: *front.Pieces, size: u64, al: u64, named: bool) Error!void {
-        // Only variable arguments of 16 bytes begin at an even register.
-        if (!named and al >= 16) s.gp = std.mem.alignForward(u8, s.gp, 2);
+    fn words(x: Abi, s: *State, r: *front.Pieces, size: u64, al: u64, whole: bool, named: bool) Error!void {
+        const two = al >= 2 * x.word;
+        // Only variable arguments of two words begin at an even register.
+        if (!named and two) s.gp = std.mem.alignForward(u8, s.gp, 2);
+        if (s.gp >= 8 and two) s.stack = std.mem.alignForward(u32, s.stack, 2 * x.word);
+        if (whole and s.gp + 2 <= 8) {
+            try r.add(ir.Loc.gp(a0 + s.gp), 0, .i64);
+            s.gp += 2;
+            return;
+        }
+        if (whole and s.gp >= 8) {
+            try r.add(ir.Loc.stack(s.stack), 0, .i64);
+            s.stack += 8;
+            return;
+        }
         var off: u64 = 0;
-        while (off < size) : (off += 8) {
+        while (off < size) : (off += x.word) {
             if (s.gp < 8) {
-                try r.add(ir.Loc.gp(a0 + s.gp), off, .i64);
+                try r.add(ir.Loc.gp(a0 + s.gp), off, x.wordTy());
                 s.gp += 1;
                 continue;
             }
-            if (off == 0 and al >= 16) s.stack = std.mem.alignForward(u32, s.stack, 16);
-            try r.add(ir.Loc.stack(s.stack), off, .i64);
-            s.stack += 8;
+            try r.add(ir.Loc.stack(s.stack), off, x.wordTy());
+            s.stack += x.word;
         }
+    }
+    /// Whether `ty` is one or two parts and a float among them: registers for floats may take it. With
+    /// 32 bits that may be more than two general ones hold: two f64.
+    fn inFloats(x: Abi, b: *front.Build, ty: Type, out: *Parts) bool {
+        if (x.float == 0 or b.tySize(ty) > 16 or !x.parts(b, ty, 0, out) or out.n == 0) return false;
+        return out.float[0] or (out.n == 2 and out.float[1]);
     }
     /// Whether `ty` has at most two parts.
     fn parts(x: Abi, b: *front.Build, ty: Type, off: u64, out: *Parts) bool {
@@ -332,14 +380,14 @@ pub const Abi = struct {
         const size = b.tySize(ty);
         switch (ty.zigTypeTag(zcu)) {
             .float => return switch (ty.floatBits(b.cg.target)) {
-                16, 32, 64 => out.add(off, size, true),
+                16, 32, 64 => out.add(off, size, x.float, true),
                 else => false,
             },
-            .bool, .int, .@"enum", .error_set => return out.add(off, size, false),
-            .pointer => return !ty.isSlice(zcu) and out.add(off, size, false),
+            .bool, .int, .@"enum", .error_set => return out.add(off, size, x.word, false),
+            .pointer => return !ty.isSlice(zcu) and out.add(off, size, x.word, false),
             .optional => return ty.optionalReprIsPayload(zcu) and x.parts(b, ty.optionalChild(zcu), off, out),
             .@"struct" => {
-                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, false);
+                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, x.word, false);
                 for (0..ty.structFieldCount(zcu)) |i| {
                     if (ty.structFieldIsComptime(i, zcu)) continue;
                     if (!x.parts(b, ty.fieldType(i, zcu), off + ty.structFieldOffset(i, zcu), out)) return false;
@@ -359,16 +407,18 @@ pub const Abi = struct {
     }
 
     pub fn clobbers(x: Abi) front.Clobbers {
-        // ra, a0-a7, t0-t8; fa0-fa7, ft0-ft15. Without a convention for them no float is kept.
-        return .{ .gp = 0x001f_fff2, .sse = if (x.hard) 0x00ff_ffff else 0xffff_ffff };
+        // ra, a0-a7, t0-t8; fa0-fa7, ft0-ft15. Of the others a convention for floats of 32 bits only
+        // keeps the lower half, and one without floats nothing.
+        return .{ .gp = 0x001f_fff2, .sse = if (x.float == 8) 0x00ff_ffff else 0xffff_ffff };
     }
 };
 
-pub fn library(locs: []u32) front.Library {
+pub fn library(target: *const std.Target, locs: []u32) front.Library {
     for (locs, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
-    return .{ .cc = .loongarch64_lp64, .first = a0, .second = a0 + 1, .stack = 0 };
+    return .{ .cc = if (target.ptrBitWidth() == 32) .loongarch32_ilp32 else .loongarch64_lp64, .first = a0, .second = a0 + 1, .stack = 0 };
 }
-/// Where a function that names enum values takes the value and gives back the slice.
+/// Where a function that names enum values takes the value, always of 64 bits, and gives back the
+/// slice.
 pub fn nameRegs(in: *[1]u32) [2]u32 {
     in[0] = ir.Loc.gp(a0);
     return .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
@@ -410,8 +460,16 @@ const Job = struct {
         var b = try front.start(cx, &s, &f, insts);
         try checkAssembly(b.syms[0..b.nsym]);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
+        const abi = cx.arch.loongarch64;
+        const halves: ir.Halves = if (abi.word == 4) try halvesOf(&b, abi, cx.can.double) else .{};
+        if (abi.word == 4) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
+        if (abi.word == 4) {
+            front.why = "a number of 64 bits on a processor of 32";
+            try opt.split64.run(&f, &s);
+            try opt.split64.simple(&f, &s);
+        }
 
         const syms = b.syms[0..b.nsym];
         const each_sym = try gpa.alloc(u16, syms.len);
@@ -425,15 +483,11 @@ const Job = struct {
             gpa.free(texts);
         }
         for (syms, each_sym, each_call, texts) |x, *n, *m, *t| {
-            n.* = if (x == .name) 12 else switch (reach(cx, x)) {
-                .relative => 8,
-                .table, .thread => 12,
-                .thread_table => 16,
-            };
-            m.* = 8;
+            n.* = (if (x == .name) Reach.table else reach(cx, x)).size(abi);
+            m.* = if (abi.word == 4) 4 else 8;
             switch (x) {
                 .breakpoint => m.* = 4,
-                .count => m.* = 20,
+                .count => m.* = Reach.size(.relative, abi) + 12,
                 .assembly => |a| {
                     t.* = try assemble(cx, a);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -471,7 +525,9 @@ const Job = struct {
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .andi });
         const cc = cx.fn_type.fnCallingConvention(zcu);
         try loong.generate(&f, &s, .{
-            .saved_sse = if (cx.arch.loongarch64.hard) 0xff00_0000 else 0,
+            .la32 = abi.word == 4,
+            .s = !abi.reduced,
+            .saved_sse = if (abi.float != 0) 0xff00_0000 else 0,
             .f = cpu.has(.loongarch, .f),
             .d = cpu.has(.loongarch, .d),
             .in_order = cpu.has(.loongarch, .ld_seq_sa),
@@ -483,11 +539,46 @@ const Job = struct {
         front.why = "a far jump";
         var vars = try debug_vars.collect(gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(gpa);
-        j.out.* = try finish(cx, f.places, &sink, syms, texts);
+        j.out.* = try finish(cx, &f, &sink, syms, texts);
         j.out.vars = vars;
         j.out.naked = cc == .naked;
     }
 };
+
+/// What the library does for a processor of 32 bits with numbers of 64. `double`: the function may
+/// compute with them, so the processor moves their halves.
+fn halvesOf(b: *front.Build, abi: Abi, double: bool) Error!ir.Halves {
+    const S = struct {
+        fn helper(x: *front.Build, name: []const u8, arg0: u32, back: bool) Error!ir.Halves.Helper {
+            var h: ir.Halves.Helper = .{ .sym = try x.number(.{ .name = name }) };
+            for (&h.args, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
+            h.args[0] = arg0;
+            if (back) h.ret = .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
+            return h;
+        }
+    };
+    const first = ir.Loc.gp(a0);
+    const float = ir.Loc.sse(0);
+    const c = abi.clobbers();
+    return .{
+        .pack = double,
+        .gp_clobber = c.gp,
+        .sse_clobber = c.sse,
+        .udiv = try S.helper(b, "__udivdi3", first, true),
+        .sdiv = try S.helper(b, "__divdi3", first, true),
+        .urem = try S.helper(b, "__umoddi3", first, true),
+        .srem = try S.helper(b, "__moddi3", first, true),
+        // `context` has no float that would be passed in general registers.
+        .from_f32 = if (abi.float >= 4) try S.helper(b, "__fixsfdi", float, true) else .{},
+        .from_f64 = if (abi.float >= 8) try S.helper(b, "__fixdfdi", float, true) else .{},
+        // In registers in the order of `ir.Halves`: named arguments need no even one.
+        .load = try S.helper(b, "__atomic_load_8", first, true),
+        .store = try S.helper(b, "__atomic_store_8", first, false),
+        .swap = try S.helper(b, "__atomic_exchange_8", first, true),
+        .fetchadd = try S.helper(b, "__atomic_fetch_add_8", first, true),
+        .cas = try S.helper(b, "__atomic_compare_exchange_8", first, false),
+    };
+}
 
 /// Operands in registers that have a purpose of their own.
 fn checkAssembly(syms: []const front.Sym) Error!void {
@@ -528,14 +619,21 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly) Error!text.Code {
                     else => return no("outputs of inline assembly"),
                 }, .b = g, .a = number(a.save_at), .imm = off };
                 nt += 1;
-            } else if (r.ty == .i32) {
+            } else if (r.ty == .i32 and cx.arch.loongarch64.word == 8) {
                 // The optimizer keeps these sign-extended; the text need not.
                 tail[nt] = .{ .op = .addi_w, .d = g, .a = g };
                 nt += 1;
             }
         }
     }
-    var c = text.assemble(gpa, x.source, operands[0..n]) catch |e| switch (e) {
+    // The second registers of integers of 64 bits.
+    for (a.places[n..]) |p| if (p == .reg) if (p.reg.save) |off| {
+        if (nt == tail.len) return no("outputs of inline assembly");
+        tail[nt] = .{ .op = .st_w, .b = number(p.reg.loc), .a = number(a.save_at), .imm = off };
+        nt += 1;
+    };
+    const abi = cx.arch.loongarch64;
+    var c = text.assemble(gpa, x.source, operands[0..n], .{ .la32 = abi.word == 4, .reduced = abi.reduced }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsupported => return no(text.why),
     };
@@ -553,7 +651,7 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly) Error!text.Code {
     return c;
 }
 
-/// How code finds the address of a symbol.
+/// How code finds the address of a symbol. A processor of 32 bits has the `.w` of each `.d`.
 const Reach = enum {
     /// pcalau12i, addi.d: not further than 2 GB.
     relative,
@@ -563,6 +661,18 @@ const Reach = enum {
     thread,
     /// pcalau12i, ld.d, add.d, addi.d: the distance is in the linker's table.
     thread_table,
+
+    /// Bytes of these instructions.
+    fn size(how: Reach, abi: Abi) u16 {
+        // See `Writer.page`.
+        const more: u16 = if (abi.reduced) 8 else 0;
+        return switch (how) {
+            .relative => 8 + more,
+            .table => 12 + more,
+            .thread => 12,
+            .thread_table => 16 + more,
+        };
+    }
 };
 fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
     const zcu = cx.pt.zcu;
@@ -578,6 +688,7 @@ fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
 
 const Writer = struct {
     gpa: std.mem.Allocator,
+    abi: Abi,
     bytes: []u8,
     relocs: std.ArrayList(Code.Reloc) = .empty,
     names: std.ArrayList(u8) = .empty,
@@ -586,7 +697,9 @@ const Writer = struct {
         o.relocs.deinit(o.gpa);
         o.names.deinit(o.gpa);
     }
-    fn put(o: *Writer, at: u32, m: M) Error!void {
+    fn put(o: *Writer, at: u32, m0: M) Error!void {
+        var m = m0;
+        if (o.abi.word == 4) m.op = as.narrow(m.op) orelse return no("an instruction for 64 bits");
         const w = as.encode(m) catch return no("offset from a symbol");
         std.mem.writeInt(u32, o.bytes[at..][0..4], w, .little);
     }
@@ -598,29 +711,45 @@ const Writer = struct {
         try o.names.appendSlice(o.gpa, x);
         return .{ .name = .{ .at = at, .len = @intCast(x.len) } };
     }
-    /// `last`: a jump, by way of t8.
+    /// `last`: a jump, with 64 bits by way of t8. With 32 one instruction reaches 128 MB, as far as a
+    /// program of such a processor goes.
     fn call(o: *Writer, at: u32, to: Code.Target, last: bool) Error!void {
+        if (o.abi.word == 4) {
+            try o.put(at, .{ .op = if (last) .b else .bl });
+            return o.reloc(at, .b26, to, 0);
+        }
         const by: u8 = if (last) t8 else as.ra;
         try o.put(at, .{ .op = .pcaddu18i, .d = by });
         try o.put(at + 4, .{ .op = .jirl, .d = if (last) as.zero else as.ra, .a = by });
         try o.reloc(at, .call, to, 0);
     }
+    /// d <- the page of `to`, or of its place in a table. Where the code goes on.
+    fn page(o: *Writer, at: u32, d: u8, kind: text.Kind, to: Code.Target, off: i64) Error!u32 {
+        try o.reloc(at, kind, to, off);
+        if (!o.abi.reduced) {
+            try o.put(at, .{ .op = .pcalau12i, .d = d });
+            return at + 4;
+        }
+        // The same in three steps: the lowest 12 bits of the sum are the instruction's own.
+        try o.put(at, .{ .op = .pcaddu12i, .d = d });
+        try o.put(at + 4, .{ .op = .srli_w, .d = d, .a = d, .imm = 12 });
+        try o.put(at + 8, .{ .op = .slli_w, .d = d, .a = d, .imm = 12 });
+        return at + 12;
+    }
     fn address(o: *Writer, at: u32, d: u8, how: Reach, to: Code.Target, off: i64) Error!void {
         switch (how) {
             .relative => {
-                try o.put(at, .{ .op = .pcalau12i, .d = d });
-                try o.put(at + 4, .{ .op = .addi_d, .d = d, .a = d });
-                try o.reloc(at, .pc_hi, to, off);
-                try o.reloc(at + 4, .pc_lo, to, off);
+                const low = try o.page(at, d, .pc_hi, to, off);
+                try o.put(low, .{ .op = .addi_d, .d = d, .a = d });
+                try o.reloc(low, .pc_lo, to, off);
             },
             .table, .thread_table => {
                 const thread = how == .thread_table;
-                try o.put(at, .{ .op = .pcalau12i, .d = d });
-                try o.put(at + 4, .{ .op = .ld_d, .d = d, .a = d });
-                try o.reloc(at, if (thread) .ie_hi else .got_hi, to, 0);
-                try o.reloc(at + 4, if (thread) .ie_lo else .got_lo, to, 0);
-                if (thread) try o.put(at + 8, .{ .op = .add_d, .d = d, .a = d, .b = as.tp });
-                try o.put(at + @as(u32, if (thread) 12 else 8), .{ .op = .addi_d, .d = d, .a = d, .imm = off });
+                const low = try o.page(at, d, if (thread) .ie_hi else .got_hi, to, 0);
+                try o.put(low, .{ .op = if (o.abi.word == 4) .ld_w else .ld_d, .d = d, .a = d });
+                try o.reloc(low, if (thread) .ie_lo else .got_lo, to, 0);
+                if (thread) try o.put(low + 4, .{ .op = .add_d, .d = d, .a = d, .b = as.tp });
+                try o.put(low + @as(u32, if (thread) 8 else 4), .{ .op = .addi_d, .d = d, .a = d, .imm = off });
             },
             .thread => {
                 try o.put(at, .{ .op = .lu12i_w, .d = d });
@@ -633,7 +762,7 @@ const Writer = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
     const gpa = cx.gpa;
     // As much as it can be.
     var most: usize = 0;
@@ -653,7 +782,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
     p.refs = refs;
     try p.finish();
 
-    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len] };
+    var o: Writer = .{ .gpa = gpa, .abi = cx.arch.loongarch64, .bytes = bytes[0..p.len] };
     defer o.deinit();
     var points: std.ArrayList(u32) = .empty;
     defer points.deinit(gpa);
@@ -665,7 +794,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
                 .uav => |x| .{ .uav = x },
                 .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
                 .name => |x| try o.name(x),
-                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
+                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("address of a library function"),
             };
             // A variable of C's library may be in another file.
             try o.address(r.at, r.m.d, if (sym == .name) .table else reach(cx, sym), to, r.m.imm);
@@ -696,27 +825,24 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
             },
             .count => {
                 // Its number is added when the function is written.
-                try o.address(r.at, t6, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                const counters: Code.Target = if (cx.pt.zcu.coverage.counters) |x| .{ .nav = x } else try o.name(coverage.counters_name);
+                try o.address(r.at, t6, .relative, counters, @intCast(points.items.len));
                 for (o.relocs.items[o.relocs.items.len - 2 ..]) |*x| x.count = true;
-                try o.put(r.at + 8, .{ .op = .ld_bu, .d = t7, .a = t6 });
-                try o.put(r.at + 12, .{ .op = .addi_d, .d = t7, .a = t7, .imm = 1 });
-                try o.put(r.at + 16, .{ .op = .st_b, .b = t7, .a = t6 });
-                try points.append(gpa, r.at + 20);
+                const next = r.at + Reach.size(.relative, o.abi);
+                try o.put(next, .{ .op = .ld_bu, .d = t7, .a = t6 });
+                try o.put(next + 4, .{ .op = .addi_d, .d = t7, .a = t7, .imm = 1 });
+                try o.put(next + 8, .{ .op = .st_b, .b = t7, .a = t6 });
+                try points.append(gpa, next + 12);
             },
-            .uav, .lazy, .tls, .cas16, .guard, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .guard, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 
-    var lines: std.ArrayList(Code.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const own = try gpa.dupe(u8, o.bytes);
     errdefer gpa.free(own);
     const relocs = try o.relocs.toOwnedSlice(gpa);
@@ -728,7 +854,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
     const frame = try gpa.alloc(Code.Frame, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .points = counted, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .points = counted, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes
@@ -736,11 +862,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
 pub fn generateLazy(lf: *link.File, pt: Zcu.PerThread, lazy_sym: link.File.LazySymbol, atom_index: link.File.AtomId, w: *std.Io.Writer) link.EmitError!void {
     const zcu = pt.zcu;
     const ty: Type = .fromInterned(lazy_sym.ty);
-    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "LoongArch without LLVM: the linker {t} is not supported", .{lf.tag});
-    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "LoongArch without LLVM: no code for {f}", .{ty.fmt(zcu)});
+    if (lf.cast(.elf2) == null) return zcu.codegenFailType(lazy_sym.ty, "LoongArch: the linker {t} is not supported", .{lf.tag});
+    if (ty.zigTypeTag(zcu) != .@"enum") return zcu.codegenFailType(lazy_sym.ty, "LoongArch: no code for {f}", .{ty.fmt(zcu)});
     var code = tagNames(pt, ty) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "LoongArch without LLVM: @tagName of {f}", .{ty.fmt(zcu)}),
+        error.NoSpace, error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "LoongArch: @tagName of {f}", .{ty.fmt(zcu)}),
     };
     defer code.deinit(zcu.gpa);
     try code.emit(lf, pt, atom_index, w);
@@ -755,7 +881,8 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
     const info = ty.intInfo(zcu);
     if (info.bits > 64) return error.Unsupported;
     const width: u32 = @intCast(8 * ty.abiSize(zcu));
-    // Three constants, an addition, a branch and a return for each, and the ends.
+    // Three constants, an addition, a branch and a return for each, and the ends. With 32 bits the
+    // second half takes one more branch, and every constant fewer instructions.
     const room = fields.len * (3 * as.li_max + 3) + 8;
     const list = try gpa.alloc(M, room);
     defer gpa.free(list);
@@ -769,8 +896,20 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
     const bytes = try gpa.alloc(u8, room * 8);
     defer gpa.free(bytes);
     var refs: [1]loong.Code.Ref = undefined;
-    var p: loong.Code = .{ .m = list, .at = at, .size = size, .labels = labels, .bytes = bytes, .refs = &refs };
-    var buf: [as.li_max]M = undefined;
+    const abi: Abi = .of(target);
+    const small = abi.word == 4;
+    var p: loong.Code = .{ .m = list, .at = at, .size = size, .labels = labels, .bytes = bytes, .refs = &refs, .sym_size = Reach.size(.relative, abi) };
+    const S = struct {
+        fn li(code: *loong.Code, d: u8, x: i64, narrow: bool) Error!void {
+            var buf: [as.li_max]M = undefined;
+            for (as.li(d, if (narrow) ir.signExtend(x, 32) else x, &buf)) |m0| {
+                var m = m0;
+                if (narrow) m.op = as.narrow(m.op) orelse return error.Unsupported;
+                try code.inst(m);
+            }
+        }
+    };
+    const addi: as.Op = if (small) .addi_w else .addi_d;
     if (fields.len != 0) try p.inst(.{ .op = .sym, .d = t0, .aux = 0 });
     var off: i64 = 0;
     for (0..fields.len) |k| {
@@ -780,26 +919,31 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
             else => return error.Unsupported,
         };
         const v = if (width >= 64) x else if (info.signedness == .signed) ir.signExtend(x, width) else ir.zeroExtend(x, width);
-        for (as.li(t1, v, &buf)) |m| try p.inst(m);
+        try S.li(&p, t1, v, small);
         try p.inst(.{ .op = .bne, .a = a0, .b = t1, .aux = @intCast(k) });
+        if (small and width > 32) {
+            // The upper half is in the other one.
+            try S.li(&p, t1, v >> 32, small);
+            try p.inst(.{ .op = .bne, .a = a0 + 1, .b = t1, .aux = @intCast(k) });
+        }
         if (as.fits12(off)) {
-            try p.inst(.{ .op = .addi_d, .d = a0, .a = t0, .imm = off });
+            try p.inst(.{ .op = addi, .d = a0, .a = t0, .imm = off });
         } else {
-            for (as.li(a0, off, &buf)) |m| try p.inst(m);
-            try p.inst(.{ .op = .add_d, .d = a0, .a = a0, .b = t0 });
+            try S.li(&p, a0, off, small);
+            try p.inst(.{ .op = if (small) .add_w else .add_d, .d = a0, .a = a0, .b = t0 });
         }
         const len = fields.get(ip)[k].length(ip);
-        for (as.li(a0 + 1, len, &buf)) |m| try p.inst(m);
+        try S.li(&p, a0 + 1, len, small);
         try p.inst(.{ .op = .jirl, .a = as.ra });
         try p.label(@intCast(k));
         // The names stand in a row, each with a zero behind it.
         off += len + 1;
     }
-    try p.inst(.{ .op = .addi_d, .d = a0 });
+    try p.inst(.{ .op = addi, .d = a0 });
     try p.inst(.{ .op = .jirl, .a = as.ra });
     try p.finish();
 
-    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len] };
+    var o: Writer = .{ .gpa = gpa, .abi = abi, .bytes = bytes[0..p.len] };
     defer o.deinit();
     for (refs[0..p.nr]) |r| try o.address(r.at, r.m.d, .relative, .{ .lazy = .{ .kind = .const_data, .ty = ty.toIntern() } }, 0);
     const own = try gpa.dupe(u8, o.bytes);

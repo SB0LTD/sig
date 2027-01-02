@@ -9,9 +9,10 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -83,7 +84,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -108,7 +109,7 @@ fn Text(comptime A: type) type {
                 if (t.l.dynamic) try t.push(if (A == Riscv)
                     .{ .op = .addi, .d = machine.base(t.m.arch).?, .a = A.sp }
                 else
-                    .{ .op = .addi_d, .d = machine.base(t.m.arch).?, .a = A.sp });
+                    .{ .op = if (t.m.arch == .loongarch32) .addi_w else .addi_d, .d = machine.base(t.m.arch).?, .a = A.sp });
             }
             t.ended = false;
             try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .block = b } });
@@ -215,11 +216,14 @@ fn Text(comptime A: type) type {
                 const m = &list[k];
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m.op);
-                if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else try t.p("\t.word 0x{x:0>8}\n", .{A.as.encode(m.*) catch return error.Unsupported});
+                if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else {
+                    const w = A.as.encode(m.*) catch return error.Unsupported;
+                    // Data with the highest byte first is no instruction.
+                    if (t.l.f.big) try t.p("\t.insn 4, 0x{x:0>8}\n", .{w}) else try t.p("\t.word 0x{x:0>8}\n", .{w});
+                }
             }
             if (open) try t.p("\t{s}\n", .{if (A == Riscv) "unimp" else "break 0"});
         }
@@ -288,7 +292,7 @@ fn Text(comptime A: type) type {
                     } else try t.p("\tla.got $r{d}, {s}\n", .{ m.d, s.text });
                     if (m.imm == 0) return;
                     if (m.imm < -2048 or m.imm > 2047) return error.Unsupported;
-                    return if (riscv) t.p("\taddi x{d}, x{d}, {d}\n", .{ m.d, m.d, m.imm }) else t.p("\taddi.d $r{d}, $r{d}, {d}\n", .{ m.d, m.d, m.imm });
+                    return if (riscv) t.p("\taddi x{d}, x{d}, {d}\n", .{ m.d, m.d, m.imm }) else t.p("\taddi.{s} $r{d}, $r{d}, {d}\n", .{ if (t.m.arch == .loongarch32) "w" else "d", m.d, m.d, m.imm });
                 },
             };
             if (s.kind == .blob) {
@@ -298,6 +302,7 @@ fn Text(comptime A: type) type {
             // The linker puts a stub in between for a function of a shared library.
             const call = m.op == .call;
             if (riscv) return t.p("\t{s} {s}@plt\n", .{ if (call) "call" else "tail", s.text });
+            if (t.m.arch == .loongarch32) return t.p("\t{s} {s}\n", .{ if (call) "bl" else "b", s.text });
             if (call) try t.p("\tcall36 {s}\n", .{s.text}) else try t.p("\ttail36 $t0, {s}\n", .{s.text});
         }
     };
@@ -318,50 +323,80 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
     };
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
-    if (l.m.arch == .loongarch64) {
-        try opt.loongarch64.select(l.f, s);
-        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on });
-    }
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
+    try soft.run(l);
+    if (m.arch.isLoong()) {
+        const la32 = m.arch == .loongarch32;
+        if (la32) {
+            try opt.split64.run(f, s);
+            try opt.split64.simple(f, s);
+        }
+        var conf: opt.loongarch64.Config = .{ .la32 = la32, .s = m.loong.s, .in_order = m.in_order, .frame = soft.keepsFrame(l), .varargs = l.va.on, .probe = m.o.probe };
+        conf.f = m.loong.f and !m.o.soft;
+        conf.d = m.loong.d and conf.f and !m.o.soft_double;
+        // Nobody has asked for them back.
+        if (m.abi == .lp64 or m.abi == .ilp32) conf.saved_sse = 0;
+        try opt.loongarch64.select(f, s, conf);
+        return body(Loong, l, s, conf);
+    }
     const rv32 = m.arch == .riscv32;
     if (rv32) {
         try opt.split64.run(f, s);
         try opt.split64.simple(f, s);
     }
     const cpu = m.riscv;
-    // `supports` has seen to it that there is one with multiplications.
-    if (!cpu.m) return error.Unsupported;
-    try body(Riscv, l, s, .{
+    if (!cpu.m) try opt.riscv64.calls(f, &try libraryOf(m));
+    var conf: opt.riscv64.Config = .{
         .rv32 = rv32,
+        .m = cpu.m,
         .a = cpu.a,
-        .f = cpu.f,
-        .d = cpu.d,
+        .f = cpu.f and !m.o.soft,
+        .d = cpu.d and !m.o.soft and !m.o.soft_double,
         .zba = cpu.zba,
         .zbb = cpu.zbb,
         .zbs = cpu.zbs,
         .c = false,
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .varargs = l.va.on,
-    });
+        .probe = m.o.probe,
+    };
+    // Nobody has asked for them back.
+    if (m.abi == .lp64 or m.abi == .ilp32) conf.saved_sse = 0;
+    try body(Riscv, l, s, conf);
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
+/// The functions that multiply and divide where the processor does not.
+fn libraryOf(m: *Module) Error!opt.riscv64.Lib {
+    const c = machine.clobbers(m.arch, m.abi);
+    var x: opt.riscv64.Lib = .{ .gp_clobber = c.gp, .sse_clobber = c.sse };
+    x.mul = .{ try m.library("__mulsi3"), try m.library("__muldi3") };
+    x.udiv = .{ try m.library("__udivsi3"), try m.library("__udivdi3") };
+    x.sdiv = .{ try m.library("__divsi3"), try m.library("__divdi3") };
+    x.urem = .{ try m.library("__umodsi3"), try m.library("__umoddi3") };
+    x.srem = .{ try m.library("__modsi3"), try m.library("__moddi3") };
+    x.twice = if (m.arch == .riscv32) x.mul[1] else try m.library("__multi3");
+    return x;
+}
+
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf0: A.cpu.Config) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);
+    var conf = conf0;
     const own = comptime machine.base(if (A == Riscv) .riscv64 else .loongarch64).?;
     if (A == Riscv) try opt.riscv64.select(f, s, conf);
     const T = A.cpu.Target;
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic(T, own)).run(f, s, conf) else try opt.regalloc.For(T).run(f, s, conf);
     r.used_gp |= l.touched_gp & saved.gp;
-    r.used_sse |= l.touched_sse & saved.sse;
+    r.used_sse |= l.touched_sse & saved.sse & conf.saved_sse;
     if (l.dynamic) {
         // An `asm` that wants the register, or arguments beyond an instruction's reach.
         if ((l.touched_gp >> own) & 1 != 0 or f.out_args > 2000) return error.Unsupported;
         r.used_gp |= @as(u32, 1) << own;
     }
+    conf.frame = conf.frame or try soft.usesStack(l, &r, saved.gp, saved.sse);
     const x: Around = try .begin(l);
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number };

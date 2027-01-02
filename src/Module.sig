@@ -10,6 +10,7 @@ const target_util = @import("target.sig");
 const Builtin = @import("Builtin.sig");
 const Compilation = @import("Compilation.sig");
 const File = @import("Zcu.sig").File;
+const Branches = @import("cfront/branches.sig").Branches;
 
 /// The root directory of the module. Only files inside this directory can be imported.
 root: Compilation.Path,
@@ -26,7 +27,6 @@ fully_qualified_name: []const u8,
 deps: Deps = .empty,
 
 resolved_target: ResolvedTarget,
-llvm_cpu_features: ?[:0]const u8,
 optimize_mode: std.lang.Optimize,
 code_model: std.lang.CodeModel,
 single_threaded: bool,
@@ -45,6 +45,8 @@ unwind_tables: std.lang.UnwindTables,
 cc_argv: []const []const u8,
 no_builtin: bool,
 patchable_function_entry: u16,
+/// The option that says how branches are protected (see cfront/branches.sig), or nothing.
+protect_branches: []const u8,
 
 pub const Deps = std.array_hash_map.String(*Module);
 
@@ -87,6 +89,7 @@ pub const CreateOptions = struct {
         allow_deprecated: ?bool = null,
         no_builtin: ?bool = null,
         patchable_function_entry: u16 = 0,
+        protect_branches: ?[]const u8 = null,
     };
 };
 
@@ -133,7 +136,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         break :b options.global.root_strip;
     };
 
-    const zig_backend = std.sig.compilerBackend(target, options.global.use_llvm);
+    const zig_backend = std.sig.compilerBackend(target);
 
     const valgrind = b: {
         if (!target_util.hasValgrindSupport(target, zig_backend)) {
@@ -246,18 +249,15 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     };
 
     const stack_protector: u32 = sp: {
-        const use_zig_backend = options.global.have_zcu or
-            (options.global.any_c_source_files and options.global.c_frontend == .aro);
-        if (use_zig_backend and !target_util.supportsStackProtector(target, zig_backend)) {
+        // The front end of C and C++ has it for every processor.
+        if (options.global.have_zcu and !target_util.supportsStackProtector(target, zig_backend)) {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }
             break :sp 0;
         }
 
-        if (options.global.any_c_source_files and options.global.c_frontend == .clang and
-            !target_util.clangSupportsStackProtector(target))
-        {
+        if (options.global.any_c_source_files and !target_util.clangSupportsStackProtector(target)) {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }
@@ -329,91 +329,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         break :b 0;
     };
 
-    const llvm_cpu_features: ?[:0]const u8 = b: {
-        if (!options.global.use_llvm) break :b null;
-        if (options.inherited.resolved_target == null) break :b options.parent.?.llvm_cpu_features;
-
-        // Append disabled features after enabled ones, so that their effects aren't overwritten.
-        var buf: std.ArrayList(u8) = .empty;
-        var disabled_features: std.ArrayList(u8) = .empty;
-        for (target.cpu.arch.allFeaturesList()) |feature| {
-            if (feature.llvm_name) |llvm_name| {
-                if (target.cpu.features.isEnabled(feature.index)) {
-                    try buf.ensureUnusedCapacity(arena, 2 + llvm_name.len);
-                    buf.appendAssumeCapacity('+');
-                    buf.appendSliceAssumeCapacity(llvm_name);
-                    buf.appendAssumeCapacity(',');
-                } else {
-                    try disabled_features.ensureUnusedCapacity(arena, 2 + llvm_name.len);
-                    disabled_features.appendAssumeCapacity('-');
-                    disabled_features.appendSliceAssumeCapacity(llvm_name);
-                    disabled_features.appendAssumeCapacity(',');
-                }
-            }
-        }
-        try buf.appendSlice(arena, disabled_features.items);
-
-        if (target.cpu.arch.isArm()) {
-            try buf.append(arena, if (target.cpu.arch.isThumb()) '+' else '-');
-            try buf.appendSlice(arena, "thumb-mode,");
-        }
-
-        if (target.cpu.arch == .hexagon) {
-            try buf.appendSlice(arena, "-small-data,"); // Unsupported by LLD.
-        }
-
-        if (target.cpu.arch.isMips()) {
-            try buf.append(arena, if (options.global.pic) '-' else '+');
-            try buf.appendSlice(arena, "noabicalls,");
-
-            try buf.append(arena, if (target.cpu.arch.isMipsN8()) '+' else '-');
-            try buf.appendSlice(arena, "nan2008,");
-
-            try buf.appendSlice(arena, switch (target.abi.float()) {
-                .soft => "",
-                .hard32 => if (target.cpu.arch.isMips32())
-                    "-fpxx,+single-float,+nooddspreg,"
-                else
-                    "-fpxx,+single-float,-nooddspreg,",
-                .hard64 => if (target.cpu.arch.isMipsF64())
-                    "-fpxx,+fp64,-nooddspreg,"
-                else if (target.cpu.arch.isMipsF32())
-                    "-fpxx,-fp64,+nooddspreg,"
-                else
-                    "+fpxx,+nooddspreg,",
-            });
-
-            if (!target.cpu.arch.isMipsF64()) try buf.appendSlice(arena, "-msa,");
-        }
-
-        if (target.cpu.arch.isPowerpc32()) {
-            // https://github.com/llvm/llvm-project/issues/235393
-            try buf.appendSlice(arena, "-crbits,");
-        }
-
-        if (target.cpu.arch == .s390x) {
-            try buf.append(arena, if (omit_frame_pointer) '-' else '+');
-            try buf.appendSlice(arena, "backchain,");
-        }
-
-        if (target.cpu.arch == .x86c16) {
-            try buf.appendSlice(arena, "+16bit-mode,-32bit-mode,");
-        }
-
-        if (target.cpu.arch.isXtensa()) {
-            // LLVM does not currently support specifying windowed vs call0 ABI any other way than
-            // disabling all windowed instructions altogether. That's kind of silly because a
-            // windowed core can do call0 just fine.
-            try buf.append(arena, if (target.abi == .call0) '-' else '+');
-            try buf.appendSlice(arena, "windowed,");
-        }
-
-        if (buf.items.len == 0) break :b "";
-        assert(buf.items[buf.items.len - 1] == ',');
-        buf.items[buf.items.len - 1] = 0;
-        break :b buf.items[0 .. buf.items.len - 1 :0];
-    };
-
     const mod = try arena.create(Module);
     mod.* = .{
         .root = options.paths.root,
@@ -426,7 +341,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
             .is_explicit_musl_version = resolved_target.is_explicit_musl_version,
             .is_explicit_dynamic_linker = resolved_target.is_explicit_dynamic_linker,
         },
-        .llvm_cpu_features = llvm_cpu_features,
         .optimize_mode = optimize_mode,
         .single_threaded = single_threaded,
         .error_tracing = error_tracing,
@@ -445,8 +359,49 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         .cc_argv = options.cc_argv,
         .no_builtin = no_builtin,
         .patchable_function_entry = patchable_function_entry,
+        .protect_branches = options.inherited.protect_branches orelse if (options.parent) |p| p.protect_branches else "",
     };
     return mod;
+}
+
+/// Whether `arg` is an option for `protect_branches`.
+pub fn protectsBranches(arg: []const u8) bool {
+    for ([_][]const u8{ "-fcf-protection=", "-mbranch-protection=" }) |x| if (std.mem.startsWith(u8, arg, x)) return true;
+    return std.mem.eql(u8, arg, "-fcf-protection") or std.mem.eql(u8, arg, "-fno-cf-protection");
+}
+
+/// What the code generators have to do for `protect_branches`. An option that is not for this target
+/// asks for nothing: `whyNoBranches` has refused it.
+pub fn branches(mod: *const Module) Branches {
+    var b: Branches = .{};
+    if (mod.protect_branches.len == 0) return b;
+    _ = b.read(&mod.resolved_target.result, mod.protect_branches) catch return .{};
+    return b;
+}
+
+/// The same option for a library that is built for this program: a program is protected only if all
+/// of it is. The libraries are Sig code too, which has it only in ELF files.
+pub fn branchesOfLibraries(mod: *const Module) []const u8 {
+    return if (mod.resolved_target.result.ofmt == .elf) mod.protect_branches else "";
+}
+
+/// Why the branches of this module cannot be protected as wanted; null: they can.
+pub fn whyNoBranches(mod: *const Module, global: Compilation.Config) ?[]const u8 {
+    if (mod.protect_branches.len == 0) return null;
+    const target = &mod.resolved_target.result;
+    var b: Branches = .{};
+    _ = b.read(target, mod.protect_branches) catch |err| return switch (err) {
+        error.Value => "the option has no such value",
+        error.Processor => "the selected processor has nothing like it",
+        error.Format => "return addresses are signed only in ELF files",
+    };
+    if (!global.have_zcu or (!b.landing and b.sign == .none)) return null;
+    // The unwind tables of Windows describe prologues that begin without these instructions.
+    if (target.ofmt != .elf) return "Sig code has it only in ELF files";
+    return switch (std.sig.compilerBackend(target)) {
+        .stage2_x86_64, .stage2_x86, .stage2_aarch64 => null,
+        else => "the selected backend does not do it",
+    };
 }
 
 /// All fields correspond to `CreateOptions`.
@@ -484,6 +439,7 @@ pub fn createLimited(gpa: Allocator, options: LimitedOptions) Allocator.Error!*M
         .cc_argv = undefined,
         .no_builtin = undefined,
         .patchable_function_entry = undefined,
+        .protect_branches = undefined,
     };
     return mod;
 }
@@ -504,7 +460,6 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: *const std.sig.Direc
             .is_explicit_musl_version = false,
             .is_explicit_dynamic_linker = false,
         },
-        .llvm_cpu_features = null,
         .optimize_mode = opts.optimize_mode,
         .single_threaded = opts.single_threaded,
         .error_tracing = opts.error_tracing,
@@ -524,6 +479,7 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: *const std.sig.Direc
         .sanitize_c = .off,
         .no_builtin = false,
         .patchable_function_entry = 0,
+        .protect_branches = "",
     };
     return new;
 }
@@ -533,7 +489,7 @@ pub fn getBuiltinOptions(m: Module, global: Compilation.Config) Builtin {
     assert(global.have_zcu);
     return .{
         .target = m.resolved_target.result,
-        .sig_backend = std.sig.compilerBackend(&m.resolved_target.result, global.use_llvm),
+        .sig_backend = std.sig.compilerBackend(&m.resolved_target.result),
         .output_mode = global.output_mode,
         .link_mode = global.link_mode,
         .unwind_tables = m.unwind_tables,
@@ -546,6 +502,8 @@ pub fn getBuiltinOptions(m: Module, global: Compilation.Config) Builtin {
         .valgrind = m.valgrind,
         .sanitize_thread = m.sanitize_thread,
         .fuzz = m.fuzz,
+        .coverage_counters = global.any_fuzz and !global.is_test,
+        .coverage_guards = global.san_cov_trace_pc_guard,
         .pic = global.pic,
         .pie = global.pie,
         .strip = m.strip,

@@ -71,16 +71,6 @@ pub const BUILD_OPTIONS_BUF_SIZE = 8192;
 pub const VERSION_BUF_SIZE = 128;
 pub const GIT_OUTPUT_BUF_SIZE = 256;
 
-// LLVM integration capacity constants
-pub const MAX_CPP_SOURCES = 8;
-pub const MAX_INCLUDE_DIRS = 16;
-pub const MAX_LLVM_LIBS = 256;
-pub const MAX_SYSTEM_LIBS = 32;
-pub const MAX_COMPILER_FLAGS = 32;
-pub const MAX_PREPROCESSOR_DEFS = 16;
-pub const LLVM_OUTPUT_BUF_SIZE = 8192;
-pub const MAX_LIB_SEARCH_DIRS = 8;
-
 // Object steps (addObjectStep) and the object files compile and test steps link
 // (linkObject). Their CPU model and level strings live in the step path pool.
 pub const MAX_OBJECT_STEPS = 256;
@@ -165,7 +155,7 @@ pub const Step_Entry = struct {
     name_len: usize = 0,
     desc: [DESC_BUF_SIZE]u8 = undefined,
     desc_len: usize = 0,
-    /// The source file or directory a compile, test, C++ or install step works
+    /// The source file or directory a compile, test or install step works
     /// on (in Step_Registry.paths; read it with Step_Registry.pathOf). Empty for
     /// plain steps.
     path: Path_Ref = .{},
@@ -184,7 +174,7 @@ pub const Step_Entry = struct {
     max_rss_mib: u32 = 0,
     /// The step runs the compiler on its source path as a child process, so
     /// it gets a default peak-memory estimate when none is declared or
-    /// measured. Set by registerPath; install and inline C++ steps clear it.
+    /// measured. Set by registerPath; install steps clear it.
     runs_compiler: bool = false,
     /// The optimize mode of a compile or object step, when it has its own;
     /// null = the build's (Build_Context.stepOptimize).
@@ -195,6 +185,8 @@ pub const Step_Entry = struct {
     /// The main thread's stack of a compile step's executable, in bytes; 0 =
     /// the compiler's default.
     stack_size: u64 = 0,
+    /// Compile_Options.own_backend of a compile step.
+    own_backend: bool = false,
 };
 
 pub const Step_Registry = struct {
@@ -234,6 +226,7 @@ pub const Step_Registry = struct {
         entry.optimize = null;
         entry.target = .{};
         entry.stack_size = 0;
+        entry.own_backend = false;
         self.count += 1;
 
         return @intCast(idx);
@@ -264,9 +257,7 @@ pub const Step_Registry = struct {
 
         var entry = &self.entries[step_idx];
 
-        // Idempotent: a duplicate edge (e.g. `sig` depending on `config`
-        // both from the explicit addDependency in build.sig and again from
-        // addLlvmLinkStep under -Denable-llvm) must not be stored twice.
+        // Idempotent: a duplicate edge must not be stored twice.
         // Kahn's algorithm in findReady/findCyclePath counts an edge once per
         // adjacency slot but decrements in-degree only once per completed
         // dependency (the inner loop breaks after the first match), so a
@@ -1313,6 +1304,10 @@ pub const Compile_Options = struct {
     /// needs more than the compiler's default (16 MiB). Other threads get the
     /// size they are started with. 0: the default.
     stack_size: u64 = 0,
+    /// Generate code and link with Sig's own backends and linkers, also where
+    /// the compiler that runs the build would use LLVM and LLD by itself (Sig
+    /// 0.7.1 and older in the release modes).
+    own_backend: bool = false,
     /// Module imports: each entry is a name→path pair to pass as -Mname=path flags.
     imports: []const Import_Entry,
     /// Not used: every step runs the compiler that runs the build.
@@ -1601,7 +1596,7 @@ test "cpu models are checked against the target architecture" {
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("x86_64", "apple_m1"));
     try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("riscv64", "x86_64_v2"));
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86_64_v9"));
-    // The LLVM spelling parses as model "x86" minus features "64" and "v3".
+    // The spelling of C compilers parses as model "x86" minus features "64" and "v3".
     try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86-64-v3"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("x86_64", "x86_64_v3+sve2"));
     try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("aarch64", "apple_m1+avx2"));
@@ -1869,6 +1864,14 @@ test "compile step: its own stack size is passed on, and without one the default
     try ctx.buildCompileCommand(deep, "sig", "c", "out", &Object_Test.cmd);
     try std.testing.expectEqualStrings("62914560", Object_Test.cmd.getArg(try Object_Test.expectArg("--stack") + 1));
 
+    // The compiler's own backends, asked for by the step.
+    const own = try ctx.addCompileStep(.{ .source_path = "own.sig", .output_name = "own", .cache_dir = "", .own_backend = true, .imports = &.{}, .compiler_path = "" });
+    try std.testing.expect(Object_Test.argIndex("-fno-llvm") == null);
+    Object_Test.cmd = .{};
+    try ctx.buildCompileCommand(own, "sig", "c", "out", &Object_Test.cmd);
+    _ = try Object_Test.expectArg("-fno-llvm");
+    _ = try Object_Test.expectArg("-fno-lld");
+
     // A size does not stay behind in the registry's reused entries.
     ctx.steps.count = 0;
     ctx.steps.paths.len = 0;
@@ -2052,7 +2055,7 @@ fn logLevel(value: ?[]const u8) []const u8 {
 /// Takes build context for option values and a resolved version string.
 /// Uses a stack buffer — zero allocators.
 ///
-/// The generated file contains all 22 `pub const` declarations required by
+/// The generated file contains all `pub const` declarations required by
 /// `src/main.sig`, including inline enum definitions for `@"src.dev.Env"`,
 /// `@"build.IoMode"`, and `@"build.ValueInterpretMode"`.
 pub fn generateBuildOptions(
@@ -2066,13 +2069,7 @@ pub fn generateBuildOptions(
     const output_path = try sig_fs.joinPath(&path_buf, &[_][]const u8{ cache_dir, "build_options.sig" });
 
     // 2. Read option flags with defaults
-    const have_llvm = build_ctx.options.getValue("enable-llvm") != null or
-        build_ctx.options.getValue("static-llvm") != null;
     const skip_non_native = optBool(&build_ctx.options, "skip-non-native", false);
-    const llvm_has_m68k = if (have_llvm) optBool(&build_ctx.options, "llvm-has-m68k", false) else false;
-    const llvm_has_csky = if (have_llvm) optBool(&build_ctx.options, "llvm-has-csky", false) else false;
-    const llvm_has_arc = if (have_llvm) optBool(&build_ctx.options, "llvm-has-arc", false) else false;
-    const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
     // -Dlog=<err|warn|info|debug>: the lowest severity that is compiled in. A bare -Dlog means debug.
@@ -2116,19 +2113,15 @@ pub fn generateBuildOptions(
     // 4. Get sig_version from Build_Context
     const sig_version_str = build_ctx.sig_version[0..build_ctx.sig_version_len];
 
-    // The packages of zpm that the compiler is built with: build.sig passes them all or none.
-    const have_zpm = boolStr(build_ctx.options.getValue("zpm") != null);
+    // The packages of zpm are part of every compiler but the bootstrap snapshot (build_wasm.sig),
+    // whose compile command does not name them.
+    const have_zpm = boolStr(!sig_mem.eql(u8, build_ctx.options.getValue("without-zpm") orelse "false", "true"));
 
     // 5. Format all declarations into the stack buffer
     var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
     const content = sig_fmt.bufPrint(&buf,
         \\pub const mem_leak_frames: u32 = {d};
         \\pub const skip_non_native: bool = {s};
-        \\pub const have_llvm: bool = {s};
-        \\pub const llvm_has_m68k: bool = {s};
-        \\pub const llvm_has_csky: bool = {s};
-        \\pub const llvm_has_arc: bool = {s};
-        \\pub const llvm_has_xtensa: bool = {s};
         \\pub const debug_gpa: bool = {s};
         \\pub const version: [:0]const u8 = "{s}";
         \\pub const sig_version: [:0]const u8 = "{s}";
@@ -2181,11 +2174,6 @@ pub fn generateBuildOptions(
     , .{
         mem_leak_frames,
         boolStr(skip_non_native),
-        boolStr(have_llvm),
-        boolStr(llvm_has_m68k),
-        boolStr(llvm_has_csky),
-        boolStr(llvm_has_arc),
-        boolStr(llvm_has_xtensa),
         boolStr(debug_gpa),
         version,
         sig_version_str,
@@ -3610,7 +3598,7 @@ test "build.sig declares step peaks and the project default" {
     try std.testing.expect(S.ctx.steps.entries[compiled].runs_compiler);
 }
 
-test "install and inline C++ steps get no default estimate; test steps do" {
+test "install steps get no default estimate; test steps do" {
     // The step functions spawn processes through libc on Linux, so naming them
     // (addTestStep and the like) links only with libc there: `sig test -lc`.
     if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest;
@@ -3623,10 +3611,8 @@ test "install and inline C++ steps get no default estimate; test steps do" {
     S.ctx.modules.paths.len = 0;
     const unit = try S.ctx.addTestStep(.{ .name = "unit", .source_path = "unit.sig", .imports = &.{} });
     const install = try S.ctx.addInstallStep(.{ .source_dir = "lib", .dest_dir = "lib" });
-    const cpp = try S.ctx.addCppCompileStep(.{ .source_path = "src/wrapper.cpp", .output_name = "wrapper", .include_dirs = &.{}, .extra_flags = &.{}, .extra_defs = &.{} });
     try std.testing.expect(S.ctx.steps.entries[unit].runs_compiler);
     try std.testing.expect(!S.ctx.steps.entries[install].runs_compiler);
-    try std.testing.expect(!S.ctx.steps.entries[cpp].runs_compiler);
 }
 
 // ── Build_Context option types ───────────────────────────────────────────────
@@ -3643,879 +3629,6 @@ pub const Install_Options = struct {
     source_dir: []const u8,
     dest_dir: []const u8,
 };
-
-// ── LLVM integration types ───────────────────────────────────────────────────
-
-pub const Cpp_Compiler_Kind = enum { clangpp, gpp, cl_exe };
-pub const Link_Mode = enum { static_mode, shared };
-pub const System_Libcxx = enum { libcpp, libstdcpp, none };
-
-/// Stores all LLVM discovery results. Lives as a field on Build_Context.
-/// Populated by the discovery step, read by compile/link steps.
-pub const Llvm_Config = struct {
-    // C++ compiler
-    cpp_compiler: [PATH_BUF_SIZE]u8 = undefined,
-    cpp_compiler_len: usize = 0,
-    cpp_compiler_kind: Cpp_Compiler_Kind = .clangpp,
-
-    // LLVM paths
-    llvm_include_dir: [PATH_BUF_SIZE]u8 = undefined,
-    llvm_include_dir_len: usize = 0,
-    llvm_lib_dir: [PATH_BUF_SIZE]u8 = undefined,
-    llvm_lib_dir_len: usize = 0,
-
-    // Clang include dir (may differ from LLVM)
-    clang_include_dir: [PATH_BUF_SIZE]u8 = undefined,
-    clang_include_dir_len: usize = 0,
-
-    // LLD include dir
-    lld_include_dir: [PATH_BUF_SIZE]u8 = undefined,
-    lld_include_dir_len: usize = 0,
-
-    // Library lists (names or absolute paths)
-    llvm_libs: [MAX_LLVM_LIBS][NAME_BUF_SIZE]u8 = undefined,
-    llvm_lib_lens: [MAX_LLVM_LIBS]usize = @as([MAX_LLVM_LIBS]usize, @splat(0)),
-    llvm_lib_count: usize = 0,
-
-    clang_libs: [MAX_LLVM_LIBS][NAME_BUF_SIZE]u8 = undefined,
-    clang_lib_lens: [MAX_LLVM_LIBS]usize = @as([MAX_LLVM_LIBS]usize, @splat(0)),
-    clang_lib_count: usize = 0,
-
-    lld_libs: [MAX_LLVM_LIBS][NAME_BUF_SIZE]u8 = undefined,
-    lld_lib_lens: [MAX_LLVM_LIBS]usize = @as([MAX_LLVM_LIBS]usize, @splat(0)),
-    lld_lib_count: usize = 0,
-
-    system_libs: [MAX_SYSTEM_LIBS][NAME_BUF_SIZE]u8 = undefined,
-    system_lib_lens: [MAX_SYSTEM_LIBS]usize = @as([MAX_SYSTEM_LIBS]usize, @splat(0)),
-    system_lib_count: usize = 0,
-
-    // Flags
-    static_llvm: bool = false,
-    link_mode: Link_Mode = .static_mode,
-    system_libcxx: System_Libcxx = .libstdcpp,
-
-    // Discovery state
-    discovered: bool = false,
-};
-
-/// Options for a single C++ file compilation step.
-pub const Cpp_Compile_Options = struct {
-    source_path: []const u8,
-    output_name: []const u8,
-    include_dirs: []const []const u8,
-    extra_flags: []const []const u8,
-    extra_defs: []const []const u8,
-};
-
-/// Options for the static library archiving step.
-pub const Archive_Options = struct {
-    object_handles: []const Step_Handle,
-    output_name: []const u8,
-};
-
-/// Options for the LLVM-augmented link step.
-pub const Llvm_Link_Options = struct {
-    sigcpp_handle: Step_Handle,
-    config_handle: Step_Handle,
-    lib_dirs: []const []const u8,
-    llvm_libs: []const []const u8,
-    clang_libs: []const []const u8,
-    lld_libs: []const []const u8,
-    system_libs: []const []const u8,
-};
-
-// ── C++ Compiler Discovery Step ──────────────────────────────────────────────
-
-/// Try running a candidate C++ compiler with a version-check argument.
-/// Returns true if the process exits with code 0, false otherwise.
-/// For cl.exe, uses "/help"; for all others, uses "--version".
-fn tryCppCandidate(
-    candidate: []const u8,
-    version_arg: []const u8,
-    io: sig_io.Io,
-) bool {
-    var cmd = Command_Buffer{};
-    cmd.appendArg(candidate) catch return false;
-    cmd.appendArg(version_arg) catch return false;
-
-    var child = sig_process.spawn(io, &cmd, .{
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return false;
-    defer child.kill(io);
-
-    const term = child.wait(io) catch return false;
-    const exit_code: u8 = switch (term) {
-        .exited => |code| code,
-        else => return false,
-    };
-    return exit_code == 0;
-}
-
-/// Discover a working C++ compiler for LLVM compilation.
-///
-/// Search order:
-///   1. If -Dcpp-compiler=<path> is set, use that directly (verify with --version).
-///   2. Check $CXX environment variable (verify with --version).
-///   3. On Windows: probe PATH for clang++, g++, cl.exe.
-///   4. On macOS: probe PATH for clang++, g++, c++, then /opt/homebrew/bin variants.
-///   5. On Linux: probe PATH for clang++, g++, c++.
-///
-/// Stores the resolved compiler path and kind in ctx.build_ctx.llvm_config.
-/// Returns SigError on failure (no working compiler found).
-pub fn discoverCppCompiler(ctx: *Step_Context) SigError!void {
-    const build_ctx = ctx.build_ctx;
-    const io = ctx.io;
-
-    // ── Sub-task 3.6: Handle -Dcpp-compiler override ────────────────────
-    if (build_ctx.options.getValue("cpp-compiler")) |override_path| {
-        if (override_path.len > 0) {
-            // Determine compiler kind from the override path name.
-            const kind = inferCompilerKind(override_path);
-            const version_arg: []const u8 = if (kind == .cl_exe) "/help" else "--version";
-
-            // Sub-task 3.5: Verify candidate with version check.
-            if (!tryCppCandidate(override_path, version_arg, io)) {
-                printMsg(io, "llvm: -Dcpp-compiler={s} failed version check ({s})", .{ override_path, version_arg });
-                return error.BufferTooSmall;
-            }
-
-            // Store the override compiler.
-            if (override_path.len > PATH_BUF_SIZE) return error.BufferTooSmall;
-            @memcpy(build_ctx.llvm_config.cpp_compiler[0..override_path.len], override_path);
-            build_ctx.llvm_config.cpp_compiler_len = override_path.len;
-            build_ctx.llvm_config.cpp_compiler_kind = kind;
-            printMsg(io, "llvm: using -Dcpp-compiler override: {s}", .{override_path});
-            return;
-        }
-    }
-
-    // ── Check $CXX environment variable (R11) ──────────────────────────
-    {
-        var cxx_buf: [PATH_BUF_SIZE]u8 = undefined;
-        if (sig_process.getenv("CXX", &cxx_buf) catch null) |cxx_path| {
-            if (cxx_path.len > 0) {
-                const kind = inferCompilerKind(cxx_path);
-                const version_arg: []const u8 = if (kind == .cl_exe) "/help" else "--version";
-
-                if (tryCppCandidate(cxx_path, version_arg, io)) {
-                    return storeCompiler(build_ctx, cxx_path, kind, io);
-                }
-                printMsg(io, "llvm: $CXX={s} failed version check, continuing probe", .{cxx_path});
-            }
-        }
-    }
-
-    // ── Platform-specific candidate lists ────────────────────────────────
-
-    // Track which candidates we tried for error reporting (sub-task 3.7).
-    var tried_buf: [PATH_BUF_SIZE]u8 = undefined;
-    var tried_len: usize = 0;
-
-    // Sub-task 3.4: Windows — probe PATH for cl.exe, clang++, g++.
-    if (builtin.os.tag == .windows) {
-        // Windows PATH candidates: clang++, g++, cl.exe
-        const win_candidates = [_]CppCandidate{
-            .{ .name = "clang++", .kind = .clangpp, .version_arg = "--version" },
-            .{ .name = "g++", .kind = .gpp, .version_arg = "--version" },
-            .{ .name = "cl.exe", .kind = .cl_exe, .version_arg = "/help" },
-        };
-        for (win_candidates) |cand| {
-            appendTried(&tried_buf, &tried_len, cand.name);
-            if (tryCppCandidate(cand.name, cand.version_arg, io)) {
-                return storeCompiler(build_ctx, cand.name, cand.kind, io);
-            }
-        }
-    } else {
-        // Sub-task 3.2: Linux/macOS — probe PATH for clang++, g++, c++.
-        const unix_candidates = [_]CppCandidate{
-            .{ .name = "clang++", .kind = .clangpp, .version_arg = "--version" },
-            .{ .name = "g++", .kind = .gpp, .version_arg = "--version" },
-            .{ .name = "c++", .kind = .clangpp, .version_arg = "--version" },
-        };
-        for (unix_candidates) |cand| {
-            appendTried(&tried_buf, &tried_len, cand.name);
-            if (tryCppCandidate(cand.name, cand.version_arg, io)) {
-                return storeCompiler(build_ctx, cand.name, cand.kind, io);
-            }
-        }
-
-        // Sub-task 3.3: macOS — additionally probe /opt/homebrew/bin.
-        if (builtin.os.tag == .macos) {
-            const brew_candidates = [_]CppCandidate{
-                .{ .name = "/opt/homebrew/bin/clang++", .kind = .clangpp, .version_arg = "--version" },
-                .{ .name = "/opt/homebrew/bin/g++", .kind = .gpp, .version_arg = "--version" },
-                .{ .name = "/opt/homebrew/bin/c++", .kind = .clangpp, .version_arg = "--version" },
-            };
-            for (brew_candidates) |cand| {
-                appendTried(&tried_buf, &tried_len, cand.name);
-                if (tryCppCandidate(cand.name, cand.version_arg, io)) {
-                    return storeCompiler(build_ctx, cand.name, cand.kind, io);
-                }
-            }
-        }
-    }
-
-    // Sub-task 3.7: Error reporting — no working compiler found.
-    printMsg(io, "llvm: no working C++ compiler found. Tried: {s}", .{tried_buf[0..tried_len]});
-    return error.BufferTooSmall;
-}
-
-/// A candidate C++ compiler entry for probing.
-const CppCandidate = struct {
-    name: []const u8,
-    kind: Cpp_Compiler_Kind,
-    version_arg: []const u8,
-};
-
-/// Infer the compiler kind from a path or executable name.
-fn inferCompilerKind(path: []const u8) Cpp_Compiler_Kind {
-    // Check the basename for known compiler names.
-    // Find the last path separator to isolate the filename.
-    var basename_start: usize = 0;
-    for (path, 0..) |c, i| {
-        if (c == '/' or c == '\\') basename_start = i + 1;
-    }
-    const basename = path[basename_start..];
-
-    if (basename.len >= 6 and sig_mem.eql(u8, basename[0..6], "cl.exe")) return .cl_exe;
-    if (basename.len >= 2 and sig_mem.eql(u8, basename[0..2], "cl") and
-        (basename.len == 2 or basename[2] == '.' or basename[2] == ' ')) return .cl_exe;
-    if (sig_mem.indexOf(u8, basename, "g++") != null) return .gpp;
-    // Default to clangpp for clang++, c++, or anything else.
-    return .clangpp;
-}
-
-/// Store a discovered compiler in the Llvm_Config.
-fn storeCompiler(
-    build_ctx: *Build_Context,
-    name: []const u8,
-    kind: Cpp_Compiler_Kind,
-    io: sig_io.Io,
-) SigError!void {
-    if (name.len > PATH_BUF_SIZE) return error.BufferTooSmall;
-    @memcpy(build_ctx.llvm_config.cpp_compiler[0..name.len], name);
-    build_ctx.llvm_config.cpp_compiler_len = name.len;
-    build_ctx.llvm_config.cpp_compiler_kind = kind;
-    const kind_str: []const u8 = switch (kind) {
-        .clangpp => "clang++",
-        .gpp => "g++",
-        .cl_exe => "cl.exe",
-    };
-    printMsg(io, "llvm: found C++ compiler: {s} (kind: {s})", .{ name, kind_str });
-}
-
-/// Append a candidate name to the "tried" buffer for error reporting.
-fn appendTried(buf: *[PATH_BUF_SIZE]u8, len: *usize, name: []const u8) void {
-    if (len.* > 0 and len.* + 2 <= PATH_BUF_SIZE) {
-        buf[len.*] = ',';
-        buf[len.* + 1] = ' ';
-        len.* += 2;
-    }
-    const copy_len = @min(name.len, PATH_BUF_SIZE - len.*);
-    if (copy_len > 0) {
-        @memcpy(buf[len.*..][0..copy_len], name[0..copy_len]);
-        len.* += copy_len;
-    }
-}
-
-// ── LLVM Library Discovery Step ──────────────────────────────────────────────
-
-/// Static list of Clang libraries for static linking (order matters for link deps).
-const clang_static_libs = [_][]const u8{
-    "clangFrontendTool",
-    "clangCodeGen",
-    "clangFrontend",
-    "clangDriver",
-    "clangSerialization",
-    "clangSema",
-    "clangStaticAnalyzerFrontend",
-    "clangStaticAnalyzerCheckers",
-    "clangStaticAnalyzerCore",
-    "clangAnalysis",
-    "clangASTMatchers",
-    "clangAST",
-    "clangParse",
-    "clangAPINotes",
-    "clangBasic",
-    "clangEdit",
-    "clangLex",
-    "clangRewriteFrontend",
-    "clangRewrite",
-    "clangCrossTU",
-    "clangIndex",
-    "clangToolingCore",
-    "clangExtractAPI",
-    "clangSupport",
-    "clangInstallAPI",
-};
-
-/// Static list of LLD libraries for static linking.
-const lld_static_libs = [_][]const u8{
-    "lldMinGW",
-    "lldELF",
-    "lldCOFF",
-    "lldWasm",
-    "lldMachO",
-    "lldCommon",
-};
-
-/// llvm-config candidate names to probe on PATH, in priority order.
-const llvm_config_candidates = [_][]const u8{
-    "llvm-config-23",
-    "llvm-config-23.0",
-    "llvm-config230",
-    "llvm-config23",
-    "llvm-config",
-};
-
-/// Run an llvm-config command with stdout piped and capture the output.
-/// Returns the trimmed stdout content, or null on failure.
-/// Uses LLVM_OUTPUT_BUF_SIZE for the capture buffer.
-fn runLlvmConfigCommand(cmd: *const Command_Buffer, stdout_buf: *[LLVM_OUTPUT_BUF_SIZE]u8, io: sig_io.Io) ?[]const u8 {
-    var child = sig_process.spawn(io, cmd, .{
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch return null;
-    defer child.kill(io);
-
-    // Read stdout from the child.
-    var stdout_len: usize = 0;
-    if (child.stdout) |stdout_handle| {
-        const stdout_file: sig_io.File = .{ .handle = stdout_handle };
-        var reader = stdout_file.reader(io, &.{});
-        while (stdout_len < LLVM_OUTPUT_BUF_SIZE) {
-            const remaining = LLVM_OUTPUT_BUF_SIZE - stdout_len;
-            const n = reader.interface.readSliceShort(stdout_buf[stdout_len..][0..remaining]) catch break;
-            if (n == 0) break;
-            stdout_len += n;
-        }
-    }
-
-    // Wait for exit and check success.
-    const term = child.wait(io) catch return null;
-    const exit_code: u8 = switch (term) {
-        .exited => |code| code,
-        else => return null,
-    };
-    if (exit_code != 0) return null;
-
-    if (stdout_len == 0) return null;
-
-    // Trim trailing whitespace/newlines.
-    const output = stdout_buf[0..stdout_len];
-    const trimmed = sig_mem.trimEnd(u8, output, &[_]u8{ '\n', '\r', ' ', '\t' });
-    if (trimmed.len == 0) return null;
-
-    return trimmed;
-}
-
-/// Validate that an llvm-config --version output is in the 23.x range.
-/// Accepts versions >= 23.0.0 and < 24.0.0.
-/// Returns true if valid, false otherwise.
-fn validateLlvmVersion(version_str: []const u8) bool {
-    // Expected format: "23.x.y" or "23.x.y-suffix"
-    // We need the major version to be exactly 23.
-    const dot_pos = sig_mem.indexOfScalar(u8, version_str, '.') orelse return false;
-    if (dot_pos == 0) return false;
-    const major_str = version_str[0..dot_pos];
-    const major = sig_fmt.parseInt(u32, major_str, 10) catch return false;
-    return major == 23;
-}
-
-/// Try a single llvm-config candidate: run --version, validate 23.x.
-/// Returns true if this candidate is valid.
-fn tryLlvmConfigCandidate(candidate: []const u8, io: sig_io.Io) bool {
-    var cmd = Command_Buffer{};
-    cmd.appendArg(candidate) catch return false;
-    cmd.appendArg("--version") catch return false;
-
-    var stdout_buf: [LLVM_OUTPUT_BUF_SIZE]u8 = undefined;
-    const version_output = runLlvmConfigCommand(&cmd, &stdout_buf, io) orelse return false;
-
-    return validateLlvmVersion(version_output);
-}
-
-/// Parse a space/newline-separated output string into a library name array.
-/// Strips leading "-l" prefixes from library names.
-/// Returns the number of entries parsed.
-fn parseLibList(
-    output: []const u8,
-    names: *[MAX_LLVM_LIBS][NAME_BUF_SIZE]u8,
-    lens: *[MAX_LLVM_LIBS]usize,
-) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < output.len and count < MAX_LLVM_LIBS) {
-        // Skip whitespace.
-        while (i < output.len and (output[i] == ' ' or output[i] == '\t' or output[i] == '\n' or output[i] == '\r')) {
-            i += 1;
-        }
-        if (i >= output.len) break;
-
-        // Find end of token.
-        const start = i;
-        while (i < output.len and output[i] != ' ' and output[i] != '\t' and output[i] != '\n' and output[i] != '\r') {
-            i += 1;
-        }
-        var token = output[start..i];
-
-        // Strip leading "-l" prefix if present.
-        if (token.len > 2 and token[0] == '-' and token[1] == 'l') {
-            token = token[2..];
-        }
-
-        if (token.len == 0) continue;
-        if (token.len > NAME_BUF_SIZE) continue; // Skip oversized names.
-
-        @memcpy(names[count][0..token.len], token);
-        lens[count] = token.len;
-        count += 1;
-    }
-    return count;
-}
-
-/// Parse a space/newline-separated output string into the system_libs array.
-/// Strips leading "-l" prefixes from library names.
-/// Returns the number of entries parsed.
-fn parseSystemLibList(
-    output: []const u8,
-    names: *[MAX_SYSTEM_LIBS][NAME_BUF_SIZE]u8,
-    lens: *[MAX_SYSTEM_LIBS]usize,
-) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < output.len and count < MAX_SYSTEM_LIBS) {
-        // Skip whitespace.
-        while (i < output.len and (output[i] == ' ' or output[i] == '\t' or output[i] == '\n' or output[i] == '\r')) {
-            i += 1;
-        }
-        if (i >= output.len) break;
-
-        // Find end of token.
-        const start = i;
-        while (i < output.len and output[i] != ' ' and output[i] != '\t' and output[i] != '\n' and output[i] != '\r') {
-            i += 1;
-        }
-        var token = output[start..i];
-
-        // Strip leading "-l" prefix if present.
-        if (token.len > 2 and token[0] == '-' and token[1] == 'l') {
-            token = token[2..];
-        }
-
-        if (token.len == 0) continue;
-        if (token.len > NAME_BUF_SIZE) continue;
-
-        @memcpy(names[count][0..token.len], token);
-        lens[count] = token.len;
-        count += 1;
-    }
-    return count;
-}
-
-/// Check if a file exists by attempting to open and immediately close it.
-fn fileExists(io: sig_io.Io, file_path: []const u8) bool {
-    const cwd: sig_io.Dir = .cwd();
-    var file = cwd.openFile(io, file_path, .{}) catch return false;
-    file.close(io);
-    return true;
-}
-
-/// Store a library name list into an Llvm_Config library array.
-fn storeLibList(
-    dest_names: *[MAX_LLVM_LIBS][NAME_BUF_SIZE]u8,
-    dest_lens: *[MAX_LLVM_LIBS]usize,
-    dest_count: *usize,
-    src_list: []const []const u8,
-) void {
-    var count: usize = 0;
-    for (src_list) |lib_name| {
-        if (count >= MAX_LLVM_LIBS) break;
-        if (lib_name.len > NAME_BUF_SIZE) continue;
-        @memcpy(dest_names[count][0..lib_name.len], lib_name);
-        dest_lens[count] = lib_name.len;
-        count += 1;
-    }
-    dest_count.* = count;
-}
-
-/// Discover LLVM 23.x libraries on the host system.
-///
-/// Priority order (R11, R17):
-///   1. `--search-prefix` flag (stored as option "search-prefix")
-///   2. `-Dllvm-prefix=<path>` option
-///   3. `$LLVM_PREFIX` environment variable
-///   4. `llvm-config` probe on PATH (validates 23.x via --version)
-///   5. Platform-specific fallback prefixes (Linux /usr/lib/llvm-23, macOS Homebrew)
-///
-/// When a prefix is found (strategies 1-3, 5), verifies LLVM headers exist at
-/// `<prefix>/include/llvm/IR/IRBuilder.h` and sets include/lib dirs.
-///
-/// When llvm-config is found (strategy 4), queries --includedir, --libdir,
-/// --libs, --system-libs.
-///
-/// Also discovers Clang and LLD libraries (shared or static).
-///
-/// Stores all results in ctx.build_ctx.llvm_config.
-/// Returns SigError on failure (no valid LLVM installation found).
-pub fn discoverLlvm(ctx: *Step_Context) SigError!void {
-    const build_ctx = ctx.build_ctx;
-    const io = ctx.io;
-
-    // Read options.
-    const static_llvm = build_ctx.options.getValue("static-llvm") != null and
-        sig_mem.eql(u8, build_ctx.options.getValue("static-llvm").?, "true");
-    const search_prefix_opt = build_ctx.options.getValue("search-prefix");
-    const llvm_prefix_opt = build_ctx.options.getValue("llvm-prefix");
-
-    build_ctx.llvm_config.static_llvm = static_llvm;
-    if (static_llvm) {
-        build_ctx.llvm_config.link_mode = .static_mode;
-    }
-
-    // Track what we tried for error reporting.
-    var tried_buf: [PATH_BUF_SIZE]u8 = undefined;
-    var tried_len: usize = 0;
-
-    // ── Strategy 1: --search-prefix flag (highest priority) ──────────────
-    if (search_prefix_opt) |prefix| {
-        if (prefix.len > 0 and prefix.len <= PATH_BUF_SIZE) {
-            appendTried(&tried_buf, &tried_len, prefix);
-            if (discoverViaPrefix(build_ctx, prefix, io)) {
-                discoverClangLibs(build_ctx, io);
-                discoverLldLibs(build_ctx, io);
-
-                build_ctx.llvm_config.discovered = true;
-                printMsg(io, "llvm: discovery complete (via --search-prefix: {s})", .{prefix});
-                return;
-            }
-        }
-    }
-
-    // ── Strategy 2: -Dllvm-prefix option ─────────────────────────────────
-    if (llvm_prefix_opt) |prefix| {
-        if (prefix.len > 0 and prefix.len <= PATH_BUF_SIZE) {
-            appendTried(&tried_buf, &tried_len, prefix);
-            if (discoverViaPrefix(build_ctx, prefix, io)) {
-                discoverClangLibs(build_ctx, io);
-                discoverLldLibs(build_ctx, io);
-
-                build_ctx.llvm_config.discovered = true;
-                printMsg(io, "llvm: discovery complete (via -Dllvm-prefix: {s})", .{prefix});
-                return;
-            }
-        }
-    }
-
-    // ── Strategy 3: $LLVM_PREFIX environment variable ────────────────────
-    {
-        var env_buf: [PATH_BUF_SIZE]u8 = undefined;
-        if (sig_process.getenv("LLVM_PREFIX", &env_buf) catch null) |env_prefix| {
-            if (env_prefix.len > 0) {
-                appendTried(&tried_buf, &tried_len, env_prefix);
-                if (discoverViaPrefix(build_ctx, env_prefix, io)) {
-                    discoverClangLibs(build_ctx, io);
-                    discoverLldLibs(build_ctx, io);
-
-                    build_ctx.llvm_config.discovered = true;
-                    printMsg(io, "llvm: discovery complete (via $LLVM_PREFIX: {s})", .{env_prefix});
-                    return;
-                }
-                printMsg(io, "llvm: $LLVM_PREFIX={s} does not contain valid LLVM 23.x, continuing", .{env_prefix});
-            }
-        }
-    }
-
-    // ── Strategy 4: llvm-config probe on PATH ────────────────────────────
-    for (llvm_config_candidates) |candidate| {
-        appendTried(&tried_buf, &tried_len, candidate);
-
-        if (tryLlvmConfigCandidate(candidate, io)) {
-            // Found a valid llvm-config. Query it for paths and libraries.
-            printMsg(io, "llvm: found llvm-config: {s}", .{candidate});
-
-            if (discoverViaLlvmConfig(build_ctx, candidate, static_llvm, io)) {
-                // Also discover Clang and LLD libraries.
-                discoverClangLibs(build_ctx, io);
-                discoverLldLibs(build_ctx, io);
-
-                build_ctx.llvm_config.discovered = true;
-                printMsg(io, "llvm: discovery complete (via llvm-config)", .{});
-                return;
-            }
-        }
-    }
-
-    // ── Strategy 5: platform-specific fallback prefixes ──────────────────
-    // Linux: try /usr/lib/llvm-23 as fallback prefix.
-    if (builtin.os.tag == .linux) {
-        const linux_prefix = "/usr/lib/llvm-23";
-        appendTried(&tried_buf, &tried_len, linux_prefix);
-
-        if (discoverViaPrefix(build_ctx, linux_prefix, io)) {
-            discoverClangLibs(build_ctx, io);
-            discoverLldLibs(build_ctx, io);
-
-            build_ctx.llvm_config.discovered = true;
-            printMsg(io, "llvm: discovery complete (via Linux prefix)", .{});
-            return;
-        }
-    }
-
-    // macOS: try /opt/homebrew/opt/llvm@23 as fallback prefix.
-    if (builtin.os.tag == .macos) {
-        const brew_prefix = "/opt/homebrew/opt/llvm@23";
-        appendTried(&tried_buf, &tried_len, brew_prefix);
-
-        if (discoverViaPrefix(build_ctx, brew_prefix, io)) {
-            discoverClangLibs(build_ctx, io);
-            discoverLldLibs(build_ctx, io);
-
-            build_ctx.llvm_config.discovered = true;
-            printMsg(io, "llvm: discovery complete (via Homebrew prefix)", .{});
-            return;
-        }
-    }
-
-    // ── Error reporting ──────────────────────────────────────────────────
-    printMsg(io, "llvm: no valid LLVM 23.x installation found. Searched: {s}", .{tried_buf[0..tried_len]});
-    printMsg(io, "llvm: install LLVM 23.x or pass --search-prefix <path> / -Dllvm-prefix=<path> / set $LLVM_PREFIX", .{});
-    return error.BufferTooSmall;
-}
-
-/// Query llvm-config for include dir, lib dir, libs, and system-libs.
-/// Stores results in build_ctx.llvm_config.
-/// Returns true on success, false on failure.
-fn discoverViaLlvmConfig(
-    build_ctx: *Build_Context,
-    llvm_config_exe: []const u8,
-    static_llvm: bool,
-    io: sig_io.Io,
-) bool {
-    var stdout_buf: [LLVM_OUTPUT_BUF_SIZE]u8 = undefined;
-
-    // ── --includedir ─────────────────────────────────────────────────────
-    {
-        var cmd = Command_Buffer{};
-        cmd.appendArg(llvm_config_exe) catch return false;
-        if (static_llvm) cmd.appendArg("--link-static") catch return false;
-        cmd.appendArg("--includedir") catch return false;
-
-        const output = runLlvmConfigCommand(&cmd, &stdout_buf, io) orelse {
-            printMsg(io, "llvm: llvm-config --includedir failed", .{});
-            return false;
-        };
-        if (output.len > PATH_BUF_SIZE) return false;
-        @memcpy(build_ctx.llvm_config.llvm_include_dir[0..output.len], output);
-        build_ctx.llvm_config.llvm_include_dir_len = output.len;
-
-        // Clang and LLD include dirs default to the same as LLVM.
-        @memcpy(build_ctx.llvm_config.clang_include_dir[0..output.len], output);
-        build_ctx.llvm_config.clang_include_dir_len = output.len;
-        @memcpy(build_ctx.llvm_config.lld_include_dir[0..output.len], output);
-        build_ctx.llvm_config.lld_include_dir_len = output.len;
-    }
-
-    // ── --libdir ─────────────────────────────────────────────────────────
-    {
-        var cmd = Command_Buffer{};
-        cmd.appendArg(llvm_config_exe) catch return false;
-        if (static_llvm) cmd.appendArg("--link-static") catch return false;
-        cmd.appendArg("--libdir") catch return false;
-
-        const output = runLlvmConfigCommand(&cmd, &stdout_buf, io) orelse {
-            printMsg(io, "llvm: llvm-config --libdir failed", .{});
-            return false;
-        };
-        if (output.len > PATH_BUF_SIZE) return false;
-        @memcpy(build_ctx.llvm_config.llvm_lib_dir[0..output.len], output);
-        build_ctx.llvm_config.llvm_lib_dir_len = output.len;
-    }
-
-    // ── --libs ───────────────────────────────────────────────────────────
-    {
-        var cmd = Command_Buffer{};
-        cmd.appendArg(llvm_config_exe) catch return false;
-        if (static_llvm) cmd.appendArg("--link-static") catch return false;
-        cmd.appendArg("--libs") catch return false;
-
-        const output = runLlvmConfigCommand(&cmd, &stdout_buf, io) orelse {
-            printMsg(io, "llvm: llvm-config --libs failed", .{});
-            return false;
-        };
-        build_ctx.llvm_config.llvm_lib_count = parseLibList(
-            output,
-            &build_ctx.llvm_config.llvm_libs,
-            &build_ctx.llvm_config.llvm_lib_lens,
-        );
-        printMsg(io, "llvm: found {d} LLVM libraries", .{build_ctx.llvm_config.llvm_lib_count});
-    }
-
-    // ── --system-libs ────────────────────────────────────────────────────
-    {
-        var cmd = Command_Buffer{};
-        cmd.appendArg(llvm_config_exe) catch return false;
-        if (static_llvm) cmd.appendArg("--link-static") catch return false;
-        cmd.appendArg("--system-libs") catch return false;
-
-        // system-libs may return empty output on some platforms — that's OK.
-        if (runLlvmConfigCommand(&cmd, &stdout_buf, io)) |output| {
-            build_ctx.llvm_config.system_lib_count = parseSystemLibList(
-                output,
-                &build_ctx.llvm_config.system_libs,
-                &build_ctx.llvm_config.system_lib_lens,
-            );
-            printMsg(io, "llvm: found {d} system libraries", .{build_ctx.llvm_config.system_lib_count});
-        }
-    }
-
-    return true;
-}
-
-/// Discover LLVM via a prefix directory.
-/// Checks for <prefix>/include/llvm/IR/IRBuilder.h and <prefix>/lib/.
-/// Returns true on success, false on failure.
-fn discoverViaPrefix(
-    build_ctx: *Build_Context,
-    prefix: []const u8,
-    io: sig_io.Io,
-) bool {
-    // Check for LLVM headers: <prefix>/include/llvm/IR/IRBuilder.h
-    var header_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-    const header_segs = [_][]const u8{ prefix, "include", "llvm", "IR", "IRBuilder.h" };
-    const header_path = sig_fs.joinPath(&header_path_buf, &header_segs) catch return false;
-
-    if (!fileExists(io, header_path)) {
-        printMsg(io, "llvm: prefix {s}: missing llvm/IR/IRBuilder.h", .{prefix});
-        return false;
-    }
-
-    // Set include dir: <prefix>/include
-    var include_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-    const include_segs = [_][]const u8{ prefix, "include" };
-    const include_path = sig_fs.joinPath(&include_path_buf, &include_segs) catch return false;
-
-    if (include_path.len > PATH_BUF_SIZE) return false;
-    @memcpy(build_ctx.llvm_config.llvm_include_dir[0..include_path.len], include_path);
-    build_ctx.llvm_config.llvm_include_dir_len = include_path.len;
-
-    // Clang and LLD include dirs default to the same.
-    @memcpy(build_ctx.llvm_config.clang_include_dir[0..include_path.len], include_path);
-    build_ctx.llvm_config.clang_include_dir_len = include_path.len;
-    @memcpy(build_ctx.llvm_config.lld_include_dir[0..include_path.len], include_path);
-    build_ctx.llvm_config.lld_include_dir_len = include_path.len;
-
-    // Set lib dir: <prefix>/lib
-    var lib_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-    const lib_segs = [_][]const u8{ prefix, "lib" };
-    const lib_path = sig_fs.joinPath(&lib_path_buf, &lib_segs) catch return false;
-
-    if (lib_path.len > PATH_BUF_SIZE) return false;
-    @memcpy(build_ctx.llvm_config.llvm_lib_dir[0..lib_path.len], lib_path);
-    build_ctx.llvm_config.llvm_lib_dir_len = lib_path.len;
-
-    printMsg(io, "llvm: prefix {s}: found LLVM headers and lib dir", .{prefix});
-
-    // Probe for Clang headers: <prefix>/include/clang/Frontend/ASTUnit.h
-    var clang_header_buf: [PATH_BUF_SIZE]u8 = undefined;
-    const clang_header_segs = [_][]const u8{ prefix, "include", "clang", "Frontend", "ASTUnit.h" };
-    if (sig_fs.joinPath(&clang_header_buf, &clang_header_segs)) |clang_header_path| {
-        if (fileExists(io, clang_header_path)) {
-            printMsg(io, "llvm: prefix {s}: found Clang headers", .{prefix});
-        } else {
-            printMsg(io, "llvm: prefix {s}: Clang headers not found (clang/Frontend/ASTUnit.h)", .{prefix});
-        }
-    } else |_| {}
-
-    // Probe for LLD headers: <prefix>/include/lld/Common/Driver.h
-    var lld_header_buf: [PATH_BUF_SIZE]u8 = undefined;
-    const lld_header_segs = [_][]const u8{ prefix, "include", "lld", "Common", "Driver.h" };
-    if (sig_fs.joinPath(&lld_header_buf, &lld_header_segs)) |lld_header_path| {
-        if (fileExists(io, lld_header_path)) {
-            printMsg(io, "llvm: prefix {s}: found LLD headers", .{prefix});
-        } else {
-            printMsg(io, "llvm: prefix {s}: LLD headers not found (lld/Common/Driver.h)", .{prefix});
-        }
-    } else |_| {}
-
-    return true;
-}
-
-/// Discover Clang libraries (shared or static).
-/// In shared mode, looks for libclang-cpp.so.23 / clang-cpp.
-/// In static mode, uses the static library list.
-fn discoverClangLibs(build_ctx: *Build_Context, io: sig_io.Io) void {
-    const lib_dir = build_ctx.llvm_config.llvm_lib_dir[0..build_ctx.llvm_config.llvm_lib_dir_len];
-
-    if (build_ctx.llvm_config.link_mode == .shared) {
-        // Try shared Clang library: libclang-cpp.so.23 or clang-cpp.
-        var shared_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const shared_segs = [_][]const u8{ lib_dir, "libclang-cpp.so.23" };
-        if (sig_fs.joinPath(&shared_path_buf, &shared_segs)) |shared_path| {
-            if (fileExists(io, shared_path)) {
-                // Store "clang-cpp" as the single shared library.
-                const name = "clang-cpp";
-                @memcpy(build_ctx.llvm_config.clang_libs[0][0..name.len], name);
-                build_ctx.llvm_config.clang_lib_lens[0] = name.len;
-                build_ctx.llvm_config.clang_lib_count = 1;
-                printMsg(io, "llvm: found shared Clang library: clang-cpp", .{});
-                return;
-            }
-        } else |_| {}
-    }
-
-    // Static mode or shared not found: use the static library list.
-    storeLibList(
-        &build_ctx.llvm_config.clang_libs,
-        &build_ctx.llvm_config.clang_lib_lens,
-        &build_ctx.llvm_config.clang_lib_count,
-        &clang_static_libs,
-    );
-    printMsg(io, "llvm: using {d} static Clang libraries", .{build_ctx.llvm_config.clang_lib_count});
-}
-
-/// Discover LLD libraries (shared or static).
-/// In shared mode, looks for liblld-23.0, lld230, lld.
-/// In static mode, uses the static library list.
-fn discoverLldLibs(build_ctx: *Build_Context, io: sig_io.Io) void {
-    const lib_dir = build_ctx.llvm_config.llvm_lib_dir[0..build_ctx.llvm_config.llvm_lib_dir_len];
-
-    if (build_ctx.llvm_config.link_mode == .shared) {
-        // Try shared LLD library variants.
-        const shared_names = [_][]const u8{ "liblld-23.0.so", "liblld230.so", "liblld.so" };
-        for (shared_names) |shared_name| {
-            var shared_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-            const shared_segs = [_][]const u8{ lib_dir, shared_name };
-            if (sig_fs.joinPath(&shared_path_buf, &shared_segs)) |shared_path| {
-                if (fileExists(io, shared_path)) {
-                    // Extract the library name (strip "lib" prefix and ".so" suffix).
-                    var lib_name = shared_name;
-                    if (lib_name.len > 3 and sig_mem.eql(u8, lib_name[0..3], "lib")) {
-                        lib_name = lib_name[3..];
-                    }
-                    if (lib_name.len > 3 and sig_mem.eql(u8, lib_name[lib_name.len - 3 ..], ".so")) {
-                        lib_name = lib_name[0 .. lib_name.len - 3];
-                    }
-                    @memcpy(build_ctx.llvm_config.lld_libs[0][0..lib_name.len], lib_name);
-                    build_ctx.llvm_config.lld_lib_lens[0] = lib_name.len;
-                    build_ctx.llvm_config.lld_lib_count = 1;
-                    printMsg(io, "llvm: found shared LLD library: {s}", .{lib_name});
-                    return;
-                }
-            } else |_| {}
-        }
-    }
-
-    // Static mode or shared not found: use the static library list.
-    storeLibList(
-        &build_ctx.llvm_config.lld_libs,
-        &build_ctx.llvm_config.lld_lib_lens,
-        &build_ctx.llvm_config.lld_lib_count,
-        &lld_static_libs,
-    );
-    printMsg(io, "llvm: using {d} static LLD libraries", .{build_ctx.llvm_config.lld_lib_count});
-}
 
 // ── Experimental compilation-context receipt backend ─────────────────────────
 
@@ -4558,48 +3671,13 @@ fn inProcessFailResult(result: *compile.Compilation_Result, msg: []const u8) voi
     result.success = false;
 }
 
-// ── Engine-Based C++ Compilation Step ────────────────────────────────────────
-
-/// Compile a single C++ source file using the in-process Compilation_Engine
-/// instead of spawning `sig c++`. Reads the source path from the step entry's
-/// `desc` field, populates a Compilation_Context with shared C++ flags,
-/// include directories, and preprocessor definitions from Build_Context's
-/// llvm_config, then calls Compilation_Engine.execute().
-///
-/// This avoids subprocess spawning
-/// and provides structured diagnostic output on failure.
-///
-/// Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 8.1, 8.2, 8.3, 8.4
-pub fn engineCppStepFn(ctx: *Step_Context) SigError!void {
-    // C++ sources are now compiled inline with the main binary via -cflags.
-    // Individual C++ compile steps are no-ops.
-    const io = ctx.io;
-    const build_ctx = ctx.build_ctx;
-    _ = build_ctx;
-    const handle: usize = ctx.step_handle;
-    _ = handle;
-    printMsg(io, "engine: C++ step skipped (compiled inline with main binary)", .{});
-}
-
-pub fn archiveObjects(ctx: *Step_Context) SigError!void {
-    const build_ctx = ctx.build_ctx;
-    const io = ctx.io;
-
-    // C++ sources are now compiled inline with the main binary via -cflags.
-    // The archive step is a no-op — the sig compile step handles everything.
-    _ = build_ctx;
-    printMsg(io, "llvm: archive step skipped (C++ compiled inline)", .{});
-    return;
-}
-
 // ── Config.sig generation step ───────────────────────────────────────────────
 
 /// Generate config.sig (build_options.sig) in the cache directory.
 ///
 /// This step resolves the version string from build.sig constants and
 /// delegates to `generateBuildOptions`, which already handles:
-/// - Setting have_llvm = true/false based on enable-llvm/static-llvm options
-/// - Including all fields from stage1/config.sig.in
+/// - Including all fields the compiler reads (src/**, `@import("build_options")`)
 /// - Including the sig_version field
 /// - Writing to cache_dir/build_options.sig using a stack buffer
 ///
@@ -4609,7 +3687,7 @@ pub fn generateConfig(ctx: *Step_Context) SigError!void {
     const io = ctx.io;
     const cache_dir = build_ctx.cache_dir[0..build_ctx.cache_dir_len];
 
-    printMsg(io, "llvm: generating config.sig...", .{});
+    printMsg(io, "config: generating build_options.sig...", .{});
 
     // ── 7.3: Resolve the Zig language-base version independently from the
     // Sig release version. Conflating these made native-built Sig 0.4.0 report
@@ -4627,11 +3705,10 @@ pub fn generateConfig(ctx: *Step_Context) SigError!void {
     };
 
     // ── 7.1, 7.2, 7.4, 7.5: Delegate to generateBuildOptions ──────────
-    // generateBuildOptions reads enable-llvm/static-llvm from the option map
-    // to set have_llvm, includes all config.sig.in fields + sig_version,
+    // generateBuildOptions includes all fields the compiler reads + sig_version,
     // and writes to <cache_dir>/build_options.sig using a stack buffer.
     generateBuildOptions(build_ctx, version_str, cache_dir, io) catch |err| {
-        printMsg(io, "llvm: config.sig generation failed", .{});
+        printMsg(io, "config: build_options.sig generation failed", .{});
         return err;
     };
 
@@ -4639,150 +3716,12 @@ pub fn generateConfig(ctx: *Step_Context) SigError!void {
     var bo_path_buf: [PATH_BUF_SIZE]u8 = undefined;
     const bo_segs = [_][]const u8{ cache_dir, "build_options.sig" };
     const bo_path = sig_fs.joinPath(&bo_path_buf, &bo_segs) catch {
-        printMsg(io, "llvm: failed to construct build_options path", .{});
+        printMsg(io, "config: failed to construct build_options path", .{});
         return error.BufferTooSmall;
     };
     _ = build_ctx.modules.register("build_options", bo_path) catch {};
 
-    printMsg(io, "llvm: config.sig generated successfully", .{});
-}
-
-// ── LLVM Link Step ───────────────────────────────────────────────────────────
-
-/// Append LLVM linker arguments to an existing Command_Buffer.
-///
-/// When LLVM is enabled (build_ctx.llvm_config.discovered == true), this
-/// function appends the following to the command:
-///   1. The zigcpp static library archive path
-///   2. -L<llvm_lib_dir> library search path
-///   3. -l<name> for each LLVM library
-///   4. -l<name> for each Clang library
-///   5. -l<name> for each LLD library
-///   6. -l<name> for each system library (pthread, dl, m, z, zstd, etc.)
-///   7. Platform-specific system libraries:
-///      - Windows: ntdll, ws2_32, version
-///      - macOS: c++ (libc++)
-///      - Linux: stdc++
-///   8. System C++ standard library from llvm_config.system_libcxx
-///
-/// All arguments are constructed in stack-allocated buffers.
-/// If LLVM is not enabled, returns immediately without modifying cmd.
-pub fn appendLlvmLinkerArgs(cmd: *Command_Buffer, build_ctx: *const Build_Context) SigError!void {
-    const llvm_cfg = &build_ctx.llvm_config;
-
-    // If LLVM is not enabled/discovered, nothing to do.
-    if (!llvm_cfg.discovered) return;
-
-    const cache_dir = build_ctx.cache_dir[0..build_ctx.cache_dir_len];
-    _ = cache_dir;
-
-    // C++ objects are compiled inline via -cflags in the engine step.
-    // No need to pass .o files here.
-
-    // ── 8.3: Pass LLVM library search dir ───────────────────────────────
-    // -L<llvm_lib_dir>
-    if (llvm_cfg.llvm_lib_dir_len > 0) {
-        var lib_dir_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const prefix = "-L";
-        const dir = llvm_cfg.llvm_lib_dir[0..llvm_cfg.llvm_lib_dir_len];
-        if (prefix.len + dir.len > PATH_BUF_SIZE) return error.BufferTooSmall;
-        @memcpy(lib_dir_buf[0..prefix.len], prefix);
-        @memcpy(lib_dir_buf[prefix.len..][0..dir.len], dir);
-        try cmd.appendArg(lib_dir_buf[0 .. prefix.len + dir.len]);
-    }
-
-    // ── 8.3: Pass LLVM library names ────────────────────────────────────
-    for (0..llvm_cfg.llvm_lib_count) |i| {
-        var lib_buf: [NAME_BUF_SIZE + 2]u8 = undefined;
-        const name = llvm_cfg.llvm_libs[i][0..llvm_cfg.llvm_lib_lens[i]];
-        const total = 2 + name.len; // "-l" + name
-        if (total > lib_buf.len) return error.BufferTooSmall;
-        lib_buf[0] = '-';
-        lib_buf[1] = 'l';
-        @memcpy(lib_buf[2..][0..name.len], name);
-        try cmd.appendArg(lib_buf[0..total]);
-    }
-
-    // ── 8.3: Pass Clang library names ───────────────────────────────────
-    for (0..llvm_cfg.clang_lib_count) |i| {
-        var lib_buf: [NAME_BUF_SIZE + 2]u8 = undefined;
-        const name = llvm_cfg.clang_libs[i][0..llvm_cfg.clang_lib_lens[i]];
-        const total = 2 + name.len;
-        if (total > lib_buf.len) return error.BufferTooSmall;
-        lib_buf[0] = '-';
-        lib_buf[1] = 'l';
-        @memcpy(lib_buf[2..][0..name.len], name);
-        try cmd.appendArg(lib_buf[0..total]);
-    }
-
-    // ── 8.3: Pass LLD library names ─────────────────────────────────────
-    for (0..llvm_cfg.lld_lib_count) |i| {
-        var lib_buf: [NAME_BUF_SIZE + 2]u8 = undefined;
-        const name = llvm_cfg.lld_libs[i][0..llvm_cfg.lld_lib_lens[i]];
-        const total = 2 + name.len;
-        if (total > lib_buf.len) return error.BufferTooSmall;
-        lib_buf[0] = '-';
-        lib_buf[1] = 'l';
-        @memcpy(lib_buf[2..][0..name.len], name);
-        try cmd.appendArg(lib_buf[0..total]);
-    }
-
-    // ── 8.4: Pass system libs (pthread, dl, m, z, zstd, etc.) ───────────
-    for (0..llvm_cfg.system_lib_count) |i| {
-        var lib_buf: [NAME_BUF_SIZE + 2]u8 = undefined;
-        const name = llvm_cfg.system_libs[i][0..llvm_cfg.system_lib_lens[i]];
-        const total = 2 + name.len;
-        if (total > lib_buf.len) return error.BufferTooSmall;
-        lib_buf[0] = '-';
-        lib_buf[1] = 'l';
-        @memcpy(lib_buf[2..][0..name.len], name);
-        try cmd.appendArg(lib_buf[0..total]);
-    }
-
-    // ── 8.5: Windows: add the system libs LLVM's Support layer needs ────
-    // LLVM Windows Support references COM (ole32/uuid: CoInitializeEx,
-    // CoCreateInstance, CoTaskMemFree, getKnownFolderPath), the shell/registry
-    // (shell32/advapi32), process/version/sockets APIs, and oleaut32. Without
-    // these the LLVM-linked `sig.exe` fails with lld-link undefined-symbol
-    // errors for the COM entry points.
-    if (builtin.os.tag == .windows) {
-        try cmd.appendArg("-lntdll");
-        try cmd.appendArg("-lws2_32");
-        try cmd.appendArg("-lversion");
-        try cmd.appendArg("-lole32");
-        try cmd.appendArg("-luuid");
-        try cmd.appendArg("-ladvapi32");
-        try cmd.appendArg("-lshell32");
-        try cmd.appendArg("-loleaut32");
-        try cmd.appendArg("-lpsapi");
-    }
-
-    // ── 8.6: macOS: link c++ (libc++) ───────────────────────────────────
-    // ── 8.7: Linux: link stdc++ ─────────────────────────────────────────
-    if (builtin.os.tag == .macos) {
-        try cmd.appendArg("-lc++");
-    } else if (builtin.os.tag == .linux) {
-        try cmd.appendArg("-lstdc++");
-    }
-
-    // ── 8.8: System C++ standard library from llvm_config ───────────────
-    // The system_libcxx field may specify an additional/override libcxx.
-    // Only append if it differs from what we already added above.
-    switch (llvm_cfg.system_libcxx) {
-        .libcpp => {
-            // Only add if we didn't already add -lc++ (non-macOS platforms).
-            if (builtin.os.tag != .macos) {
-                try cmd.appendArg("-lc++");
-            }
-        },
-        .libstdcpp => {
-            // Only add if we didn't already add -lstdc++ (non-Linux platforms).
-            if (builtin.os.tag != .linux) {
-                try cmd.appendArg("-lstdc++");
-            }
-        },
-        .none => {},
-    }
+    printMsg(io, "config: build_options.sig generated", .{});
 }
 
 // ── Dependency resolution (build.sig.zon) ────────────────────────────────────
@@ -4892,21 +3831,18 @@ pub const Build_Context = struct {
     sig_lib_dir: [PATH_BUF_SIZE]u8 = undefined,
     sig_lib_dir_len: usize = 0,
 
-    /// LLVM configuration — populated by discovery step, read by compile/link steps.
-    llvm_config: Llvm_Config = .{},
-
     /// Pointer to the shared Cache_Map — set by build_host before scheduling.
     /// Used by the scheduler for step-level cache invalidation.
     cache: ?*Cache_Map = null,
 
     /// Pointer to the Content_Hash_Cache from the compile module — set by
-    /// build_host before scheduling. Used by engineStepFn and engineCppStepFn
+    /// build_host before scheduling. Used by the compile steps
     /// for path-based cache invalidation (skips recompilation when source path,
     /// flags, and target have not changed).
     compile_cache: ?*compile.Content_Hash_Cache = null,
 
     /// Thread count from CLI configuration (-j N). Used by engine step functions
-    /// to set thread_limit for parallel C++ compilation. 0 = auto-detect.
+    /// to limit the threads of a compilation. 0 = auto-detect.
     thread_count: usize = 0,
 
     /// Peak-memory estimate, in bytes, of steps that run the compiler and
@@ -4997,6 +3933,7 @@ pub const Build_Context = struct {
         const handle = try self.steps.registerPath(opts.output_name, opts.source_path, &externalCompileStepFn);
         self.steps.entries[handle].optimize = opts.optimize;
         self.steps.entries[handle].stack_size = opts.stack_size;
+        self.steps.entries[handle].own_backend = opts.own_backend;
         if (opts.target) |target| self.steps.entries[handle].target = target.*;
 
         // Store the source path in the step's desc field as a secondary record
@@ -5421,101 +4358,6 @@ pub const Build_Context = struct {
         return .{ .root = entry.root[0..entry.root_len] };
     }
 
-    // --- LLVM pipeline API methods ---
-
-    /// Register a C++ compilation step.
-    ///
-    /// Creates a step named "cpp:<output_name>" with desc = source_path.
-    /// The step function is `engineCppStepFn`, which reads the source path
-    /// from the step entry's desc field and the output name from the step name.
-    ///
-    /// Validates:
-    ///   - source_path.len <= PATH_BUF_SIZE  (fits in desc buffer is checked
-    ///     by Step_Registry, but we also check against DESC_BUF_SIZE)
-    ///   - output_name.len <= NAME_BUF_SIZE (must fit in step name with "cpp:" prefix)
-    ///
-    /// Returns SigError.BufferTooSmall for oversized inputs.
-    /// Returns SigError.CapacityExceeded if the step registry is full.
-    pub fn addCppCompileStep(self: *Build_Context, opts: Cpp_Compile_Options) SigError!Step_Handle {
-        // ── 9.4: Input validation ───────────────────────────────────────
-        if (opts.source_path.len > PATH_BUF_SIZE) return error.BufferTooSmall;
-        const prefix = "cpp:";
-        if (opts.output_name.len + prefix.len > NAME_BUF_SIZE) return error.BufferTooSmall;
-
-        // ── Build step name: "cpp:<output_name>" ────────────────────────
-        var name_buf: [NAME_BUF_SIZE]u8 = undefined;
-        @memcpy(name_buf[0..prefix.len], prefix);
-        @memcpy(name_buf[prefix.len..][0..opts.output_name.len], opts.output_name);
-        const step_name = name_buf[0 .. prefix.len + opts.output_name.len];
-
-        // ── Register step with engineCppStepFn as the step function ──────
-        const handle = try self.steps.registerPath(step_name, opts.source_path, &engineCppStepFn);
-        // C++ sources compile inline with the main binary: this step is a no-op.
-        self.steps.entries[handle].runs_compiler = false;
-
-        return handle;
-    }
-
-    /// Register an object archiving step.
-    ///
-    /// Creates a step named "archive:<output_name>" with desc = output_name.
-    /// The step function is `archiveObjects`, which archives all compiled
-    /// C++ object files into a static library.
-    ///
-    /// Wires dependencies: the archive step depends on all object_handles
-    /// (the C++ compile steps that produce the .o files).
-    ///
-    /// Validates:
-    ///   - output_name.len <= NAME_BUF_SIZE (must fit with "archive:" prefix)
-    ///
-    /// Returns SigError.BufferTooSmall for oversized inputs.
-    /// Returns SigError.CapacityExceeded if the step registry is full.
-    pub fn addArchiveStep(self: *Build_Context, opts: Archive_Options) SigError!Step_Handle {
-        // ── 9.4: Input validation ───────────────────────────────────────
-        const prefix = "archive:";
-        if (opts.output_name.len + prefix.len > NAME_BUF_SIZE) return error.BufferTooSmall;
-
-        // ── Build step name: "archive:<output_name>" ────────────────────
-        var name_buf: [NAME_BUF_SIZE]u8 = undefined;
-        @memcpy(name_buf[0..prefix.len], prefix);
-        @memcpy(name_buf[prefix.len..][0..opts.output_name.len], opts.output_name);
-        const step_name = name_buf[0 .. prefix.len + opts.output_name.len];
-
-        // ── Register step with archiveObjects as the step function ──────
-        const handle = try self.steps.register(step_name, opts.output_name, &archiveObjects);
-
-        // ── Wire dependencies: archive depends on all object compile steps
-        for (opts.object_handles) |obj_handle| {
-            try self.steps.addDep(handle, obj_handle);
-        }
-
-        return handle;
-    }
-
-    /// Register LLVM link dependencies onto the sig compile step.
-    ///
-    /// This wires the LLVM link dependencies so that the sig compile step
-    /// runs after the zigcpp archive and config generation steps. The actual
-    /// linker arguments are appended by `appendLlvmLinkerArgs` (Task 8)
-    /// during the compile step's execution.
-    ///
-    /// Finds the existing "sig" compile step in the registry and adds
-    /// dependencies on zigcpp_handle and config_handle. Returns the
-    /// existing sig compile step handle.
-    ///
-    /// Returns SigError.CapacityExceeded if the "sig" compile step is not
-    /// found in the registry or if dependency limits are exceeded.
-    pub fn addLlvmLinkStep(self: *Build_Context, opts: Llvm_Link_Options) SigError!Step_Handle {
-        // ── Find the existing sig compile step ──────────────────────────
-        const sig_handle = self.steps.findByName("sig") orelse return error.CapacityExceeded;
-
-        // ── Wire dependencies: sig compile depends on archive + config ──
-        try self.steps.addDep(sig_handle, opts.sigcpp_handle);
-        try self.steps.addDep(sig_handle, opts.config_handle);
-
-        return sig_handle;
-    }
-
     // --- Internal step functions ---
 
     /// Build the `sig build-exe` command of a compile step.
@@ -5559,6 +4401,11 @@ pub const Build_Context = struct {
             try cmd.appendArg(std.fmt.bufPrint(&stack_buf, "{d}", .{entry.stack_size}) catch return error.BufferTooSmall);
         }
 
+        if (entry.own_backend) {
+            try cmd.appendArg("-fno-llvm");
+            try cmd.appendArg("-fno-lld");
+        }
+
         // Root imports are exactly those declared on this compile step.
         for (entry.module_deps[0..entry.module_dep_count]) |module_handle| {
             const mod_entry = &self.modules.entries[module_handle];
@@ -5578,59 +4425,6 @@ pub const Build_Context = struct {
         // (native icon/manifest embedding — no post-build stamping).
         if (entry.win32_resource_len > 0) {
             try cmd.appendArg(entry.win32_resource[0..entry.win32_resource_len]);
-        }
-
-        // ── LLVM backend wiring: ZigLLVM C++ wrapper sources ─────────────
-        // These must be positionals in the ROOT module's active block (right
-        // after -Mroot=, before any dependency -M declaration) or the compiler
-        // rejects them with "C source file ... has no parent module". The
-        // engine (compileReceiptStepFn) path attaches the same sources, include
-        // dirs, and defines to its in-process Compilation_Context; the
-        // registered subprocess path (this function) previously omitted them,
-        // so a `-Denable-llvm` build linked sig.exe with no LLVM symbols
-        // (undefined ZigLLVM*/LLVMInitialize*). The library -L/-l args are
-        // appended later via appendLlvmLinkerArgs.
-        if (self.llvm_config.discovered) {
-            const llvm_cfg = &self.llvm_config;
-
-            // -cflags <shared flags> -I<include dirs> -D<defs> -- <cpp sources>
-            try cmd.appendArg("-cflags");
-            const shared_flags = [_][]const u8{
-                "-std=c++17",                  "-fno-exceptions",
-                "-fno-rtti",                   "-fno-stack-protector",
-                "-fvisibility-inlines-hidden", "-Wno-type-limits",
-                "-Wno-missing-braces",         "-Wno-comment",
-                "-D__STDC_CONSTANT_MACROS",    "-D__STDC_FORMAT_MACROS",
-                "-D__STDC_LIMIT_MACROS",       "-D_GNU_SOURCE",
-                "-DLLVM_BUILD_STATIC",         "-DNDEBUG=1",
-            };
-            for (shared_flags) |flag| try cmd.appendArg(flag);
-
-            const inc_dirs = [_]struct { ptr: []const u8, len: usize }{
-                .{ .ptr = &llvm_cfg.llvm_include_dir, .len = llvm_cfg.llvm_include_dir_len },
-                .{ .ptr = &llvm_cfg.clang_include_dir, .len = llvm_cfg.clang_include_dir_len },
-                .{ .ptr = &llvm_cfg.lld_include_dir, .len = llvm_cfg.lld_include_dir_len },
-            };
-            for (inc_dirs) |d| {
-                if (d.len == 0) continue;
-                var inc_buf: [PATH_BUF_SIZE]u8 = undefined;
-                inc_buf[0] = '-';
-                inc_buf[1] = 'I';
-                if (2 + d.len > inc_buf.len) return error.BufferTooSmall;
-                @memcpy(inc_buf[2..][0..d.len], d.ptr[0..d.len]);
-                try cmd.appendArg(inc_buf[0 .. 2 + d.len]);
-            }
-
-            try cmd.appendArg("--");
-
-            const cpp_stems = [_][]const u8{
-                "src/zig_llvm.cpp",
-                "src/zig_llvm-ar.cpp",
-                "src/zig_clang_driver.cpp",
-                "src/zig_clang_cc1_main.cpp",
-                "src/zig_clang_cc1as_main.cpp",
-            };
-            for (cpp_stems) |stem| try cmd.appendArg(stem);
         }
 
         // Select the transitive closure and attach each dependency list to its
@@ -5696,15 +4490,6 @@ pub const Build_Context = struct {
         @memcpy(emit_flag[0..emit_prefix.len], emit_prefix);
         @memcpy(emit_flag[emit_prefix.len..][0..output.len], output);
         try cmd.appendArg(emit_flag[0 .. emit_prefix.len + output.len]);
-
-        // ── LLVM backend wiring: libraries ──────────────────────────────
-        // The ZigLLVM C++ wrapper sources are attached as positionals inside
-        // the root module block above (see the LLVM C++ block after -Mroot).
-        // Here we append the global linker args: -L<lib dir> and -l<lib> for
-        // every discovered LLVM/Clang/LLD/system library + libc++.
-        if (self.llvm_config.discovered) {
-            try appendLlvmLinkerArgs(cmd, self);
-        }
     }
 
     /// Compile an executable with the real Sig compiler process. The former
@@ -5908,75 +4693,6 @@ pub const Build_Context = struct {
                 printMsg(io, "engine: cached, skipping {s}", .{source_path});
                 return;
             }
-        }
-
-        // ── Wire LLVM C++ sources and libraries (if enabled) ──────────────
-        // When LLVM is discovered, attach C++ source files, include dirs,
-        // preprocessor definitions, and library lists to the compile context.
-        // This lets the CLI subprocess backend pass them via -cflags ... -- <files> -l<libs>.
-        if (build_ctx.llvm_config.discovered) {
-            const llvm_cfg = &build_ctx.llvm_config;
-
-            // C++ sources.
-            const cpp_stems = [_][]const u8{
-                "src/zig_llvm.cpp",
-                "src/zig_llvm-ar.cpp",
-                "src/zig_clang_driver.cpp",
-                "src/zig_clang_cc1_main.cpp",
-                "src/zig_clang_cc1as_main.cpp",
-            };
-            for (cpp_stems) |stem| {
-                var cpp_src: compile.Cpp_Source = .{};
-                @memcpy(cpp_src.path[0..stem.len], stem);
-                cpp_src.path_len = stem.len;
-                comp_ctx.addCppSource(cpp_src) catch {};
-            }
-
-            // Shared C++ flags.
-            const shared_flags = [_][]const u8{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-stack-protector", "-fvisibility-inlines-hidden", "-Wno-type-limits", "-Wno-missing-braces", "-Wno-comment" };
-            for (shared_flags) |flag| {
-                comp_ctx.addSharedFlag(flag) catch {};
-            }
-
-            // Include dirs.
-            if (llvm_cfg.llvm_include_dir_len > 0)
-                comp_ctx.addIncludeDir(llvm_cfg.llvm_include_dir[0..llvm_cfg.llvm_include_dir_len]) catch {};
-            if (llvm_cfg.clang_include_dir_len > 0)
-                comp_ctx.addIncludeDir(llvm_cfg.clang_include_dir[0..llvm_cfg.clang_include_dir_len]) catch {};
-            if (llvm_cfg.lld_include_dir_len > 0)
-                comp_ctx.addIncludeDir(llvm_cfg.lld_include_dir[0..llvm_cfg.lld_include_dir_len]) catch {};
-
-            // Preprocessor definitions.
-            comp_ctx.addDefinition("__STDC_CONSTANT_MACROS", "") catch {};
-            comp_ctx.addDefinition("__STDC_FORMAT_MACROS", "") catch {};
-            comp_ctx.addDefinition("__STDC_LIMIT_MACROS", "") catch {};
-            comp_ctx.addDefinition("_GNU_SOURCE", "") catch {};
-            comp_ctx.addDefinition("LLVM_BUILD_STATIC", "") catch {};
-            comp_ctx.addDefinition("NDEBUG", "1") catch {};
-
-            // Library search path.
-            if (llvm_cfg.llvm_lib_dir_len > 0)
-                comp_ctx.addLibSearchPath(llvm_cfg.llvm_lib_dir[0..llvm_cfg.llvm_lib_dir_len]) catch {};
-
-            // LLVM + Clang + LLD libraries.
-            for (0..llvm_cfg.llvm_lib_count) |li| {
-                comp_ctx.addStaticLib(llvm_cfg.llvm_libs[li][0..llvm_cfg.llvm_lib_lens[li]]) catch {};
-            }
-            for (0..llvm_cfg.clang_lib_count) |li| {
-                comp_ctx.addStaticLib(llvm_cfg.clang_libs[li][0..llvm_cfg.clang_lib_lens[li]]) catch {};
-            }
-            for (0..llvm_cfg.lld_lib_count) |li| {
-                comp_ctx.addStaticLib(llvm_cfg.lld_libs[li][0..llvm_cfg.lld_lib_lens[li]]) catch {};
-            }
-
-            // System libraries.
-            for (0..llvm_cfg.system_lib_count) |li| {
-                comp_ctx.addSystemLib(llvm_cfg.system_libs[li][0..llvm_cfg.system_lib_lens[li]]) catch {};
-            }
-
-            // Link libc and libcpp for LLVM.
-            comp_ctx.link_libc = true;
-            comp_ctx.link_libcpp = true;
         }
 
         // ── Execute compilation ─────────────────────────────────────────
@@ -7152,7 +5868,7 @@ pub fn parseUserArgs(role: Arg_Role, args_it: anytype, config: *Cli_Config, prob
             config.max_rss = memory_budget.parseByteSize(value) orelse
                 return problem.refuse("invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{clipped(value)});
         } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
-            // Stored as an option for LLVM discovery steps.
+            // Stored as an option for the steps of build.sig.
             try putOption(config, "--", "search-prefix", try optionValue(args_it, "--search-prefix", problem), problem);
         } else if (sig_mem.eql(u8, arg, "--Sig-lib-dir")) {
             try putOption(config, "--", "Sig-lib-dir", try optionValue(args_it, "--Sig-lib-dir", problem), problem);
@@ -7481,7 +6197,7 @@ test "forwarding: steps, every -D option and every flag reach the build host tog
     }
     try Arg_Test.add("-Dfeature", .{}); // "true"
     try Arg_Test.add("--search-prefix", .{});
-    try Arg_Test.add("/opt/llvm", .{});
+    try Arg_Test.add("/opt/packages", .{});
     try Arg_Test.add("-j", .{});
     try Arg_Test.add("12", .{});
     try Arg_Test.add("--verbose", .{});
@@ -7499,7 +6215,7 @@ test "forwarding: steps, every -D option and every flag reach the build host tog
 
     try testing.expectEqual(@as(usize, MAX_OPTIONS), Arg_Test.runner.options.len);
     try testing.expectEqualStrings("true", Arg_Test.host.options.getValue("feature").?);
-    try testing.expectEqualStrings("/opt/llvm", Arg_Test.host.options.getValue("search-prefix").?);
+    try testing.expectEqualStrings("/opt/packages", Arg_Test.host.options.getValue("search-prefix").?);
     const last = Arg_Test.host.options.getValue("opt-253").?;
     try testing.expectEqual(@as(usize, 200), last.len);
     try testing.expectEqualStrings("0253", last[196..]);

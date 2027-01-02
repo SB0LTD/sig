@@ -21,6 +21,7 @@ debug_addr: Addr,
 frame: Frame,
 debug_info: Info,
 debug_line: Line,
+debug_loclists: Loclists,
 debug_rnglists: Rnglists,
 debug_str_offsets: StrOffsets,
 
@@ -75,6 +76,16 @@ pub const m68k = struct {
 pub const loongarch = struct {
     pub const ra = 1;
     pub const sp = 3;
+};
+/// The numbers of the registers of RISC-V; floating-point registers begin at 32.
+pub const riscv = struct {
+    pub const ra = 1;
+    pub const sp = 2;
+};
+/// The numbers of the registers of ARM64; vector registers begin at 64.
+pub const aarch64 = struct {
+    pub const lr = 30;
+    pub const sp = 31;
 };
 /// The numbers of the registers of 32-bit ARM.
 pub const arm = struct {
@@ -263,6 +274,9 @@ pub const Func = struct {
     debug_line_ni: link.MappedFile.Node.Index.Optional,
     debug_line_first_reloc: Reloc.Index,
     debug_line_size: usize,
+    /// Only where variables may move: in optimized code.
+    debug_loclists_ni: link.MappedFile.Node.Index.Optional,
+    debug_loclists_size: usize,
     debug_rnglists_offset: usize,
     debug_rnglists_size: u5,
 
@@ -381,6 +395,13 @@ pub const Line = struct {
         line_range: u8,
         opcode_base: u8,
     };
+};
+
+/// The header, and for each function its lists one after the other. They are not counted: each is
+/// found by its offset in the section.
+pub const Loclists = struct {
+    header_ni: link.MappedFile.Node.Index.Optional,
+    header_size: usize,
 };
 
 pub const Rnglists = struct {
@@ -985,15 +1006,19 @@ pub const WipFunc = struct {
         info_writer: link.MappedFile.Node.Writer,
         info_func_length_offset: usize,
         line_writer: link.MappedFile.Node.Writer,
+        /// The function's part of `.debug_loclists`. It has no relocations.
+        locations: std.Io.Writer.Allocating,
 
         pub fn init(debug: *Debug, pt: Zcu.PerThread) void {
             debug.pt = pt;
+            debug.locations = .init(pt.zcu.gpa);
             debug.is_empty = true;
             debug.blocks = .empty;
         }
 
         pub fn deinit(debug: *Debug) void {
             const gpa = debug.pt.zcu.gpa;
+            debug.locations.deinit();
             debug.line_writer.deinit();
             debug.info_writer.deinit();
             debug.blocks.deinit(gpa);
@@ -1122,12 +1147,16 @@ pub const WipFunc = struct {
                 @intCast(func_length),
                 dwarf.endian,
             );
-            if (debug.is_empty) std.leb.writeFixed(
-                AbbrevCode.decl_size,
-                di_w.buffered()[0..AbbrevCode.decl_size],
-                .unsigned,
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move what is written already.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code);
+                std.leb.writeFixed(
+                    AbbrevCode.decl_size,
+                    di_w.buffered()[0..AbbrevCode.decl_size],
+                    .unsigned,
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             debug.wip_func.func.ptr(dwarf).debug_info_size = di_w.end;
         }
 
@@ -1160,6 +1189,45 @@ pub const WipFunc = struct {
             if (opt_name) |name| try dwarf.strx(di_nw, name);
             try dwarf.refType(debug.pt, di_nw, .{}, ty);
             try dwarf.exprLoc(di_nw, loc);
+            debug.is_empty = false;
+        }
+
+        /// The same for a variable that moves. `list`: the entries of a list of locations whose
+        /// addresses count from the start of the function, and its end.
+        pub fn genLocalVarLocations(debug: *Debug, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) link.Error!void {
+            const func = debug.wip_func.func.ptr(debug.wip_func.dwarf);
+            const lists_ni = func.debug_loclists_ni.unwrap() orelse
+                return debug.genLocalVarDebugInfo(tag, name, ty, .empty);
+            const start = debug.locations.writer.end;
+            debug.addLocations(list) catch return error.OutOfMemory;
+            debug.genLocalVarLocationsInner(tag, name, ty, lists_ni, start) catch |err| switch (err) {
+                else => |e| return e,
+                error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
+            };
+        }
+        fn addLocations(debug: *Debug, list: []const u8) !void {
+            const w = &debug.locations.writer;
+            try w.writeByte(DW.LLE.base_addressx);
+            try debug.wip_func.dwarf.addrxSym(w, debug.wip_func.func_si);
+            try w.writeAll(list);
+        }
+        fn genLocalVarLocationsInner(
+            debug: *Debug,
+            tag: LocalVarTag,
+            name: []const u8,
+            ty: Type,
+            lists_ni: link.MappedFile.Node.Index,
+            start: usize,
+        ) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            const di_nw = &debug.info_writer;
+            try dwarf.abbrevCode(di_nw, switch (tag) {
+                .arg => .arg_locations,
+                .local_var => .local_var_locations,
+            });
+            try dwarf.strx(di_nw, name);
+            try dwarf.refType(debug.pt, di_nw, .{}, ty);
+            try dwarf.secOffset(di_nw, lists_ni, start);
             debug.is_empty = false;
         }
 
@@ -1359,12 +1427,16 @@ pub const WipFunc = struct {
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
             const block_size = comptime std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.block));
-            if (debug.is_empty) std.leb.writeFixed(
-                block_size,
-                di_w.buffered()[block.abbrev_code_offset..][0..block_size],
-                .unsigned,
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_block)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move what is written already.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, .empty_block);
+                std.leb.writeFixed(
+                    block_size,
+                    di_w.buffered()[block.abbrev_code_offset..][0..block_size],
+                    .unsigned,
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
                 u32,
                 di_nw.interface.buffered()[block.high_pc_offset..][0..4],
@@ -1443,12 +1515,16 @@ pub const WipFunc = struct {
             const di_w = &di_nw.interface;
             const inlined_func_size =
                 comptime std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.inlined_func));
-            if (debug.is_empty) std.leb.writeFixed(
-                inlined_func_size,
-                di_w.buffered()[block.abbrev_code_offset..][0..inlined_func_size],
-                .unsigned,
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_inlined_func)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move what is written already.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, .empty_inlined_func);
+                std.leb.writeFixed(
+                    inlined_func_size,
+                    di_w.buffered()[block.abbrev_code_offset..][0..inlined_func_size],
+                    .unsigned,
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
                 u32,
                 di_w.buffered()[block.high_pc_offset..][0..4],
@@ -1627,7 +1703,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .frame = .{
             .header = if (target.cpu.arch == .x86_64 and target.ofmt == .elf) header: {
-                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                dev.check(.x86_64_backend);
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
                 break :header comptime .{
                     .code_alignment_factor = 1,
@@ -1697,12 +1773,26 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = powerpc.r1, .off = 0 } },
                 },
-            } else if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) comptime .{
+            } else if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) .{
                 .code_alignment_factor = 1,
-                .data_alignment_factor = -8,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
                 .return_address_register = loongarch.ra,
-                .initial_instructions = &.{
+                .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = loongarch.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch.isRiscv() and target.ofmt == .elf) .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
+                .return_address_register = riscv.ra,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = riscv.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch.isAarch64() and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 4,
+                .data_alignment_factor = -8,
+                .return_address_register = aarch64.lr,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = aarch64.sp, .off = 0 } },
                 },
             } else if (target.cpu.arch.isArm() and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
@@ -1735,11 +1825,12 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .avr, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+                .x86_64, .x86, .aarch64, .aarch64be, .avr, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
                 .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
                 .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
                 .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
                 .loongarch32, .loongarch64, .arm, .armeb, .thumb, .thumbeb, .bpfel, .bpfeb,
+                .riscv32, .riscv32be, .riscv64, .riscv64be,
                 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
@@ -1757,6 +1848,10 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                     .opcode_base = DW.LNS.set_isa + 1,
                 },
             },
+            .header_ni = .none,
+            .header_size = 0,
+        },
+        .debug_loclists = .{
             .header_ni = .none,
             .header_size = 0,
         },
@@ -1964,6 +2059,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
         .debug_line_ni = .none,
         .debug_line_first_reloc = .none,
         .debug_line_size = 0,
+        .debug_loclists_ni = .none,
+        .debug_loclists_size = 0,
         .debug_rnglists_offset = 0,
         .debug_rnglists_size = 0,
     };
@@ -2245,7 +2342,7 @@ pub fn genCie(
             },
             // The return address is on the stack.
             .x86_64, .x86, .m68k => {
-                if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                if (arch == .x86_64) dev.check(.x86_64_backend);
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
                 const sp: u6 = if (arch == .x86) x86.esp else if (arch == .m68k) m68k.sp else Register.rsp.dwarfNum();
                 const ip: u6 = if (arch == .x86) x86.eip else if (arch == .m68k) m68k.pc else Register.rip.dwarfNum();
@@ -2330,9 +2427,10 @@ pub fn genCie(
                 try df_w.writeUleb128(avr.pc);
                 try df_w.writeUleb128(1);
             },
-            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .arm, .bpfel => {
+            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .riscv64, .arm, .aarch64, .bpfel => {
                 switch (format) {
-                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    // `B`: return addresses are signed with the other key.
+                    .eh_frame => try df_w.writeAll(if (arch == .aarch64 and dwarf.lf.comp.root_mod.branches().key_b) "zRB\x00" else "zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
                         @backingInt(dwarf.address_size), 0,
                     }),
@@ -2353,7 +2451,9 @@ pub fn genCie(
                 try df_w.writeUleb128(@as(u8, switch (arch) {
                     .s390x => s390x.r15,
                     .loongarch64 => loongarch.sp,
+                    .riscv64 => riscv.sp,
                     .arm => arm.sp,
+                    .aarch64 => aarch64.sp,
                     .bpfel => bpf.fp,
                     else => powerpc.r1,
                 }));
@@ -2626,7 +2726,7 @@ pub fn genDebugLinePadding(
             var length_size: u6 = 1;
             while (length.len - length_size >= @as(u64, 1) << (7 * length_size)) length_size += 1;
             std.leb.writeExtended(length[0..length_size], .unsigned, length.len - length_size);
-            length[length_size] = DW.LNE.padding;
+            length[length_size] = DW.LNE.ZIG_padding;
             const rest = length[length_size + 1 ..];
             mf.zeroRange(rest.ptr - padding.ptr + file_offset, rest.len) catch |err| switch (err) {
                 else => |e| return e,
@@ -2637,6 +2737,14 @@ pub fn genDebugLinePadding(
             };
         },
     }
+}
+
+pub fn genDebugLoclistsHeader(dwarf: *Dwarf, dlh_w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try dwarf.genUnitLength(dlh_w);
+    try dlh_w.writeInt(u16, 5, dwarf.endian);
+    try dlh_w.writeAll(&.{ @backingInt(dwarf.address_size), 0 });
+    try dlh_w.writeInt(u32, 0, dwarf.endian);
+    dwarf.debug_loclists.header_size = dlh_w.end;
 }
 
 pub fn genDebugRnglistsHeader(dwarf: *Dwarf, drh_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
@@ -2949,12 +3057,14 @@ fn updateGlobalInner(
         .@"export" => nav.name,
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
-    const loc: Loc = if (nav_threadlocal) switch (arch) {
+    const emulated_tls = zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls;
+    // A function finds it, which no debugger calls.
+    const loc: Loc = if (nav_threadlocal and emulated_tls) .empty else if (nav_threadlocal) switch (arch) {
         .x86_64, .x86, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
-        .loongarch64, .arm,
+        .loongarch32, .loongarch64, .riscv64, .arm, .aarch64, .aarch64be,
         => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
@@ -4026,7 +4136,11 @@ fn updateConstInner(
             const zir = &zcu.fileByIndex(resolved_src_inst.file).zir.?;
             const decl = zir.getDeclaration(resolved_src_inst.inst);
             const is_empty = func_type.param_types.len == 0 and !func_type.is_var_args;
-            const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
+            // An instance of a generic function is in no namespace, what it was made of is.
+            const parent_ty: Type = .fromInterned(ip.namespacePtr(switch (func.generic_owner) {
+                else => |owner| ip.getNav(zcu.funcInfo(owner).owner_nav),
+                .none => nav,
+            }.analysis.?.namespace).owner_type);
             if (func.generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
                 try dwarf.abbrevCode(
                     di_nw,
@@ -5788,6 +5902,8 @@ pub const AbbrevCode = enum {
     comptime_value_field_comptime,
     comptime_value_elem_runtime,
     comptime_value_elem_comptime,
+    arg_locations,
+    local_var_locations,
     // low-frequency should appear last
     module_dependency,
     module,
@@ -6953,6 +7069,22 @@ pub const AbbrevCode = enum {
                 .{ .name, .strx },
                 .{ .type, .ref8 },
                 .{ .location, .exprloc },
+            },
+        },
+        .arg_locations = .{
+            .tag = .formal_parameter,
+            .attrs = &.{
+                .{ .name, .strx },
+                .{ .type, .ref8 },
+                .{ .location, .sec_offset },
+            },
+        },
+        .local_var_locations = .{
+            .tag = .variable,
+            .attrs = &.{
+                .{ .name, .strx },
+                .{ .type, .ref8 },
+                .{ .location, .sec_offset },
             },
         },
         .unnamed_arg = .{

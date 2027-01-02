@@ -1,4 +1,4 @@
-//! Static libraries, written with zpm's archive library (module `sig_archive`) instead of LLVM.
+//! Static libraries, written with zpm's archive library (module `sig_archive`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -45,16 +45,9 @@ pub const Failure = struct {
     member: ?usize = null,
 };
 
-/// Writes an archive in one step, so that nobody ever sees half of it.
-pub fn save(
-    arena: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    sub_path: []const u8,
-    items: []const Item,
-    options: Options,
-    failure: *Failure,
-) !void {
+/// Reads the symbols of all members, and says where everything goes. `total` of the result is the
+/// size of the archive, `write` writes it. `arena` and `items` have to live until then.
+pub fn plan(arena: Allocator, items: []const Item, options: Options, failure: *Failure) !lib.Writer {
     comptime std.safety.assert(have);
 
     var defined: std.ArrayList(lib.Symbol) = .empty;
@@ -81,12 +74,24 @@ pub fn save(
 
     const offsets = try arena.alloc(u64, items.len);
     const order = try arena.alloc(u32, defined.items.len);
-    const writer: lib.Writer = try .init(.{
+    return lib.Writer.init(.{
         .format = options.format,
         .thin = options.thin,
         .index = options.index,
     }, members, defined.items, offsets, order);
+}
 
+/// Writes an archive in one step, so that nobody ever sees half of it.
+pub fn save(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    sub_path: []const u8,
+    items: []const Item,
+    options: Options,
+    failure: *Failure,
+) !void {
+    const writer = try plan(arena, items, options, failure);
     var atomic = try dir.createFileAtomic(io, sub_path, .{
         .permissions = options.permissions,
         .make_path = true,

@@ -1415,10 +1415,6 @@ pub const panic: type = p: {
         break :p root.panic;
     }
     break :p switch (builtin.zig_backend) {
-        .stage2_loongarch => {
-            if (builtin.cpu.arch == .loongarch32) break :p std.debug.simple_panic;
-            break :p std.debug.FullPanic(std.debug.defaultPanic);
-        },
         .stage2_spirv => std.debug.no_panic,
         .stage2_llvm => {
             if (builtin.cpu.arch.isSpirv()) break :p std.debug.no_panic;
@@ -1427,6 +1423,20 @@ pub const panic: type = p: {
         else => std.debug.FullPanic(std.debug.defaultPanic),
     };
 };
+
+/// What `__emutls_get_address` wants to know about a thread-local variable, on systems without
+/// another way: the compiler calls that function wherever such a variable is used. `first` is what
+/// it holds when a thread begins.
+pub fn emulatedTls(comptime first: *const anyopaque, comptime size: usize, comptime alignment: usize) *anyopaque {
+    return &struct {
+        var about: extern struct { size: usize, alignment: usize, number: usize, first: *const anyopaque } = .{
+            .size = size,
+            .alignment = alignment,
+            .number = 0,
+            .first = first,
+        };
+    }.about;
+}
 
 pub noinline fn returnError() void {
     @branchHint(.unlikely);

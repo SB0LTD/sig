@@ -118,7 +118,7 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
-    mir.emitAll(lf, pt, func_index, atom_index, w, debug_output) catch |err| switch (err) {
+    mir.emitAll(lf, pt, func_index, atom_index, w, debug_output) catch |err| switch (@as(anyerror, err)) {
         error.AlreadyReported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
         else => return pt.zcu.codegenFail(pt.zcu.funcInfo(func_index).owner_nav, "machine code: {t}", .{err}),
     };
@@ -150,7 +150,9 @@ fn emitAll(
                 error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
                 else => return zcu.codegenFail(func.owner_nav, "debug information: {t}", .{err}),
             },
-            else => {},
+            .eh_frame => |d| try c.unwinding(d),
+            .dwarf2 => |dw| try c.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args),
+            .code_view, .none => {},
         }
         switch (debug_output) {
             inline .dwarf, .dwarf2 => |dw| {
@@ -187,7 +189,7 @@ fn emitAll(
                         column = 0;
                     }
                 }
-                try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
+                try dw.advanceLineAndPc(0, w.end - start - pc, true);
             },
             .code_view, .eh_frame, .none => {},
         }

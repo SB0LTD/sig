@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .small,
         }),
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
 
     const exe = b.addTest(.{
@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = .debug,
         }),
-        .zig_lib_dir = b.path("../../../lib"),
+        .sig_lib_dir = b.path("../../../lib"),
     });
     exe.root_module.addAnonymousImport("bootloader.elf", .{
         .root_source_file = bootloader.getEmittedBin(),

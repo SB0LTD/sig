@@ -61,6 +61,23 @@ pub fn next(gpa: Allocator, as: *Assemble, std_target: *const std.Target, messag
     }
 }
 
+/// All of `as` at once, as a file for ELF whatever the program becomes: the numbers of its relocations
+/// are known. `big`: data has its most significant byte first. Only if `have`.
+pub fn whole(gpa: Allocator, as: *const Assemble, big: bool, message: *assembler.Message) Error!assembler.Code {
+    const text = try substitute(gpa, as, std.mem.span(as.source), message);
+    defer gpa.free(text);
+    // The unwind tables know the frame already.
+    var start: usize = 0;
+    while (start < text.len) {
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = text[start..end];
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), ".cfi_")) @memset(line[0 .. std.mem.findScalar(u8, line, ';') orelse line.len], ' ');
+        start = end + 1;
+    }
+    return assembler.inlined(gpa, text, &.{}, .{ .arch = .aarch64, .format = .elf, .big = big }, message);
+}
+pub const have = assembler.have;
+
 /// Where the line of `all` with `begin` ends: at its newline or ';', but not at one in a string or
 /// a comment.
 fn lineEnd(all: []const u8, begin: usize) usize {

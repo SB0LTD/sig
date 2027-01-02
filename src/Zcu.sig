@@ -44,7 +44,6 @@ const Alignment = InternPool.Alignment;
 const AnalUnit = InternPool.AnalUnit;
 const BuiltinFn = std.sig.BuiltinFn;
 const codegen = @import("codegen.sig");
-const LlvmObject = @import("codegen/llvm.sig").Object;
 const debugLogScopeEnabled = @import("main.sig").debugLogScopeEnabled;
 const dev = @import("dev.sig");
 const Zoir = std.sig.Zoir;
@@ -65,16 +64,6 @@ comptime {
 /// General-purpose allocator. Used for both temporary and long-term storage.
 gpa: Allocator,
 comp: *Compilation,
-/// If the ZCU is emitting an LLVM object (i.e. we are using the LLVM backend), then this is the
-/// `LlvmObject` we are emitting to.
-llvm_object: ?LlvmObject.Ptr,
-/// The basename of the object file which will be emitted by LLVM for the ZCU. Once it is emitted,
-/// this object file is passed to the active linker implementation as an ordinary link input.
-/// Not part of `llvm_object` because that may have been destroyed by the time the linker runs.
-///
-/// For the full path, use `Compilation.resolveEmitPath` with `kind == .temp`.
-llvm_object_basename: ?[]const u8,
-
 /// Pointer to externally managed resource.
 root_mod: *Module,
 /// Normally, `main_mod` and `root_mod` are the same. The exception is `zig test`, in which
@@ -320,8 +309,10 @@ resolved_references: ?std.array_hash_map.Auto(AnalUnit, ?ResolvedReference),
 
 test_filters: []const []const u8,
 test_functions: std.array_hash_map.Auto(InternPool.Nav.Index, void),
-/// What `-ffuzz` counts, without LLVM. Allocated into `gpa`.
+/// What `-ffuzz` counts. Allocated into `gpa`.
 fuzz_points: std.ArrayList(@import("codegen/coverage.sig").Point),
+/// The same outside tests, and the guards of `-fsanitize-coverage-trace-pc-guard`.
+coverage: @import("codegen/coverage.sig").State = .{},
 
 global_assembly: std.array_hash_map.Auto(AnalUnit, []u8),
 
@@ -474,6 +465,7 @@ pub const StdLangDecl = enum {
     AddressSpace,
     CallingConvention,
     returnError,
+    emulatedTls,
     StackTrace,
     SourceLocation,
     CallModifier,
@@ -554,7 +546,7 @@ pub const StdLangDecl = enum {
     /// Determines what kind of validation will be done to the decl's value.
     pub fn kind(decl: StdLangDecl) enum { type, func, string } {
         return switch (decl) {
-            .returnError => .func,
+            .returnError, .emulatedTls => .func,
 
             .StackTrace,
             .CallingConvention,
@@ -2960,7 +2952,7 @@ pub fn init(zcu: *Zcu) void {
     zcu.initTracyPlots();
 }
 
-pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
+pub fn reset(zcu: *Zcu) Allocator.Error!void {
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const io = comp.io;
@@ -3063,34 +3055,6 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
         defer active.release();
         try active.pt.populateModuleRootTable();
     }
-
-    assert(zcu.llvm_object == null);
-    if (comp.config.use_llvm and
-        (comp.emit_bin != null or
-            comp.emit_asm != null or
-            comp.emit_llvm_ir != null or
-            comp.emit_llvm_bc != null or
-            log_llvm_ir: {
-                break :log_llvm_ir debugLogScopeEnabled("llvm-ir") or debugLogScopeEnabled("opt-llvm-ir");
-            }))
-    {
-        dev.check(.llvm_backend);
-        const llvm_arena = if (comp.config.incremental) comp.arena else arena;
-        zcu.llvm_object = try .create(llvm_arena, zcu);
-
-        const target = zcu.getTarget();
-        if (comp.emit_bin != null) switch (target.ofmt) {
-            .llvmbc, .llvmir => {},
-            else => zcu.llvm_object_basename = try std.sig.binNameAlloc(llvm_arena, .{
-                .root_name = try std.fmt.allocPrint(llvm_arena, "{s}_zcu", .{comp.root_name}),
-                .cpu_arch = target.cpu.arch,
-                .os_tag = target.os.tag,
-                .ofmt = target.ofmt,
-                .abi = target.abi,
-                .output_mode = .Obj,
-            }),
-        };
-    }
 }
 
 pub fn deinit(zcu: *Zcu) void {
@@ -3098,7 +3062,6 @@ pub fn deinit(zcu: *Zcu) void {
     const io = comp.io;
     const gpa = zcu.gpa;
     {
-        if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
         if (have_optimizer) if (zcu.inliner) |*in| in.deinit(gpa);
 
         zcu.global_zir_cache.handle.close(io);
@@ -4263,8 +4226,8 @@ pub const Feature = enum {
     /// of the fact that this pass is pure. Emit and link must be single-threaded, but are generally
     /// very fast, so that isn't a problem.
     ///
-    /// Unfortunately, some code generation implementations currently query and/or mutate linker state
-    /// or even (in the case of the LLVM backend) semantic analysis state. Such backends cannot be run
+    /// Unfortunately, some code generation implementations currently query and/or mutate linker
+    /// state. Such backends cannot be run
     /// in parallel with each other, with linking, or (potentially) with semantic analysis.
     ///
     /// Additionally, some backends continue to need the AIR in the "emit" stage, despite this pass
@@ -4283,7 +4246,7 @@ pub const Feature = enum {
 
 pub fn backendSupportsFeature(zcu: *const Zcu, comptime feature: Feature) bool {
     const target = &zcu.root_mod.resolved_target.result;
-    const backend = std.sig.compilerBackend(target, zcu.comp.config.use_llvm);
+    const backend = std.sig.compilerBackend(target);
     return target_util.backendSupportsFeature(backend, feature) and !target_util.lacksOptimizer(target, backend, feature);
 }
 
@@ -4869,7 +4832,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
     bad_backend: std.lang.CompilerBackend, // value is current backend
 } {
     const target = zcu.getTarget();
-    const backend = std.sig.compilerBackend(target, zcu.comp.config.use_llvm);
+    const backend = std.sig.compilerBackend(target);
     switch (cc) {
         .auto, .@"inline" => return .ok,
         .async => return .{ .bad_backend = backend }, // nothing supports async currently
@@ -4880,13 +4843,11 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
     }
     const backend_ok = ok: switch (backend) {
         .stage1 => unreachable,
-        .other => unreachable,
+        // The program is only checked, see `Config.resolve`.
+        .other => break :ok true,
         _ => unreachable,
 
-        .stage2_llvm => {
-            dev.check(.llvm_backend);
-            break :ok @import("codegen/llvm.sig").toLlvmCallConv(cc, target) != null;
-        },
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_c => {
             dev.check(.c_backend);
             if (target.cCallingConvention()) |default_c| {
@@ -4966,8 +4927,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
             dev.check(.arm_backend);
             break :ok switch (cc) {
                 .arm_aapcs, .arm_aapcs_vfp => |opts| opts.incoming_stack_alignment == null,
-                // To a microcontroller an ordinary function; elsewhere it needs another return.
-                .arm_interrupt => |opts| opts.incoming_stack_alignment == null and target.cpu.has(.arm, .mclass),
+                .arm_interrupt => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -4975,7 +4935,8 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_x86_64 => {
             dev.check(.x86_64_backend);
             break :ok switch (cc) {
-                .x86_64_sysv, .x86_64_win, .naked => true, // incoming stack alignment supported
+                .x86_64_sysv, .x86_64_win, .x86_64_interrupt, .naked => true, // incoming stack alignment supported
+                .x86_64_preserve_most => |opts| opts.incoming_stack_alignment == null,
                 else => false,
             };
         },
@@ -4983,6 +4944,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
             dev.check(.aarch64_backend);
             break :ok switch (cc) {
                 .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win, .naked => true,
+                .aarch64_vfabi, .aarch64_preserve_most => |opts| opts.incoming_stack_alignment == null,
                 else => false,
             };
         },
@@ -4996,6 +4958,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 .x86_fastcall,
                 .x86_thiscall,
                 .x86_thiscall_mingw,
+                .x86_interrupt,
                 .naked,
                 => true, // incoming stack alignment supported
                 else => false,
@@ -5010,8 +4973,10 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                     else => false,
                 },
                 .powerpc64, .powerpc64le => switch (cc) {
-                    // Not the older ABI, where the address of a function is that of a descriptor.
-                    .powerpc64_elf_v2 => |opts| opts.incoming_stack_alignment == null,
+                    // Each target has one of the two: in the older one the address of a function is that
+                    // of a description.
+                    .powerpc64_elf_v2 => |opts| opts.incoming_stack_alignment == null and !target_util.isElfv1(target),
+                    .powerpc64_elf => |opts| opts.incoming_stack_alignment == null and target_util.isElfv1(target),
                     .naked => true,
                     else => false,
                 },
@@ -5021,7 +4986,8 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_riscv64 => {
             dev.check(.riscv64_backend);
             break :ok switch (cc) {
-                .riscv64_lp64, .riscv32_ilp32 => |opts| opts.incoming_stack_alignment == null,
+                .riscv64_lp64, .riscv32_ilp32, .riscv64_preserve_most, .riscv32_preserve_most => |opts| opts.incoming_stack_alignment == null,
+                .riscv64_interrupt, .riscv32_interrupt => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -5077,7 +5043,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_m68k => {
             dev.check(.m68k_backend);
             break :ok switch (cc) {
-                .m68k_gnu, .m68k_sysv, .m68k_rtd => |opts| opts.incoming_stack_alignment == null,
+                .m68k_gnu, .m68k_sysv, .m68k_rtd, .m68k_interrupt => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -5086,6 +5052,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
             dev.check(.mips_backend);
             break :ok switch (cc) {
                 .mips_o32, .mips64_n64 => |opts| opts.incoming_stack_alignment == null,
+                .mips_interrupt => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -5933,6 +5900,8 @@ pub const CodegenTaskPool = struct {
         move_air: bool,
     ) Io.Cancelable!Index {
         const io = zcu.comp.io;
+        // The linker finishes none of them before C is done (Compilation/Lto.sig).
+        if (zcu.comp.lto_parts) |*x| x.sig_ready.set(io);
 
         // To avoid consuming an excessive amount of memory, there is a limit on the total number of AIR
         // bytes which can be in the codegen/link pipeline at one time. If we exceed this limit, we must

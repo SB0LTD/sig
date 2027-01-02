@@ -1,4 +1,4 @@
-# The linker for macOS with programs built without LLVM: built and read back on Linux, run on a Mac.
+# The linker for macOS with programs: built and read back on Linux, run on a Mac.
 name: macOS linker
 on:
   pull_request:
@@ -11,6 +11,7 @@ on:
       - 'src/opt/**'
       - 'test/link/macho/**'
       - 'ci/build-sb0-codegen.sh'
+      - 'ci/build-compiler.sh'
       - 'ci/fetch-zpm.sh'
       - 'ci/zpm.commit'
       - 'ci/test-macho.sh'
@@ -36,7 +37,7 @@ jobs:
         run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
       - name: Test the reader of the outputs
         run: '"$SIG" test test/link/macho/check.sig'
-      - name: Build the compiler without LLVM
+      - name: Build the compiler
         env:
           SIG_DEV: full # programs for x86-64 too, and the checker for this machine
         run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/compiler-cache"

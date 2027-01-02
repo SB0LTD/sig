@@ -1188,8 +1188,11 @@ fn expectEqualHexStrings(expected: []const u8, given: []const u8, assembly: []co
 
 const test_target: std.Target = target: {
     const os: std.Target.Os = .{ .tag = .linux, .version_range = .default(.x86_64, .linux, .musl) };
+    var cpu = std.Target.Cpu.baseline(.x86_64, os, .musl).?;
+    // The first x86-64 processors have no `fisttp`.
+    cpu.features.addFeature(@backingInt(std.Target.x86.Feature.sse3));
     break :target .{
-        .cpu = std.Target.Cpu.baseline(.x86_64, os, .musl).?,
+        .cpu = cpu,
         .os = os,
         .abi = .musl,
         .ofmt = .elf,

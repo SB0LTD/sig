@@ -3,7 +3,10 @@
 //! Architecture" (AAELF32).
 //!
 //! The lowest bit of a Thumb function's address is set, in the symbol table too: `value` below
-//! has it when the target is one. Little-endian only.
+//! has it when the target is one.
+//!
+//! Instructions have the least significant byte first in every program. With the other order for
+//! data (BE8), objects have their instructions in that order as well.
 
 const std = @import("std");
 const R = std.elf.R_ARM;
@@ -47,6 +50,17 @@ pub const Kind = enum {
             else => false,
         };
     }
+    /// How far the processor is ahead of a branch.
+    pub fn ahead(k: Kind) u64 {
+        return if (k.isThumb()) 4 else 8;
+    }
+    pub fn isThumb(k: Kind) bool {
+        return switch (k) {
+            .thumb_branch, .thumb_jump19, .thumb_jump11, .thumb_jump8 => true,
+            .thumb_movw, .thumb_movt, .thumb_movw_pc, .thumb_movt_pc => true,
+            .branch, .movw, .movt, .movw_pc, .movt_pc, .prel31 => false,
+        };
+    }
     pub fn size(k: Kind) usize {
         return switch (k) {
             .thumb_jump11, .thumb_jump8 => 2,
@@ -81,6 +95,23 @@ fn read16(b: []const u8) u32 {
 fn read32(b: []const u8) u32 {
     return std.mem.readInt(u32, b[0..4], .little);
 }
+/// A jump to anywhere, at a multiple of 4, for calls that do not reach as far: calls may change ip.
+/// `target` has the lowest bit of a Thumb function.
+pub const thunk_size = 16;
+pub fn thunk(from_thumb: bool, place: u32, target: u32, code: *[thunk_size]u8) void {
+    if (from_thumb) {
+        writeThumb(code[0..], 0xf8df_c008); // ldr.w ip, [pc, #8]
+        std.mem.writeInt(u16, code[4..6], 0x44fc, .little); // add ip, pc
+        std.mem.writeInt(u16, code[6..8], 0x4760, .little); // bx ip
+        writeThumb(code[8..], 0xbf00_bf00); // nop; nop
+        write32(code[12..], target -% (place +% 8));
+    } else {
+        write32(code[0..], 0xe59f_c004); // ldr ip, [pc, #4]
+        write32(code[4..], 0xe08c_c00f); // add ip, ip, pc
+        write32(code[8..], 0xe12f_ff1c); // bx ip
+        write32(code[12..], target -% (place +% 12));
+    }
+}
 fn write32(b: []u8, x: u32) void {
     std.mem.writeInt(u32, b[0..4], x, .little);
 }
@@ -98,8 +129,8 @@ fn signed(x: u32, comptime bits: u6) i32 {
 }
 
 /// The addend of a relocation in an `SHT.REL` section: what its bytes hold now, `at` in `bytes`.
-/// null: that is not inside them.
-pub fn implicitAddend(r: R, bytes: []const u8, at: u64) ?i64 {
+/// null: that is not inside them. `order`: the target's.
+pub fn implicitAddend(r: R, bytes: []const u8, at: u64, order: std.lang.Endian) ?i64 {
     const k = kind(r);
     const n: usize = switch (r) {
         .NONE, .V4BX => return 0,
@@ -108,7 +139,15 @@ pub fn implicitAddend(r: R, bytes: []const u8, at: u64) ?i64 {
         else => if (k) |x| x.size() else 4,
     };
     if (at > bytes.len or bytes.len - at < n) return null;
-    const b = bytes[@intCast(at)..];
+    var turned: [4]u8 = undefined;
+    const b: []const u8 = if (order == .little) bytes[@intCast(at)..] else b: {
+        @memcpy(turned[0..n], bytes[@intCast(at)..][0..n]);
+        // Thumb code consists of halves of a word.
+        const unit: usize = if (k != null and k.?.isThumb()) 2 else n;
+        var i: usize = 0;
+        while (i < n) : (i += unit) std.mem.reverse(u8, turned[i..][0..unit]);
+        break :b turned[0..n];
+    };
     switch (r) {
         .ABS16 => return std.mem.readInt(i16, b[0..2], .little),
         .ABS8 => return @as(i8, @bitCast(b[0])),
@@ -147,8 +186,9 @@ pub fn implicitAddend(r: R, bytes: []const u8, at: u64) ?i64 {
 
 /// Completes the instruction or word at `b`, which is at address `place`. `value` is the target
 /// and the addend; `nowhere`: the target is a weak symbol that nothing defines, and a call of it
-/// goes on behind itself. May be repeated with other values.
-pub fn apply(k: Kind, b: []u8, value0: u64, place0: u64, nowhere: bool) Error!void {
+/// goes on behind itself. May be repeated with other values. `order`: of data; that of instructions
+/// is `.little`.
+pub fn apply(k: Kind, b: []u8, value0: u64, place0: u64, nowhere: bool, order: std.lang.Endian) Error!void {
     const place: u32 = @truncate(place0);
     // The addend of a branch makes up for the processor being ahead of it.
     var value: u32 = @truncate(value0);
@@ -216,7 +256,8 @@ pub fn apply(k: Kind, b: []u8, value0: u64, place0: u64, nowhere: bool) Error!vo
         .prel31 => {
             const off = value -% place;
             if (signed(off, 31) != @as(i32, @bitCast(off))) return error.RelocationOverflow;
-            write32(b, (read32(b) & 0x8000_0000) | (off & 0x7fff_ffff));
+            const old = std.mem.readInt(u32, b[0..4], order);
+            std.mem.writeInt(u32, b[0..4], (old & 0x8000_0000) | (off & 0x7fff_ffff), order);
         },
     }
 }
@@ -233,13 +274,13 @@ const testing = std.testing;
 fn expectWord(k: Kind, before: u32, value: u32, place: u32, after: u32) !void {
     var b: [4]u8 = undefined;
     write32(&b, before);
-    try apply(k, &b, value, place, false);
+    try apply(k, &b, value, place, false, .little);
     try testing.expectEqual(after, read32(&b));
 }
 fn expectThumb(k: Kind, before: u32, value: u32, place: u32, after: u32) !void {
     var b: [4]u8 = undefined;
     writeThumb(&b, before);
-    try apply(k, &b, value, place, false);
+    try apply(k, &b, value, place, false, .little);
     try testing.expectEqual(after, readThumb(&b));
 }
 
@@ -254,14 +295,15 @@ test "ARM calls" {
     try expectWord(.branch, 0x1aff_fffe, 0x7000 - 8, 0x8000, 0x1aff_fbfe);
     var b: [4]u8 = undefined;
     write32(&b, 0xeaff_fffe);
-    try testing.expectError(error.RelocationMisaligned, apply(.branch, &b, 0x9001 - 8, 0x8000, false));
-    try testing.expectError(error.RelocationOverflow, apply(.branch, &b, 0x0300_0000, 0x8000, false));
+    try testing.expectError(error.RelocationMisaligned, apply(.branch, &b, 0x9001 - 8, 0x8000, false, .little));
+    try testing.expectError(error.RelocationOverflow, apply(.branch, &b, 0x0300_0000, 0x8000, false, .little));
     // Nobody there: on to the next instruction.
     write32(&b, 0xebff_fffe);
-    try apply(.branch, &b, 0, 0x8000, true);
+    try apply(.branch, &b, 0, 0x8000, true, .little);
     try testing.expectEqual(0xebff_ffff, read32(&b));
-    try testing.expectEqual(-8, implicitAddend(.CALL, &.{ 0xfe, 0xff, 0xff, 0xeb }, 0).?);
-    try testing.expectEqual(null, implicitAddend(.CALL, &.{ 0xfe, 0xff, 0xff, 0xeb }, 1));
+    try testing.expectEqual(-8, implicitAddend(.CALL, &.{ 0xfe, 0xff, 0xff, 0xeb }, 0, .little).?);
+    try testing.expectEqual(null, implicitAddend(.CALL, &.{ 0xfe, 0xff, 0xff, 0xeb }, 1, .little));
+    try testing.expectEqual(-8, implicitAddend(.CALL, &.{ 0xeb, 0xff, 0xff, 0xfe }, 0, .big).?);
 }
 
 test "Thumb calls" {
@@ -275,16 +317,16 @@ test "Thumb calls" {
     try expectThumb(.thumb_branch, 0xf7ff_bffe, 0x9001 -% 4, 0x8000, 0xf000_bffe);
     var b: [4]u8 = undefined;
     writeThumb(&b, 0xf7ff_bffe);
-    try testing.expectError(error.RelocationMisaligned, apply(.thumb_branch, &b, 0x9000 - 4, 0x8000, false));
+    try testing.expectError(error.RelocationMisaligned, apply(.thumb_branch, &b, 0x9000 - 4, 0x8000, false, .little));
     writeThumb(&b, 0xf7ff_fffe);
-    try testing.expectEqual(-4, implicitAddend(.THM_CALL, &b, 0).?);
-    try testing.expectError(error.RelocationOverflow, apply(.thumb_branch, &b, 0x0200_8001, 0x8000, false));
-    try apply(.thumb_branch, &b, 0, 0x8000, true);
-    try testing.expectEqual(0, implicitAddend(.THM_CALL, &b, 0).?);
+    try testing.expectEqual(-4, implicitAddend(.THM_CALL, &b, 0, .little).?);
+    try testing.expectError(error.RelocationOverflow, apply(.thumb_branch, &b, 0x0200_8001, 0x8000, false, .little));
+    try apply(.thumb_branch, &b, 0, 0x8000, true, .little);
+    try testing.expectEqual(0, implicitAddend(.THM_CALL, &b, 0, .little).?);
     // bne.w to itself: f47f affe.
     try expectThumb(.thumb_jump19, 0xf040_8000, 0x8001 -% 4, 0x8000, 0xf47f_affe);
     writeThumb(&b, 0xf47f_affe);
-    try testing.expectEqual(-4, implicitAddend(.THM_JUMP19, &b, 0).?);
+    try testing.expectEqual(-4, implicitAddend(.THM_JUMP19, &b, 0, .little).?);
 }
 
 test "ARM addresses in halves" {
@@ -297,6 +339,21 @@ test "ARM addresses in halves" {
     try expectThumb(.thumb_movt, 0xf2c0_0300, 0x89ab_0000, 0, 0xf6c8_13ab);
     var b: [4]u8 = undefined;
     writeThumb(&b, 0xf648_13ab);
-    try testing.expectEqual(@as(i16, @bitCast(@as(u16, 0x89ab))), implicitAddend(.THM_MOVW_ABS_NC, &b, 0).?);
+    try testing.expectEqual(@as(i16, @bitCast(@as(u16, 0x89ab))), implicitAddend(.THM_MOVW_ABS_NC, &b, 0, .little).?);
     try expectWord(.prel31, 0x8000_0000, 0x7ff0, 0x8000, 0xffff_fff0);
+    // The other order: every half for itself, and the words of the unwinder's table in a program.
+    try testing.expectEqual(-4, implicitAddend(.THM_CALL, &.{ 0xf7, 0xff, 0xff, 0xfe }, 0, .big).?);
+    try testing.expectEqual(0x0102, implicitAddend(.ABS16, &.{ 1, 2 }, 0, .big).?);
+    try testing.expectEqual(-16, implicitAddend(.PREL31, &.{ 0xff, 0xff, 0xff, 0xf0 }, 0, .big).?);
+    b = .{ 0x80, 0, 0, 0 };
+    try apply(.prel31, &b, 0x7ff0, 0x8000, false, .big);
+    try testing.expectEqual([4]u8{ 0xff, 0xff, 0xff, 0xf0 }, b);
+}
+
+test thunk {
+    var code: [thunk_size]u8 = undefined;
+    thunk(false, 0x8000, 0x0300_0001, &code);
+    try testing.expectEqual(0x0300_0001 - 0x800c, read32(code[12..]));
+    thunk(true, 0x8000, 0x0300_0000, &code);
+    try testing.expectEqual(0x0300_0000 - 0x8008, read32(code[12..]));
 }

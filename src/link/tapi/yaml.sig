@@ -22,7 +22,7 @@ pub const YamlError = error{
 } || ParseError || std.fmt.ParseIntError;
 
 pub const List = []Value;
-pub const Map = std.hash_map.String(Value);
+pub const Map = std.array_hash_map.String(Value);
 
 pub const Value = union(enum) {
     empty,
@@ -75,7 +75,7 @@ pub const Value = union(enum) {
                 const first = list[0];
                 if (first.isCompound()) {
                     for (list, 0..) |elem, i| {
-                        try writer.writeByteNTimes(' ', args.indentation);
+                        try writer.splatByteAll(' ', args.indentation);
                         try writer.writeAll("- ");
                         try elem.stringify(writer, .{
                             .indentation = args.indentation + 2,
@@ -108,7 +108,7 @@ pub const Value = union(enum) {
                     const value = entry.value_ptr.*;
 
                     if (!args.should_inline_first_key or i != 0) {
-                        try writer.writeByteNTimes(' ', args.indentation);
+                        try writer.splatByteAll(' ', args.indentation);
                     }
                     try writer.print("{s}: ", .{key});
 
@@ -154,8 +154,8 @@ pub const Value = union(enum) {
         } else if (node.cast(Node.Map)) |map| {
             // TODO use ContextAdapted HashMap and do not duplicate keys, intern
             // in a contiguous string buffer.
-            var out_map: std.hash_map.String(Value) = .empty;
-            try out_map.ensureUnusedCapacity(arena, math.cast(u32, map.values.items.len) orelse return error.Overflow);
+            var out_map: std.array_hash_map.String(Value) = .empty;
+            try out_map.ensureUnusedCapacity(arena, map.values.items.len);
 
             for (map.values.items) |entry| {
                 const key = try arena.dupe(u8, tree.getRaw(entry.key, entry.key));
@@ -191,6 +191,9 @@ pub const Value = union(enum) {
             }
 
             try_float: {
+                // 1.40 is a version, not 1.4.
+                if (mem.endsWith(u8, raw, "0") and mem.findScalar(u8, raw, '.') != null and
+                    !mem.endsWith(u8, raw, ".0")) break :try_float;
                 const float = std.fmt.parseFloat(f64, raw) catch break :try_float;
                 return Value{ .float = float };
             }
@@ -211,8 +214,8 @@ pub const Value = union(enum) {
             .float => return Value{ .float = math.lossyCast(f64, input) },
 
             .@"struct" => |info| if (info.is_tuple) {
-                var list: std.ArrayList(Value) = try .initCapacity(arena);
-                defer list.deinit();
+                var list: std.ArrayList(Value) = try .initCapacity(arena, info.field_names.len);
+                defer list.deinit(arena);
 
                 inline for (info.field_names) |field_name| {
                     if (try encode(arena, @field(input, field_name))) |value| {
@@ -222,9 +225,9 @@ pub const Value = union(enum) {
 
                 return Value{ .list = try list.toOwnedSlice(arena) };
             } else {
-                var map = Map.init(arena);
-                errdefer map.deinit();
-                try map.ensureTotalCapacity(info.field_names.len);
+                var map: Map = .empty;
+                errdefer map.deinit(arena);
+                try map.ensureTotalCapacity(arena, info.field_names.len);
 
                 inline for (info.field_names) |field_name| {
                     if (try encode(arena, @field(input, field_name))) |value| {
@@ -261,7 +264,7 @@ pub const Value = union(enum) {
                         return Value{ .string = try arena.dupe(u8, input) };
                     }
 
-                    var list: std.ArrayList(Value) = .initCapacity(input.len);
+                    var list: std.ArrayList(Value) = try .initCapacity(arena, input.len);
                     defer list.deinit(arena);
 
                     for (input) |elem| {

@@ -1,9 +1,9 @@
-#zig build-exe {
+#sig build-exe {
 --name switch_blocks
--Mroot=switch_blocks.zig
+-Mroot=switch_blocks.sig
 #}
 
-#write switch_blocks.zig {
+#write switch_blocks.sig {
 pub fn main() void {
     for (0..2) |i| {
         switch (i) {
@@ -21,13 +21,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file switch_blocks.zig --source-pattern-regexp '_ = &x;'
+(lldb) breakpoint set --file switch_blocks.sig --source-pattern-regexp '_ = &x;'
 Breakpoint 1: 2 locations.
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'switch_blocks', stop reason = breakpoint 1.1
-       frame #0: switch_blocks`switch_blocks.main at switch_blocks.zig:6:17
+       frame #0: switch_blocks`switch_blocks.main at switch_blocks.sig:6:17
 (lldb) frame variable --show-all-children
 i: usize = 0
 x: u32 = 123
@@ -35,7 +35,7 @@ x: u32 = 123
 Process ? resuming
 Process ? stopped
 * thread #1, name = 'switch_blocks', stop reason = breakpoint 1.2
-       frame #0: switch_blocks`switch_blocks.main at switch_blocks.zig:10:17
+       frame #0: switch_blocks`switch_blocks.main at switch_blocks.sig:10:17
 (lldb) frame variable --show-all-children
 i: usize = 1
 x: f32 = 4.5

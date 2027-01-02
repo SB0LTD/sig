@@ -1,9 +1,9 @@
-#zig build-exe {
+#sig build-exe {
 --name errors
--Mroot=errors.zig
+-Mroot=errors.sig
 #}
 
-#write errors.zig {
+#write errors.sig {
 const Errors = struct {
     const Zero = error{};
     const One = Zero || error{One};
@@ -26,13 +26,13 @@ pub fn main() void {
 #}
 #update
 #check lldb {
-(lldb) breakpoint set --file errors.zig --source-pattern-regexp '_ = errors;'
-Breakpoint 1: where = errors`errors.testErrors + ? at errors.zig:16:1, address = 0x?
+(lldb) breakpoint set --file errors.sig --source-pattern-regexp '_ = errors;'
+Breakpoint 1: where = errors`errors.testErrors + ? at errors.sig:16:1, address = 0x?
 (lldb) process launch
 Process ? launched: '**' (*)
 Process ? stopped
 * thread #1, name = 'errors', stop reason = breakpoint 1.1
-       frame #0: errors`errors.testErrors(errors=Errors @ 0x?) at errors.zig:16:1
+       frame #0: errors`errors.testErrors(errors=Errors @ 0x?) at errors.sig:16:1
 (lldb) expression --show-types -- Errors
 $0: type = struct {
   Zero: type = error {}

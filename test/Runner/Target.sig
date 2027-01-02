@@ -261,11 +261,7 @@ pub fn format(target: *const Target, w: *std.Io.Writer) std.Io.Writer.Error!void
 pub const CacheMode = enum { whole, incremental };
 pub const Backend = enum {
     /// Use the self-hosted code generation backend for this target.
-    /// Corresponds to `-fno-llvm -fno-lld`.
     selfhosted,
-    /// Use the LLVM backend.
-    /// Corresponds to `-fllvm -flld`.
-    llvm,
     /// Use the C backend. The output is compiled with `Sig cc`.
     /// Corresponds to `-ofmt=c`.
     cbe,
@@ -300,7 +296,7 @@ pub const UnwindTables = enum {
         };
     }
 };
-pub const Linker = enum { default, lld, old, new };
+pub const Linker = enum { default, old, new };
 pub const Linkage = enum { default, static, dynamic };
 pub const LinkLibc = enum { default, lc };
 pub const Strip = enum { default, nostrip, stripdebug, strip };

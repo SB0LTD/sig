@@ -110,8 +110,11 @@ pub fn FullPanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
         pub const call = panicFn;
         pub fn callFormat(first_return_address: ?usize, comptime format: []const u8, args: anytype) noreturn {
             @branchHint(.cold);
+            // Nobody would read the message.
+            if (use_trap_panic and &panicFn == &defaultPanic) @trap();
             const trunc_text = "...";
-            var buffer: [0x1000]u8 = undefined;
+            // All variables of a function for BPF have 4096 bytes, or 512 in the kernel.
+            var buffer: [if (builtin.cpu.arch.isBpf()) 0x100 else 0x1000]u8 = undefined;
             var writer: Writer = .fixed(&buffer);
             const message: []const u8 = if (writer.print(format, args)) |_| writer.buffered() else |_| m: {
                 // In this case, `NoSpaceLeft` will show up in the error return trace, which is
@@ -476,8 +479,6 @@ threadlocal var panic_stage: usize = 0;
 /// default panic handler, we will use a simpler implementation.
 const use_trap_panic = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
-    .stage2_loongarch => builtin.cpu.arch == .loongarch32,
-    .stage2_arm,
     .stage2_bpf,
     .stage2_spirv,
     => true,
@@ -972,7 +973,7 @@ fn writeTrace(
         // `addr` is the return address, which is *after* the function call.
         // Subtract 1 to get an address *in* the function call for a better source location.
         try printSourceAtAddress(io, &text_arena, di, t, .{
-            .address = addr -| StackIterator.ra_call_offset,
+            .address = stripInstructionPtrMarkerBits(addr) -| StackIterator.ra_call_offset,
             .resolve_inline_callers = resolve_inline_callers,
         });
     }
@@ -1515,7 +1516,7 @@ test printLineFromFile {
         aw.clearRetainingCapacity();
     }
     {
-        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "three_lines.sig" });
+        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "three_lines.zig" });
         defer gpa.free(path);
         try test_dir.dir.writeFile(io, .{
             .sub_path = "three_lines.zig",
@@ -1537,7 +1538,7 @@ test printLineFromFile {
     {
         const file = try test_dir.dir.createFile(io, "line_overlaps_page_boundary.zig", .{});
         defer file.close(io);
-        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "line_overlaps_page_boundary.sig" });
+        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "line_overlaps_page_boundary.zig" });
         defer gpa.free(path);
 
         const overlap = 10;
@@ -1556,7 +1557,7 @@ test printLineFromFile {
     {
         const file = try test_dir.dir.createFile(io, "file_ends_on_page_boundary.zig", .{});
         defer file.close(io);
-        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "file_ends_on_page_boundary.sig" });
+        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "file_ends_on_page_boundary.zig" });
         defer gpa.free(path);
 
         var file_writer = file.writer(io, &.{});
@@ -1570,7 +1571,7 @@ test printLineFromFile {
     {
         const file = try test_dir.dir.createFile(io, "very_long_first_line_spanning_multiple_pages.zig", .{});
         defer file.close(io);
-        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "very_long_first_line_spanning_multiple_pages.sig" });
+        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "very_long_first_line_spanning_multiple_pages.zig" });
         defer gpa.free(path);
 
         var file_writer = file.writer(io, &.{});
@@ -1598,7 +1599,7 @@ test printLineFromFile {
     {
         const file = try test_dir.dir.createFile(io, "file_of_newlines.zig", .{});
         defer file.close(io);
-        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "file_of_newlines.sig" });
+        const path = try Io.Dir.path.join(gpa, &.{ test_dir_path, "file_of_newlines.zig" });
         defer gpa.free(path);
 
         var file_writer = file.writer(io, &.{});

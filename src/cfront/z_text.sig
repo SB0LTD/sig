@@ -12,11 +12,12 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const more = @import("more_text.sig");
+const soft = @import("soft.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
 
@@ -137,7 +138,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -296,8 +297,7 @@ fn Text(comptime A: type) type {
                 if (A == Sparc) if (m.op == .gone) continue;
                 if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
                     t.loc = m.loc;
-                    const where = t.l.locs.items[m.loc - 1];
-                    try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                    try t.l.line(m.loc);
                 }
                 open = !A.ends(m, before);
                 before = m;
@@ -491,18 +491,21 @@ pub fn callText(m: *Module, name: []const u8) Error![]const u8 {
     return m.fmtText("\tcall {s}{s}\n", .{ name, if (far) "@plt" else "" });
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
+    try soft.run(l);
     if (m.arch == .s390x) {
         const conf: Z.cpu.Config = .{
             .saved_gp = machine.saved(m.arch).gp,
-            .saved_sse = machine.saved(m.arch).sse,
+            .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
             .distinct_ops = m.z.distinct_ops,
             .load_store_on_cond = m.z.load_store_on_cond,
             .miscellaneous_extensions_3 = m.z.miscellaneous_extensions_3,
-            .frame = true,
+            .frame = soft.keepsFrame(l),
             .varargs = l.va.on,
+            .floats = !m.o.soft,
+            .probe = m.o.probe,
         };
         try Z.cpu.select(f, s, conf);
         const T = Z.cpu.Target;
@@ -518,8 +521,9 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .popc = m.sparc.popc,
         .fmaf = m.sparc.fmaf,
         .vis3 = m.sparc.vis3,
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .varargs = l.va.on,
+        .probe = m.o.probe,
     };
     if (m.sparc.model == .v8 and !m.sparc.leon) try locked(l);
     if (m.sparc.model != .v9) {
@@ -538,7 +542,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
 
 /// V8 can only exchange a word, or set a byte. What several threads change goes through the library,
 /// and so does what they store: it has locks. (Numbers of 64 bits: see `machine.halvesOf`.)
-fn locked(l: *Lower) Error!void {
+fn locked(l: *Function) Error!void {
     const f = l.f;
     const c = machine.clobbers(l.m.arch, l.m.abi);
     const at = opt.ir.Loc.gp;
@@ -580,7 +584,7 @@ fn locked(l: *Lower) Error!void {
             const name = try l.m.fmtText("{s}_{d}", .{ base, n });
             const info = try f.newExtra(ir.Call.words + 2 * count);
             const back = i.op == .swap or i.op == .fetchadd;
-            f.extra[info..][0..ir.Call.words].* = .{ c.gp, c.sse, if (back) at(8) else none, none, 0, 0, 0, count };
+            f.extra[info..][0..ir.Call.words].* = .{ c.gp, c.sse, if (back) at(8) else none, none, 0, 0, 0, none, none, none, none, none, none, count };
             for (args[0..count], 0..) |x, k| f.extra[info + ir.Call.words + 2 * k ..][0..2].* = .{ x, at(@intCast(8 + k)) };
             const call: ir.Inst = .{ .op = .call, .ty = if (back) i.ty else .void, .aux = try l.m.library(name), .info = info, .loc = i.loc };
             f.has_call = true;
@@ -606,11 +610,12 @@ fn setTo(f: *ir.Func, v: ir.V, to: ir.Inst) void {
     i.next = old.next;
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf0: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);
     var r = r0;
+    var conf = conf0;
     r.used_gp |= l.touched_gp & saved.gp;
     r.used_sse |= l.touched_sse & saved.sse;
     if (l.dynamic) {
@@ -619,6 +624,7 @@ fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt
         if ((l.touched_gp >> @intCast(own)) & 1 != 0 or f.out_args > 1800) return error.Unsupported;
         r.used_gp |= (@as(u32, 1) << @intCast(own)) & saved.gp;
     }
+    conf.frame = conf.frame or try soft.usesStack(l, &r, saved.gp, saved.sse);
     const x: Around = try .begin(l);
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number, .pic = m.o.pic or m.o.pie };

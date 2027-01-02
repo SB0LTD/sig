@@ -1327,6 +1327,25 @@ DEFINE_LIBUNWIND_FUNCTION(__unw_getcontext)
   move     $a0, $zero  // UNW_ESUCCESS
   jr       $ra
 
+#elif defined(__m68k__)
+
+//
+// extern int __unw_getcontext(unw_context_t* thread_state)
+//
+// On entry:
+//  the return address is at (%sp), thread_state behind it
+//
+  .even
+DEFINE_LIBUNWIND_FUNCTION(__unw_getcontext)
+  move.l   4(%sp), %a0
+  movem.l  %d0-%d7/%a0-%a7, (%a0)
+  lea      4(%sp), %a1          // the caller's stack pointer behind the call
+  move.l   %a1, 60(%a0)
+  move.l   (%sp), 64(%a0)       // it goes on behind the call
+  fmovem.x %fp0-%fp7, 68(%a0)
+  moveq    #0, %d0              // UNW_ESUCCESS
+  rts
+
 #endif
 
 #ifdef __arm64ec__

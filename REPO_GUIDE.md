@@ -48,9 +48,9 @@ which is the single most important thing when navigating the codebase.
 ### 2.1 Main Compiler (the Zig fork) — `src/` + `lib/`
 
 This is the production compiler. It is a fork of the Zig compiler where every
-`.zig` source file has been renamed to `.sig`. It uses **LLVM 23.1.8** as its
-primary backend and supports the full Zig
-target matrix.
+`.zig` source file has been renamed to `.sig`. Its code
+generators, assemblers and linkers are its own, for the full Zig target matrix:
+no part of it is LLVM.
 
 | Subsystem | Location | What it does |
 |---|---|---|
@@ -63,7 +63,7 @@ target matrix.
 | Zcu (compilation unit) | `src/Zcu.sig`, `src/Zcu/` | Per-module state |
 | Codegen backends | `src/codegen/` | One subdirectory per target architecture (see §2.1.1) |
 | Linkers | `src/link/` | Output container writers (see §2.1.2) |
-| LLVM/Clang C++ bindings | `src/zig_llvm.cpp`, `src/zig_clang_*.cpp` | FFI into LLVM and Clang for codegen and C/C++ compilation |
+| C and C++ | `src/cfront/`, zpm's `src/cxx/` | The compiler for C, C++ and Objective-C, and its front end |
 | Target definitions | `lib/std/Target.sig`, `lib/std/Target/Query.sig` | The `Target`, `Os`, `Abi`, `Cpu` models — this is where target triples are parsed |
 | Standard library | `lib/std/` | The full Zig `std` ported to `.sig` |
 | Sig-specific std extensions | `lib/sig/` | Fixed-capacity containers, buffer-oriented I/O, JSON/tar/zip, OS wrappers — the zero-alloc standard library additions |
@@ -93,13 +93,13 @@ another IR:
 | Spork8 | `src/codegen/spork8/` | Custom 8-bit target |
 | WebAssembly | `src/codegen/wasm/` | wasm32/wasm64 |
 | C backend | `src/codegen/c/`, `src/codegen/c.sig` | Emits C source (used in bootstrap) |
-| LLVM backend | `src/codegen/llvm/`, `src/codegen/llvm.sig` | The primary release backend — LLVM 23.1.8 |
+| Optimizer | `src/codegen/opt.sig`, zpm's `src/opt/` | Optimized code for every architecture, used by the backends above |
 
 #### 2.1.2 Linkers (`src/link/`)
 
 | Linker | File(s) | Output format |
 |---|---|---|
-| ELF (vendored LLD) | `src/link/Elf.sig`, `src/link/Elf/`, `src/link/Lld.sig` | ELF objects/executables |
+| ELF | `src/link/Elf.sig`, `src/link/Elf/` | ELF objects/executables |
 | ELF2 (self-hosted) | `src/link/Elf2.sig` | New self-hosted ELF linker — used for Solana sBPF and SB0 |
 | Mach-O | `src/link/MachO.sig`, `src/link/MachO/` | macOS executables |
 | PE-COFF | `src/link/Coff.sig` | Windows executables |
@@ -172,23 +172,21 @@ The build graph is defined in `build.sig` at the repo root. It:
 
 1. Generates `config.sig` / `build_options.sig` (the `config:sig` step).
 2. Registers the repo's `std` module (`lib/std/std.sig`).
-3. Compiles the compiler itself (`src/main.sig` → `sig` binary), wiring in imports (`build_options`, `aro`, `std`).
-4. Optionally builds the LLVM pipeline (C++ sources → `zigcpp` archive → LLVM link step).
-5. Installs the `lib/` directory.
+3. Compiles the compiler itself (`src/main.sig` → `sig` binary), wiring in imports (`build_options`, `std` and the packages of zpm).
+4. Installs the `lib/` directory.
 
-Key options: `-Dno-lib`, `-Dno-bin`, `-Dstatic-llvm`, `-Denable-llvm`, `-Dstrip`,
-`-Dversion-string`, `-Dllvm-prefix`, `-Dcpp-compiler`, and LLVM target-feature
-flags.
+Key options: `-Dno-lib`, `-Dno-bin`, `-Dstrip`, `-Dversion-string`.
 
 ---
 
 ## 4. Bootstrap — `stage1/`
 
-Sig builds Sig. The bootstrap chain never uses upstream Zig to produce a Sig
-release:
+Sig builds Sig, never upstream Zig. A release starts from the released Sig named in
+`ci/bootstrap.env` (see §5). `stage1/` is a second way in, for a machine that has a C
+compiler and no Sig:
 
 ```
-zig1.wasm → zig1.c → zig1.exe → zig2.c → zig2.exe/bootstrap → sig release
+zig1.wasm → zig1.c → zig1 → zig2.c → zig2
 ```
 
 | File | Purpose |
@@ -196,13 +194,10 @@ zig1.wasm → zig1.c → zig1.exe → zig2.c → zig2.exe/bootstrap → sig rele
 | `stage1/zig1.wasm` | The immutable bootstrap seed (a WASM module) |
 | `stage1/wasm2c.c` | Compiles `zig1.wasm` to C (`zig1.c`) |
 | `stage1/wasm.h` / `stage1/wasm2c.c` | WASM runtime headers |
-| `stage1/config.zig.in` / `config.sig.in` | Config templates filled during bootstrap |
+| `stage1/config.sig.in` | Config template filled during bootstrap |
 | `stage1/zig.h` | Main C header for the bootstrap compiler |
 | `stage1/FuncGen.h` | C function generation for the bootstrap |
 | `stage1/InputStream.h` | Stream reader for bootstrap input |
-| `stage1/float_stubs.c` | Soft-float stubs for MSVC builds |
-| `stage1/win_undef_environ.h` | Windows-specific macro cleanup |
-| `stage1/compiler_rt_msvc_math.h` | MSVC math intrinsics |
 | `stage1/panic.h` | Panic handler for bootstrap |
 | `stage1/wasi.c` | WASI support for the bootstrap |
 
@@ -210,76 +205,66 @@ The bootstrap scripts at the root drive this:
 
 | File | Purpose |
 |---|---|
-| `bootstrap.sh` | Linux/macOS bootstrap |
-| `bootstrap.ps1` | Windows bootstrap |
-| `bootstrap.c` | C bootstrap driver |
-
-**Windows strategy** (from `AGENTS.md`): the C-backend bootstrap has Windows
-UB/runtime issues. Until fixed, Windows releases are **cross-compiled from the
-Linux bootstrap** with LLVM linked (`-fllvm -flld -target x86_64-windows`). Do
-not rely on the native Windows bootstrap for release output.
+| `bootstrap.sh` | Builds `sig-build` with an installed Sig, on Linux and macOS |
+| `bootstrap.ps1` | The same on Windows |
+| `bootstrap.c` | The way from `zig1.wasm` with a C compiler |
 
 ---
 
 ## 5. Release Pipeline — `.github/workflows/` + `ci/`
 
-The release train produces four LLVM-backed toolchains plus an SB0 native runner:
+The release train produces four toolchains, an SB0 native runner and a Solana program:
 
 | Target | Backend | Artifact |
 |---|---|---|
-| `x86_64-linux-musl` | Full LLVM 23.1.8 | `sig-x86_64-linux.tar.xz` |
-| `aarch64-linux-musl` | Full LLVM 23.1.8 | `sig-aarch64-linux.tar.xz` |
-| `aarch64-macos-none` | Full LLVM 23.1.8 | `sig-aarch64-macos.tar.xz` |
-| `x86_64-windows-gnu` | Full LLVM 23.1.8 | `sig-x86_64-windows.zip` |
+| `x86_64-linux-musl` | Sig's own | `sig-x86_64-linux.tar.xz` |
+| `aarch64-linux-musl` | Sig's own | `sig-aarch64-linux.tar.xz` |
+| `aarch64-macos-none` | Sig's own | `sig-aarch64-macos.tar.xz` |
+| `x86_64-windows-gnu` | Sig's own | `sig-x86_64-windows.zip` |
 | `aarch64-sb0` | Native allocator-free | `sig-aarch64-sb0-runner.sb0k` |
+| `sbf-solana-solana` | Sig's own | `sbpf-solana-program.so` |
+
+The released Sig builds generation 1, that builds generation 2 and that builds
+generation 3. Generations 2 and 3 must be equal. Generation 2 cross-compiles the
+other three compilers. No LLVM, C++ compiler or CMake takes part.
 
 ### 5.1 Workflows
 
 | Workflow | Purpose |
 |---|---|
-| `build-llvm.yaml` | Builds the 7 immutable LLVM 23.1.8 closures |
-| `build-bootstrap.yaml` | Builds the 4 verified host bootstraps |
-| `release.yaml` | Full release train — compiles, verifies, packages, publishes |
-| `release-nollvm.yaml` | No-LLVM release (for SB0/native targets) |
-| `finalize-bootstrap-release.yaml` | Finalizes and publishes bootstrap artifacts |
+| `compilers.yml` | Builds the four compilers from a checkout; the other workflows call it |
+| `release.yaml` | Builds, packages, tests on each platform and publishes a release |
+| `backends.yml` | Language tests of the code generators for each architecture |
+| `arm64-systems.yml` | The ARM64 backend on Linux, Windows and macOS |
+| `macho.yml` | The linker for macOS |
 | `regen-zig1-wasm.yaml` | Regenerates the `zig1.wasm` bootstrap seed |
 | `sig-sync.yaml` | Merges upstream Zig commits onto the review branch `sig-sync/upstream` |
 | `test-build-runner.yaml` | Tests the `sig_build` runner |
-| `test-preservation.yaml` | Ensures the test suite is preserved across syncs |
 | `self-test-runner.yml` | Self-test runner |
 | `no-libc-runtime.yml` | Freestanding/no-libc runtime tests |
 
 ### 5.2 CI scripts (`ci/`)
 
-Per-platform build and test scripts:
-
-| Script | Target |
+| Script | Purpose |
 |---|---|
-| `ci/aarch64-linux-{debug,release}.sh` | AArch64 Linux |
-| `ci/aarch64-macos-{debug,release}.sh` | AArch64 macOS |
-| `ci/aarch64-freebsd-{debug,release}.sh` | AArch64 FreeBSD |
-| `ci/aarch64-netbsd-{debug,release}.sh` | AArch64 NetBSD |
-| `ci/aarch64-openbsd-{debug,release}.sh` | AArch64 OpenBSD |
-| `ci/aarch64-windows-{debug,release}.ps1` | AArch64 Windows |
-| `ci/loongarch64-linux-{debug,release}.sh` | LoongArch64 Linux |
-| `ci/powerpc64le-linux-{debug,release}.sh` | PowerPC64LE Linux |
+| `ci/install-bootstrap.sh` | Installs the released Sig of `ci/bootstrap.env` |
+| `ci/build-compiler.sh` | Builds one compiler for one target |
+| `ci/fetch-zpm.sh` | Fetches the zpm commit in `ci/zpm.commit` |
+| `ci/package-release.sh`, `ci/verify-release.sh` | Archive of one platform, and its test |
+| `ci/test-*.sh` | Tests of a backend, a linker or a target |
 | `ci/build-sb0-codegen.sh` | SB0 codegen build |
-| `ci/build-self-hosted-release.sh` | Self-hosted release build |
-| `ci/finalize-bootstrap-release.sh` | Bootstrap release finalization |
 | `ci/prove-native-build.{sh,ps1}` | Native build proof |
 | `ci/normalize-sovereign.sh` | Sovereign source normalization |
 
-CI fixtures live in `ci/fixtures/native-build/`, and LLVM patches in
-`ci/patches/`.
+CI fixtures live in `ci/fixtures/`.
 
 **CI/CD rules** (from `AGENTS.md`):
 - Never cancel running workflows. Push fixes and trigger a new run.
-- Jobs that download/build LLVM must free disk space first (see the cleanup block in `AGENTS.md`).
-- Prefer zstd level 19 for large LLVM artifacts.
+- Prefer zstd level 19 for large artifacts.
 
 ---
 
-## 6. Test Suite — `test/` + `tests/`
+## 6. Test Suite — `test/`
 
 ### 6.1 Main test tree (`test/`)
 
@@ -321,14 +306,6 @@ SB0-specific probes (exercising the zero-alloc AArch64 backend):
 | `test/sb0_target_contract.sig` | Target contract conformance |
 | `test/sbpf_solana_entrypoint_probe.sig` | Solana sBPF entrypoint |
 
-### 6.2 Integration tests (`tests/`)
-
-| File | Purpose |
-|---|---|
-| `tests/test-bootstrap-build-exe.ps1` | Bootstrap build-exe verification |
-| `tests/test-cross-compile-windows.sh` | Windows cross-compile verification |
-| `tests/bug-condition-exploration.ps1` | Bug reproduction harness |
-
 ---
 
 ## 7. Tools — `tools/`
@@ -345,11 +322,10 @@ SB0-specific probes (exercising the zero-alloc AArch64 backend):
 |---|---|
 | `tools/gen_spirv_spec.sig` | Generates the SPIR-V spec from the registry |
 | `tools/gen_loongarch_encoding.sig` | LoongArch instruction encoding |
-| `tools/gen_outline_atomics.sig` | Outline atomics generation |
 | `tools/gen_parser_oracle.sig` | Parser oracle generation |
 | `tools/gen_stubs.sig` | Stub generation |
-| `tools/update_cpu_features.sig` | CPU feature database updater |
-| `tools/update_clang_options.sig` | Clang option database updater |
+| `tools/update_cpu_features.sig` | CPU feature database updater, a maintainer's tool: it needs `llvm-tblgen` |
+| `tools/update_clang_options.sig` | Updater of the list of C command line options, a maintainer's tool: it needs `llvm-tblgen` |
 | `tools/update-linux-headers.sig` | Linux header sync |
 | `tools/update_glibc.sig` | glibc header sync |
 | `tools/update_mingw.sig` | MinGW header sync |
@@ -397,7 +373,7 @@ contract document:
 |---|---|---|
 | `compiler/SB0_ABI_TARGET.md` | `aarch64-sb0` | Consolidated SB0 native userspace ABI. SB0X (userspace) and SB0K (kernel) are artifact kinds, not separate OS targets. Reserves `x18`. Trap wrappers use `svc #0`. Output is the native SB0 flat image, not ELF/PE. |
 | `compiler/SB0_NATIVE_RUNNER.md` | SB0K runner | The wire contract for the SB0 native runner that boots as the compiler service under QEMU. Request/response format, fixed-capacity pipeline. |
-| `compiler/SBPF_SOLANA_TARGET.md` | `sbf-solana-solana` | Solana sBPF on-chain programs. First-class target via `-target sbf-solana-solana -mcpu sbpfv3`. Self-hosted ELF linker (not LLD). Float-free, no-`compiler_rt` profile. SIMD-0178 static syscalls. |
+| `compiler/SBPF_SOLANA_TARGET.md` | `sbf-solana-solana` | Solana sBPF on-chain programs. First-class target via `-target sbf-solana-solana -mcpu sbpfv3`. Linked by `src/link/Elf2.sig`. SIMD-0178 static syscalls. |
 | `compiler/ANDROID_SDK_ROADMAP.md` | Android (planned) | Roadmap for Android SDK support. Main compiler already has the target machinery; zero-alloc compiler and build drivers are the gap. |
 
 ---
@@ -414,7 +390,6 @@ Sig takes upstream Zig's commits in through a review branch:
 - `ci/normalize-sovereign.sh` ensures the repo stays sovereign (no `.zig` source
   files tracked; bootstrap and release use Sig, not upstream Zig).
 
-The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 `.github/branch-protection.yml` enforces branch rules.
 
 ---
@@ -427,14 +402,11 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build.sig.zon` | Package manifest (dependencies, paths) |
 | `build_wasm.sig` | WASM build configuration |
 | `bootstrap.sh` / `bootstrap.ps1` / `bootstrap.c` | Bootstrap scripts (platform-specific) |
-| `build-llvm-local.ps1` | Local LLVM build helper |
-| `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
-| `cmake/` | CMake modules |
 | `CHANGELOG.md` | Release history (0.2.0 → 0.7.1) |
 | `README.md` | Project readme (what Sig is, install, first program) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |
-| `AGENTS.md` | Agent guide (bootstrap rules, Windows strategy, CI/CD rules, specs to preserve, SB0 target) |
+| `AGENTS.md` | Agent guide (bootstrap rules, CI/CD rules, specs to preserve, SB0 target) |
 | `.gitattributes` / `.gitignore` / `.graphifyignore` / `.mailmap` | Git config |
 | `main.exe` / `sig.lib` / `sig.ico` / `sig.rc` / `sig.png` | Windows resource files and build artifacts |
 | `ci-log.txt` / `ci-out.txt` | CI log captures |

@@ -7,9 +7,10 @@ const opt = @import("sig_opt");
 const ir = opt.ir;
 const arm64 = opt.arm64;
 const as = arm64.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const x86_64 = @import("x86_64_text.sig");
+const soft = @import("soft.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
 
@@ -17,7 +18,7 @@ const sp = as.sp;
 const fp = 29;
 
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     /// Windows wants the registers of a variadic function right below the arguments on the stack.
@@ -27,6 +28,7 @@ const Text = struct {
     left: u32,
     phase: enum { first, pointer, saves, frame, body, epilogue } = .first,
     open: bool = true,
+    ends: bool = false,
     loc: u32 = 0,
 
     fn p(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
@@ -42,6 +44,13 @@ const Text = struct {
         try t.p("\t.inst 0x{x:0>8}\n", .{as.encode(m, m.imm) catch return error.Unsupported});
     }
 
+    /// What follows is the end of the function.
+    pub fn leaving(t: *Text) void {
+        t.ends = true;
+    }
+    pub fn point(t: *Text, _: u32, less: bool) Error!void {
+        return t.l.point(less);
+    }
     pub fn guardBegin(t: *Text) Error!void {
         const x = t.l.pads orelse return error.Unsupported;
         return x.mark(t.m, t.number, false);
@@ -106,6 +115,12 @@ const Text = struct {
     fn prologue(t: *Text, m: as.M) Error!void {
         switch (t.phase) {
             .first => {
+                if (m.op == .hint) {
+                    if (m.imm == as.Hint.pacibsp) try t.cfi("\t.cfi_b_key_frame\n", .{});
+                    try t.word(m);
+                    if (m.imm != as.Hint.bti_c) try t.cfi("\t.cfi_negate_ra_state\n", .{});
+                    return t.seh("\t.seh_nop\n", .{});
+                }
                 if (m.op != .stp_pre) return error.Unsupported;
                 if (t.home) try t.p("\tsub sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
                 try t.p("\tstp x29, x30, [sp, #-16]!\n", .{});
@@ -129,7 +144,8 @@ const Text = struct {
                 else => return error.Unsupported,
             },
             .frame => {
-                try t.word(m);
+                // The end of the loop that touches every page.
+                if (m.op == .cbnz) try t.p("\tcbnz x{d}, .-{d}\n", .{ m.a, -4 * m.imm }) else try t.word(m);
                 if (m.op == .sub_imm and m.d == sp and m.a == sp)
                     try t.seh("\t.seh_stackalloc {d}\n", .{m.imm << @intCast(m.shift)})
                 else
@@ -155,6 +171,10 @@ const Text = struct {
                 try t.cfi("\t.cfi_def_cfa sp, 0\n\t.cfi_restore x30\n\t.cfi_restore x29\n", .{});
                 if (t.home) try t.p("\tadd sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
             },
+            .hint => {
+                try t.word(m);
+                try t.cfi("\t.cfi_negate_ra_state\n", .{});
+            },
             .ret, .br => {
                 try t.seh("\t.seh_endepilogue\n", .{});
                 if (m.op == .br) try t.p("\tbr x{d}\n", .{m.a}) else try t.p("\tret\n", .{});
@@ -162,6 +182,7 @@ const Text = struct {
                 try t.cfi("\t.cfi_restore_state\n", .{});
                 t.phase = .body;
                 t.open = false;
+                t.ends = false;
             },
             else => return error.Unsupported,
         }
@@ -182,16 +203,16 @@ const Text = struct {
         }
         if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
             t.loc = m.loc;
-            const at = t.l.locs.items[m.loc - 1];
-            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+            try t.l.line(m.loc);
         }
-        // Only the end of a function moves the stack pointer. Where it starts with loads they may
+        // The end of a function moves the stack pointer. Where it starts with loads they may
         // still count as the body: the registers are in memory until the stack pointer moves.
-        if (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp)) {
+        if (t.ends and (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp))) {
             try t.seh("\t.seh_startepilogue\n", .{});
             t.phase = .epilogue;
             return t.epilogue(m);
         }
+        if (m.op == .ret or m.op == .br) t.ends = false;
         t.open = switch (m.op) {
             .b, .ret, .br, .brk => false,
             else => true,
@@ -220,7 +241,10 @@ const Text = struct {
             .bl => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tbl {s}\n", .{s.text}),
+                    .direct => if (t.m.o.code_model == .large) {
+                        try t.address(16, s, 0);
+                        try t.p("\tblr x16\n", .{});
+                    } else try t.p("\tbl {s}\n", .{s.text}),
                     .indirect => {
                         try t.address(16, s, 0);
                         try t.p("\tblr x16\n", .{});
@@ -238,6 +262,22 @@ const Text = struct {
         const macho = t.m.format == .macho;
         switch (s.kind) {
             .direct => {
+                switch (t.m.o.code_model) {
+                    .tiny => {
+                        try t.p("\tadr x{d}, {s}", .{ d, s.text });
+                        try t.plus(off);
+                        return t.p("\n", .{});
+                    },
+                    .large => {
+                        for ([_][]const u8{ "g3", "g2_nc", "g1_nc", "g0_nc" }, 0..) |part, i| {
+                            try t.p("\t{s} x{d}, #:abs_{s}:{s}", .{ if (i == 0) "movz" else "movk", d, part, s.text });
+                            try t.plus(off);
+                            try t.p("\n", .{});
+                        }
+                        return;
+                    },
+                    else => {},
+                }
                 const page = if (macho) "@PAGE" else "";
                 const rest = if (macho) "@PAGEOFF" else "";
                 try t.p("\tadrp x{d}, {s}{s}", .{ d, s.text, page });
@@ -272,19 +312,33 @@ fn number(n: u8) []const u8 {
     return names[n & 31];
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
-    const conf: arm64.Config = .{
+    try soft.run(l);
+    const general = soft.isGeneral(l);
+    if (general) try opt.softfloat.countBits(f);
+    var conf: arm64.Config = .{
+        .general = general,
         .lse = m.lse,
-        .frame = true,
-        .probe = m.format == .coff,
+        .frame = soft.keepsFrame(l),
+        .probe = m.o.probe or m.format == .coff,
         .dynamic = l.dynamic,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
+        .sign = switch (m.o.branches.sign) {
+            .none => .none,
+            .stored => .stored,
+            .all => .all,
+        },
+        .key_b = m.o.branches.key_b,
     };
+    if (conf.dynamic) try opt.overalign.run(f, 16);
     try arm64.select(f, s);
     var r = try opt.regalloc.For(arm64.Target).run(f, s, conf);
     r.used_gp |= l.touched_gp & conf.saved_gp;
     r.used_sse |= l.touched_sse & conf.saved_sse;
+    conf.frame = conf.frame or try soft.usesStack(l, &r, conf.saved_gp, conf.saved_sse);
     const n: u32 = @as(u32, @popCount(r.used_gp & conf.saved_gp)) + @popCount(r.used_sse & conf.saved_sse);
 
     const x: Around = try .begin(l);
@@ -298,6 +352,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .left = n,
     };
     try arm64.run(f, s, conf, &r, &t);
+    if (t.home) f.built.?.size += 64;
     if (t.open) try m.print("\tbrk #1\n", .{});
     try x.end(l);
 }

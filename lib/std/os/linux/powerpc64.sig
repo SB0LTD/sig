@@ -201,7 +201,7 @@ pub fn clone() callconv(.naked) u64 {
         \\ # create initial stack frame for new thread
         \\ clrrdi 4, 4, 4
         \\ li     0, 0
-        \\ stdu   0,-32(4)
+        \\ stdu   0,-112(4)
         \\
         \\ # save fn and arg to child stack
         \\ std    3,  8(4)
@@ -237,6 +237,15 @@ pub fn clone() callconv(.naked) u64 {
         \\ # call fn(arg)
         \\ ld     3, 16(1)
         \\ ld    12,  8(1)
+    );
+    // ELFv1: the address is that of a description, with the code, its ToC and a word for other languages.
+    if (comptime builtin.target.cCallingConvention().? != .powerpc64_elf_v2) asm volatile (
+        \\ ld     0,  0(12)
+        \\ ld    11, 16(12)
+        \\ ld     2,  8(12)
+        \\ mr    12, 0
+    );
+    asm volatile (
         \\ mtctr 12
         \\ bctrl
         \\

@@ -13,7 +13,7 @@ const ir = opt.ir;
 const none = ir.none;
 const cpu = opt.wasm;
 const as = cpu.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const Around = @import("x86_64_text.sig").Around;
@@ -25,7 +25,7 @@ pub const with_locals = "@LOCALS@";
 const Text = struct {
     pub const Fail = Error;
 
-    l: *Lower,
+    l: *Function,
     m: *Module,
     items: std.ArrayList(as.M) = .empty,
     locals: std.ArrayList(as.Val) = .empty,
@@ -77,8 +77,7 @@ const Text = struct {
         for (list[0 .. list.len - 1]) |*i| {
             if (i.loc != t.loc and i.loc != 0 and t.m.o.debug_lines) {
                 t.loc = i.loc;
-                const where = t.l.locs.items[i.loc - 1];
-                try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(where.file), where.line });
+                try t.l.line(i.loc);
             }
             if (t.blobOf(i)) |text| {
                 if (std.mem.cutPrefix(u8, text, with_locals)) |rest| {
@@ -156,6 +155,14 @@ const Text = struct {
             .f32 => try t.p("\t{s} {s}\n", .{ name, number(f32, u32, @truncate(@as(u64, @bitCast(i.imm))), &digits) }),
             .f64 => try t.p("\t{s} {s}\n", .{ name, number(f64, u64, @bitCast(i.imm), &digits) }),
             .v128 => try t.p("\t{s} {d}, {d}\n", .{ name, i.imm, i.high }),
+            .lanes => {
+                try t.p("\t{s} ", .{name});
+                for (0..16) |k| {
+                    const half: u64 = @bitCast(if (k < 8) i.imm else i.high);
+                    try t.p("{s}{d}", .{ if (k == 0) "" else ", ", (half >> @intCast(8 * (k % 8))) & 0xff });
+                }
+                try t.p("\n", .{});
+            },
             .memory => try t.p("\t{s} 0\n", .{name}),
             .memories => try t.p("\t{s} 0, 0\n", .{name}),
             .valtypes => return error.Unsupported,
@@ -222,15 +229,14 @@ pub fn end(m: *Module) Error!void {
     for (list) |x| try m.print("\t.int8 43\n\t.int8 {d}\n\t.ascii \"{s}\"\n", .{ x.len, x });
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     // So that there is a frame to come back from: the stack pointer is set at the end.
     if (l.dynamic) f.slots[try f.newSlot(1, 0)].keep = true;
     const name = try m.quoted(l.g.link);
-    // C++ has said it already.
-    if (!m.signatures.contains(name)) try Lower.declared(m, l.g, true);
-    const own = m.signatures.getPtr(name).?;
+    // The front end has said its type.
+    const own = m.signatures.getPtr(name) orelse return error.Unsupported;
     own.here = true;
     const params = own.params;
     const type_ = own.*;

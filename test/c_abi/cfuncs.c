@@ -58,6 +58,10 @@ static void assert_or_panic(bool ok) {
 #  define ZIG_NO_I128
 #endif
 
+#if defined(__m68k__) || (defined(__sparc__) && !defined(__arch64__)) || (defined(__loongarch__) && __loongarch_grlen == 32)
+#  define ZIG_NO_I128
+#endif
+
 #ifdef __i386__
 #  define ZIG_NO_COMPLEX
 #endif
@@ -123,6 +127,10 @@ static void assert_or_panic(bool ok) {
 #endif
 
 #ifdef __powerpc__
+#define ZIG_NO_RAW_F16
+#endif
+
+#if defined(__m68k__) || defined(__sparc__)
 #define ZIG_NO_RAW_F16
 #endif
 
@@ -413,7 +421,9 @@ void c_test_longdouble(void) {
 #ifndef __loongarch__
 #ifndef __mips__
 #ifndef ZIG_PPC64
-#if !(defined(__i386__) && defined(_WIN32))
+// These have a convention only here; see have_bool_vectors in main.sig.
+#if ((defined(__aarch64__) || defined(__riscv)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(__arm__) || defined(ZIG_PPC32) || defined(__s390x__) || \
+    ((defined(__i386__) || defined(__x86_64__)) && !defined(_WIN32))
 
 typedef bool Vector_2_bool __attribute__((ext_vector_type(2)));
 
@@ -15880,7 +15890,26 @@ struct SplitStructMixed zig_ret_split_struct_mixed();
 
 struct BigStruct zig_big_struct_both(struct BigStruct);
 
+// Two doubles fit in registers only as named arguments: RISC-V and LoongArch of 32 bits pass these
+// by their address.
+struct VaPair { double x, y; };
+static void va_pairs(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++) {
+        struct VaPair p = va_arg(ap, struct VaPair);
+        assert_or_panic(p.x == i + 0.5);
+        assert_or_panic(p.y == -i);
+        assert_or_panic(va_arg(ap, int) == 7 * i);
+    }
+    va_end(ap);
+}
+
 void run_c_tests(void) {
+    {
+        void (*volatile call)(int, ...) = va_pairs;
+        call(3, (struct VaPair){0.5, 0}, 0, (struct VaPair){1.5, -1}, 7, (struct VaPair){2.5, -2}, 14);
+    }
     zig_u8(0xff);
     zig_u16(0xfffe);
     zig_u32(0xfffffffd);
@@ -15997,7 +16026,7 @@ void run_c_tests(void) {
     }
 
 #ifndef __hexagon__
-#ifndef __i386__
+#if !defined(__i386__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
@@ -16025,7 +16054,7 @@ void run_c_tests(void) {
 #endif
 
 #ifndef __hexagon__
-#ifndef __i386__
+#if !defined(__i386__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
@@ -16039,7 +16068,7 @@ void run_c_tests(void) {
 #endif
 #endif
 
-#ifndef __hexagon__
+#if !defined(__hexagon__) && !defined(__m68k__)
 #ifndef __loongarch__
 #ifndef ZIG_MIPS64
 #ifndef ZIG_PPC32
@@ -16724,7 +16753,7 @@ struct ByRef __attribute__((sysv_abi)) c_explict_sys_v(struct ByRef in) {
 }
 #endif
 
-#if defined __x86_64__ || defined __aarch64__ || defined __loongarch__
+#if __has_attribute(preserve_none) && (defined __x86_64__ || defined __aarch64__ || defined __loongarch__)
 int __attribute__((preserve_none)) c_preserve_none(int x) {
     return x + 1;
 }
@@ -16734,7 +16763,7 @@ void c_preserve_none_check(void) {
 }
 #endif
 
-#if defined __x86_64__ || defined __aarch64__ || defined __riscv || defined __loongarch__
+#if __has_attribute(preserve_most) && (defined __x86_64__ || defined __aarch64__ || defined __riscv || defined __loongarch__)
 int __attribute__((preserve_most)) c_preserve_most(int x) {
     return x + 1;
 }

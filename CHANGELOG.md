@@ -6,30 +6,125 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 
 ## [Unreleased]
 
+Sig no longer contains or uses LLVM, Clang or LLD. Sig alone builds every release, and a release
+reproduces itself.
+
+### Removed
+- `-fllvm`, `-flld`, `-fclang`, `-femit-llvm-*` and the commands `clang`, `ld.lld` and `wasm-ld` are errors.
+  The `-fno-` forms do nothing. `std.sig.llvm` is gone.
+- Targets that only LLVM had: Hexagon, Lanai, MSP430, NVPTX, AMD GCN, VE, XCore, ARC, C-SKY, Xtensa and
+  PA-RISC. They give a clear error, and so does x86-64 with pointers of 32 bits (x32).
+
+### Changed
+- C files no longer go through Aro: C is a mode of the C++ front end in zpm (`src/cxx`).
+- The C source of the bootstrap is half as large: `zig2` has the code generator and the linker of its own
+  computer only. GCC gets through it with 5 GB of memory.
+- The newer ELF linker is the default for every ELF target. It links about three times as fast.
+  `-fno-new-linker` picks the older one.
+- M68k: `long double` has 80 bits (an ABI change).
+- macOS: `-fincremental` no longer picks the unfinished linker, which crashed. Programs built without it
+  have no room for updates in them, and are up to half as large. The compiler for a Mac links in a third
+  of the time.
+- Linker options that Sig does not implement are errors. They were ignored before.
+- Optimized programs no longer contain functions that nothing refers to, mostly those that were copied
+  into all their callers. `--no-gc-sections` keeps them.
+- x86-64: jumps take two bytes where that is enough.
+
 ### Added
-- An optimizer of our own for x86-64 and ARM64 (SB0), written in Sig and free of allocators. It
-  lives in zpm (`src/opt`), and release builds take it from the commit in
-  `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
-  values in registers, repeated work removed, loops over arrays on vectors. LLVM
-  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
-  covers atomics, integers up to 128 bits and thread-local variables.
-- Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
-  with threads and thread-local variables. Before, this backend made programs only for SB0.
-- ARM64 programs built without LLVM copy and compare memory in blocks, no longer byte by byte.
-- Without LLVM and LLD, optimized and Debug programs for Linux on x86, ARM and Thumb, RISC-V (32 and
-  64 bits), LoongArch, PowerPC, MIPS, s390x, SPARC and 68000, for WebAssembly, AVR and Solana, and for
-  32-bit Windows. Debuggers see their lines and variables.
-- C and C++ files compile without Clang (`-fno-llvm`), with a front end of our own: C through Aro, C++ in
-  zpm (`src/cxx`). It builds musl, libc++, libc++abi and libunwind. The same C++ programs, with
-  exceptions, threads, `std::format`, `<regex>`, `<filesystem>` and `<ranges>`, print the same on 15
-  processors. What C++ is missing is in zpm's `docs/CXX.md`; the ABI of Microsoft is.
-- An assembler of our own for `.s` and `.S` files, inline and global assembly.
-- `ar` and import libraries are written without LLVM, linker scripts are read without LLD, and Windows
-  programs built without LLVM have a PDB.
-- `-fstack-protector` works without LLVM in Sig code. C and C++ code compiled without Clang has no such
-  check yet. Undefined behavior in C stops the program in the safe modes, as it does with Clang.
+- An optimizer of our own, written in Sig and free of allocators, for every processor Sig has. It lives in
+  zpm (`src/opt`), and release builds take it from the commit in `ci/zpm.commit`. `SIG_OPTIMIZER=off` in
+  the environment turns it off, `SIG_OPT_OFF` leaves out passes by name, `SIG_OPTIMIZER_WHY=1` prints
+  the functions it left alone and why.
+- Code for x86 and x86-64, ARM, Thumb and ARM64, RISC-V, LoongArch, PowerPC, MIPS, s390x, SPARC, 68000,
+  AVR, WebAssembly, Solana sBPF v0 to v3 and Linux eBPF v1 to v4 (with BTF, maps and ksyms).
+- C, C++, Objective-C and Objective-C++ (macOS, with ARC and blocks) in a front end of our own. It builds
+  musl, libc++, libc++abi and libunwind, and takes `*-windows-msvc` as well. What is missing is in zpm's
+  `docs/CXX.md`.
+- C and C++: `<immintrin.h>` up to AVX2 and AVX-512 on vectors of 128 and 256 bits, `arm_neon.h`,
+  `arm_sve.h`, `arm_acle.h` and `wasm_simd128.h`; `target("...")`, `asm goto`, `_Float16`, soft-float
+  targets and atomics of 16 bytes.
+- C and glibc for LoongArch of 32 bits (`loongarch32-linux-gnu` and `-gnusf`), with and without the
+  feature 32s. Its libunwind has no code for that processor: no C++ exceptions.
+- Windows with Visual C++'s headers and libraries: `<windows.h>` in C and C++ up to C++20 for x86-64, ARM64 and
+  32-bit x86, with exceptions, objects by value, `__ptr32`, `__ptr64` and, on 32 bits, `__asm { }` and
+  `__declspec(naked)`.
+- `sig cc` works as a compiler driver for make, CMake and autoconf.
+- An assembler of our own for `.s` and `.S` files, inline and global assembly, with the vector
+  instructions of every processor above.
+- `-flto`: small functions are copied between files of C, C++ and Sig, and from archives.
+- ELF linker: IFUNC, calls beyond the reach of a branch on ARM, Thumb, ARM64 and PowerPC,
+  `--hash-style=both`, constructor priorities, `--icf`, and linker scripts for PIE, shared libraries and
+  thread-local variables.
+- COFF linker: PDB files, `sig lld-link` with the command line of link.exe, several inputs in one object.
+- `ar` and import libraries are written by Sig.
+- The stack protector, stack probes, `-fcf-protection`, `-mbranch-protection`, `-fsanitize-thread`,
+  `-ffuzz` and the checks for undefined behavior work on C, C++ and Sig code.
+- Debuggers see the types, variables and blocks of C and C++, find variables in registers on x86-64 and
+  ARM64, and stack traces of optimized programs show inlined calls. `-gz` and `-gsplit-dwarf` work.
+- Vectors are arguments and results of C functions on every processor, in C, C++ and Sig. On Windows the
+  C convention test passes on x86-64 and x86, with vectors of every size and with AVX.
+- `sig build` has steps for the other test suites: `test-standalone`, `test-cli`, `test-compiler`,
+  `test-errors`, `test-incremental`, `test-safety`, `test-stack-traces`, `test-error-traces` and
+  `test-debugger`.
 
 ### Fixed
+- Linux programs with glibc: a variable of the C library that has several names, such as `environ`, was a
+  different one in the program than in the library, so the programs it started got no environment.
+- Calls with more than four results, such as vectors of six elements on SPARC, did not compile.
+- MIPS: exceptions through functions that save floats, and floats that outlive a caught exception:
+  libunwind never copied them, and swapped the halves on big-endian O32.
+- C++: what `if (x) Lock l(m);` declares without braces is destroyed with the branch, not behind it.
+- C and C++: a directory for headers that is named twice is searched once, which `#include_next` needs.
+- ThreadSanitizer's library is built without Clang; `-fsanitize-coverage-trace-pc-guard` on Linux.
+- `sig build --summary all` no longer crashes now and then at the end of a build with temporary files.
+- Shared libraries without libc: thread-local variables come from the program's loader.
+- `std.DynLib` finds symbols without a version in a library with a table of versions.
+- M68k: a struct with an array of one float comes back in `fp0`, as in C.
+- ARM64 without the optimizer: a result with a part of no bytes made the compiler crash.
+- Windows: writing one byte many times to a file made a system call for each of them.
+- ARM64 Windows: functions with 64 KB and more of variables did not compile in C, nor in Sig with a tail call.
+- ARM64 without the optimizer: an optional of an empty array as the result of a block made the compiler crash.
+- ARM64 without the optimizer: `@memset` of 2, 4 or 8-byte elements could leave the slice with a length of 0;
+  a branch, a comparison of optionals or one of two `f80` or `f128` could overwrite a value when every
+  register was in use; and a `switch` prong with several ranges of more than 32 values took the wrong
+  values. What that way cannot do goes through the optimizer, in every mode.
+- ARM64 and x86-64: functions with an `f16`, and those of more than 40,000 instructions, are optimized as well.
+- ARM64: conditional jumps of more than 32 KB (1 MB) in optimized functions.
+- The assembler takes Apple's spelling of the SHA-2 instructions, `sha256h.4s q0, q1, v2`.
+- Thumb: error traces name the right line of calls that are in each other.
+- RISC-V with 32 bits and floats of 64 (`ilp32d`): a struct of two `f64`, or of an `f64` and an integer, is
+  an argument and a result of C functions in registers, as other compilers have it. It went by address.
+- 32-bit Windows programs have lines and variables for debuggers, and stack traces name the right line.
+- Windows: names in stack traces are those of the functions alone, as on other systems, and the debug
+  sections of C files built with `-gdwarf` stay in the program.
+- C for Windows with MinGW: data of another DLL (`__declspec(dllimport)`) is read through its pointer.
+- ELF linker: unwinding past a function that an incremental update had replaced stopped there, and `-r` lost
+  `.eh_frame`.
+- MIPS release 6: some debug programs did not compile.
+- LoongArch with 32 bits goes through the optimizer in every mode; functions with floats made the
+  compiler crash.
+- `-femit-asm` works with `-fno-emit-bin`.
+- `sig doc` compiles again, and `b.addConfigHeader` writes the same file on every system.
+- ELF linker: the compiler could crash while it wrote the debug information of an empty block or inlined
+  function, when that made the file grow.
+- ELF linker: constants with addresses in object files (`.data.rel.ro`) stayed writable in the program.
+- Solana: objects with a section for each function had nothing in these sections, so that C programs did
+  not find the functions of the compiler's library.
+- WebAssembly: an object made with `nontrapping_bulk_memory_len0` could not be linked.
+- `translate-c`: a member of an unnamed struct or union could be read from the wrong field.
+- Optimized programs for macOS with debug information made the compiler crash, as did `-fno-new-linker`:
+  functions that are only in the places of their calls had no entry.
+- WebAssembly: slices travel as two values, so that a tail call can pass one on; an optional of an empty
+  value with an alignment (`?[0]u64`) made an invalid module.
+- A byte stored in a small array at a variable index could be lost in optimized 32-bit programs.
+- C and C++: files of more than 32 million tokens, functions with more than 512 labels,
+  `__builtin_prefetch`, and the built-in functions of `_Float16` and `__float128` (`__builtin_inff128`,
+  `__builtin_sqrtf16` ...). `fabsl` and `copysignl` need no library.
+- `stage1/zig1.wasm` is made by Sig alone, and a compiler without zpm's packages compiles again.
+- Windows: stack traces went wrong after a function that ends in a call which does not return, such as a
+  panic.
+- Inline assembly for ARM64 in debug builds takes symbols next to operands, `adrp %[x], name`.
+- ELF linker: `--icf` also folds functions on ARM.
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
   compilations, when several ran at once. Windows returns it for a valid call that opens
   a cache file. `std.Io` now repeats the call.

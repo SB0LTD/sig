@@ -1,4 +1,4 @@
-//! What a program needs from its system, built without LLVM (ci/test-arm64-systems.sh).
+//! What a program needs from its system (ci/test-arm64-systems.sh).
 const std = @import("std");
 const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
