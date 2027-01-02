@@ -11012,6 +11012,30 @@ fn uavMapIndex(
     const gpa = elf.base.comp.gpa;
     const zcu = elf.base.comp.zcu.?;
 
+    // TODO: it would be better to use `.rodata` if the UAV value doesn't have relocs
+    const new_shndx: Section.Index = if (elf.ehdrType() != .REL or !elf.base.comp.config.data_sections or elf.uavs.contains(uav_val))
+        .data_rel_ro
+    else shndx: {
+        // As in `navMapIndex`: what gets the object file can leave it out.
+        var name_buf: [std.fmt.count(".data.rel.ro.__anon_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
+        const name = std.mem.print(&name_buf, ".data.rel.ro.__anon_{d}", .{elf.uavs.count()}) catch unreachable;
+        break :shndx elf.mapInputSection(.{
+            .name = name,
+            .flags = .{ .ALLOC = true, .WRITE = true },
+            .entsize = 0,
+            .type = .PROGBITS,
+        }) catch |err| switch (err) {
+            else => |e| return e,
+            error.StripSection,
+            error.TlsSectionUnavailable,
+            error.UnsupportedSectionFlags,
+            error.SectionTypeConflict,
+            error.SectionFlagsConflict,
+            error.UnsupportedNobitsSection,
+            => return elf.base.comp.link_diags.fail("the section {q} holds something else", .{name}),
+        };
+    };
+
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.uavs.ensureUnusedCapacity(gpa, 1);
     try elf.pending_uavs.ensureUnusedCapacity(gpa, 1);
@@ -11025,7 +11049,7 @@ fn uavMapIndex(
     const uav_gop = elf.uavs.getOrPutAssumeCapacity(uav_val);
     const umi: Node.UavMapIndex = @fromBackingInt(@intCast(uav_gop.index));
     if (!uav_gop.found_existing) {
-        const shndx: Section.Index = .data_rel_ro; // TODO: it would be better to use `.rodata` if the UAV value doesn't have relocs
+        const shndx = new_shndx;
         try shndx.ensureAligned(elf, resolved_align);
         const node = elf.addNodeAssumeCapacity(try shndx.node(elf).addFloatingChild(gpa, &elf.mf, .{
             .moved = true, // see assert at end of `genUav`
@@ -16946,6 +16970,7 @@ fn removeUnused(elf: *Elf) Error!void {
         const table = &elf.input_sections.items[function.table];
         function.entry.clear(table.node.slice(&elf.mf)[0..@intCast(table.size)]);
     }
+    try elf.closeUnwindGaps(&removal);
     for (0..count) |n| {
         if (!removal.isGone(@intCast(n))) continue;
         var r = removal.first[n];
@@ -17069,6 +17094,96 @@ fn readUnwindInfo(elf: *Elf, removal: *Removal) Error!void {
         }
         // Not understood: everything in it stays.
         for (list.items[cursor..]) |ri| try removal.push(gpa, elf.sectionOfTarget(elf.relocs.items[ri].target()));
+    }
+}
+/// Moves the entries of `.eh_frame` that are left together. A library in one object file describes
+/// far more functions than a program has of it.
+fn closeUnwindGaps(elf: *Elf, removal: *const Removal) Error!void {
+    if (elf.shndx.eh_frame == .UNDEF) return;
+    const gpa = elf.base.comp.gpa;
+    const endian = elf.targetEndian();
+    const Move = struct {
+        entry: unwind.Entry,
+        to: usize,
+
+        fn find(moves: []const @This(), offset: u64) ?*const @This() {
+            var low: usize = 0;
+            var high = moves.len;
+            while (low < high) {
+                const middle = low + (high - low) / 2;
+                const move = &moves[middle];
+                if (offset < move.entry.start) high = middle else if (offset >= move.entry.end) low = middle + 1 else return move;
+            }
+            return null;
+        }
+    };
+    var moves: std.ArrayList(Move) = .empty;
+    defer moves.deinit(gpa);
+    var next_function: usize = 0;
+    for (elf.input_sections.items, 0..) |*table, n| {
+        const functions = functions: {
+            const begin = next_function;
+            while (next_function < removal.functions.items.len and removal.functions.items[next_function].table == n) next_function += 1;
+            break :functions removal.functions.items[begin..next_function];
+        };
+        if (functions.len == 0) continue;
+        // Something refers to a place in it, as the objects do that begin and end the table.
+        var id = table.first_symbol;
+        const named = while (id != Symbol.Id.null) : (id = id.index(elf).ptr(elf).next_sibling) {
+            if (id.index(elf).ptr(elf).first_target_reloc != .none) break true;
+        } else false;
+        if (named) continue;
+
+        const size: usize = @intCast(table.size);
+        const bytes = table.node.slice(&elf.mf)[0..size];
+        moves.clearRetainingCapacity();
+        var it: unwind.Iterator = .{ .bytes = bytes, .endian = endian, .pointer_size = elf.targetPtrSize() };
+        var used: usize = 0;
+        var f: usize = 0;
+        while (it.next()) |entry| {
+            if (!entry.isCommon()) {
+                // The others describe nothing.
+                if (f == functions.len or functions[f].entry.start != entry.start) continue;
+                const section = functions[f].section;
+                f += 1;
+                if (section != Removal.none and removal.isGone(section)) continue;
+            }
+            try moves.append(gpa, .{ .entry = entry, .to = used });
+            used += entry.end - entry.start;
+        }
+        if (it.failed or f != functions.len or moves.items.len == 0) continue;
+        const rest = bytes[it.pos..];
+        const padding: usize = @intCast(table.node.alignment(&elf.mf).forward(used) - used);
+        if (used + padding + rest.len >= size) continue;
+
+        for (moves.items) |*move| {
+            const entry = &move.entry;
+            const to = bytes[move.to..][0 .. entry.end - entry.start];
+            // The common part is before all entries that use it, so it has moved.
+            const common = if (entry.isCommon()) null else Move.find(moves.items, entry.common).?.to;
+            @memmove(to, bytes[entry.start..entry.end]);
+            if (common) |at| std.mem.writeInt(u32, to[4..8], @intCast(move.to + 4 - at), endian);
+        }
+        if (padding > 0) {
+            // Zeroes at the end of an entry are instructions that do nothing.
+            const last = moves.items[moves.items.len - 1];
+            @memset(bytes[used..][0..padding], 0);
+            std.mem.writeInt(u32, bytes[last.to..][0..4], @intCast(last.entry.end - last.entry.body + padding), endian);
+        }
+        @memmove(bytes[used + padding ..][0..rest.len], rest);
+
+        var r = removal.first[n];
+        while (r != Removal.none) : (r = removal.next[r]) {
+            const reloc = &elf.relocs.items[r];
+            if (reloc.bits.deleted) continue;
+            const move = Move.find(moves.items, reloc.offset).?;
+            reloc.offset = reloc.offset - move.entry.start + move.to;
+        }
+        table.size = used + padding + rest.len;
+        table.file_location.size = table.size;
+        try elf.mf.trim(gpa, table.node, table.size);
+        // Its relocations have to be applied in their new places.
+        try table.node.moved(gpa, &elf.mf);
     }
 }
 fn markUsed(elf: *Elf, removal: *Removal) Error!void {

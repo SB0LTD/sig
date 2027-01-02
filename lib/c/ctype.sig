@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.sig").symbol;
+const locale_impl = @import("locale/impl.sig");
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -52,6 +53,12 @@ comptime {
 
         symbol(&isascii, "isascii");
         symbol(&toascii, "toascii");
+
+        // For programs built against glibc, and for the macro `MB_CUR_MAX`.
+        symbol(&__ctype_b_loc, "__ctype_b_loc");
+        symbol(&__ctype_tolower_loc, "__ctype_tolower_loc");
+        symbol(&__ctype_toupper_loc, "__ctype_toupper_loc");
+        symbol(&__ctype_get_mb_cur_max, "__ctype_get_mb_cur_max");
     }
 }
 
@@ -191,4 +198,72 @@ fn isascii(c: c_int) callconv(.c) c_int {
 
 fn toascii(c: c_int) callconv(.c) c_int {
     return c & 0x7F;
+}
+
+/// The tables of glibc's `ctype.h` have an entry for each value from -128 to 255.
+const table_zero = 128;
+
+/// The classes of a character, as glibc numbers them: the bits are in the order of a big-endian
+/// processor's 16-bit number, and a little-endian processor has the bytes the other way around.
+const class_table: [table_zero + 256]u16 = blk: {
+    @setEvalBranchQuota(10_000);
+    var table: [table_zero + 256]u16 = @splat(0);
+    for (0..128) |ch| {
+        const classes: u16 = switch (ch) {
+            '\t' => 0x320,
+            '\n'...'\r' => 0x220,
+            0...'\t' - 1, '\r' + 1...0x1f, 0x7f => 0x200,
+            ' ' => 0x160,
+            '0'...'9' => 0x8d8,
+            'A'...'F' => 0x8d5,
+            'G'...'Z' => 0x8c5,
+            'a'...'f' => 0x8d6,
+            'g'...'z' => 0x8c6,
+            else => 0x4c0,
+        };
+        table[table_zero + ch] = std.mem.nativeToBig(u16, classes);
+    }
+    break :blk table;
+};
+
+fn caseTable(comptime convert: fn (u8) u8) [table_zero + 256]i32 {
+    @setEvalBranchQuota(10_000);
+    var table: [table_zero + 256]i32 = @splat(0);
+    for (0..128) |ch| table[table_zero + ch] = convert(@intCast(ch));
+    return table;
+}
+
+const lower_table = caseTable(std.ascii.toLower);
+const upper_table = caseTable(std.ascii.toUpper);
+
+const class_ptr: [*]const u16 = class_table[table_zero..];
+const lower_ptr: [*]const i32 = lower_table[table_zero..];
+const upper_ptr: [*]const i32 = upper_table[table_zero..];
+
+fn __ctype_b_loc() callconv(.c) *const [*]const u16 {
+    return &class_ptr;
+}
+
+fn __ctype_tolower_loc() callconv(.c) *const [*]const i32 {
+    return &lower_ptr;
+}
+
+fn __ctype_toupper_loc() callconv(.c) *const [*]const i32 {
+    return &upper_ptr;
+}
+
+fn __ctype_get_mb_cur_max() callconv(.c) usize {
+    return locale_impl.mbCurMax();
+}
+
+test "tables of ctype.h" {
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(std.mem.nativeToBig(u16, 0x8d5), __ctype_b_loc().*['A']);
+    try expectEqual(std.mem.nativeToBig(u16, 0x4c0), __ctype_b_loc().*['~']);
+    try expectEqual(std.mem.nativeToBig(u16, 0x320), __ctype_b_loc().*['\t']);
+    try expectEqual(0, __ctype_b_loc().*[200]);
+    try expectEqual('q', __ctype_tolower_loc().*['Q']);
+    try expectEqual('[', __ctype_tolower_loc().*['[']);
+    try expectEqual('Q', __ctype_toupper_loc().*['q']);
+    try expectEqual(0, upper_table[0]);
 }

@@ -46,7 +46,6 @@ pub fn main(init: std.process.Init) !void {
                 error.FileNotFound => {
                     const keep = for (kept_crt_files) |item| {
                         if (std.mem.eql(u8, entry.path, item)) break true;
-                        if (std.mem.startsWith(u8, entry.path, "winpthreads/")) break true;
                     } else false;
 
                     if (!keep) {
@@ -62,51 +61,6 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (fail) std.process.exit(1);
-    }
-
-    {
-        const dest_mingw_winpthreads_path = try Dir.path.join(arena, &.{
-            zig_src_lib_path, "libc", "mingw", "winpthreads",
-        });
-        const src_mingw_libraries_winpthreads_src_path = try Dir.path.join(arena, &.{
-            mingw_src_path, "mingw-w64-libraries", "winpthreads", "src",
-        });
-
-        var dest_winpthreads_dir = Dir.cwd().openDir(io, dest_mingw_winpthreads_path, .{ .iterate = true }) catch |err| {
-            std.log.err("unable to open directory '{s}': {s}", .{ dest_mingw_winpthreads_path, @errorName(err) });
-            std.process.exit(1);
-        };
-        defer dest_winpthreads_dir.close(io);
-
-        var src_winpthreads_dir = Dir.cwd().openDir(io, src_mingw_libraries_winpthreads_src_path, .{ .iterate = true }) catch |err| {
-            std.log.err("unable to open directory '{s}': {s}", .{ src_mingw_libraries_winpthreads_src_path, @errorName(err) });
-            std.process.exit(1);
-        };
-        defer src_winpthreads_dir.close(io);
-
-        {
-            var walker = try dest_winpthreads_dir.walk(arena);
-            defer walker.deinit(io);
-
-            var fail = false;
-
-            while (try walker.next(io)) |entry| {
-                if (entry.kind != .file) continue;
-
-                src_winpthreads_dir.copyFile(entry.path, dest_winpthreads_dir, entry.path, io, .{}) catch |err| switch (err) {
-                    error.FileNotFound => {
-                        std.log.warn("deleting {s}", .{entry.path});
-                        try dest_winpthreads_dir.deleteFile(io, entry.path);
-                    },
-                    else => {
-                        std.log.err("unable to copy {s}: {t}", .{ entry.path, err });
-                        fail = true;
-                    },
-                };
-            }
-
-            if (fail) std.process.exit(1);
-        }
     }
 
     var libs_with_defs: std.hash_map.String(void) = .empty;
@@ -329,7 +283,6 @@ fn libName(archive_name: []const u8) []const u8 {
 
 const kept_crt_files = [_][]const u8{
     "COPYING",
-    "include" ++ Dir.path.sep_str ++ "config.h",
 };
 
 const def_exts = [_][]const u8{

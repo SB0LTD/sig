@@ -54,6 +54,11 @@ test "divtf3" {
 
     try test__divtf3(std.math.floatMin(f128), 2.0, 0x0000800000000000, 0x0000000000000000);
     try test__divtf3(std.math.floatMin(f128), 4.0, 0x0000400000000000, 0x0000000000000000);
-    try test__divtf3(1.0, 0x1.0000000000000000000000000001p16382, 0x0000ffffffffffff, 0xfffffffffffffffe);
+    try test__divtf3(1.0, 0x1.0000000000000000000000000001p16382, 0x0000ffffffffffff, 0xffffffffffffffff);
     try test__divtf3(1.2, std.math.floatMax(f128), 0x00004ccccccccccc, 0xcccccccccccccccd);
+
+    // Results below the normal numbers are rounded once, and may be far below them.
+    try test__divtf3(@bitCast(@as(u128, 0xbf50000000000000000000000000000)), @bitCast(@as(u128, 0xcc190000000000000000000000004000)), 0x8000000000000400, 0);
+    try test__divtf3(@bitCast(@as(u128, 0x19d40000000000000000000100000000)), @bitCast(@as(u128, 0x59f30000000000000000000200000000)), 0x8000, 0);
+    try test__divtf3(std.math.floatMin(f128), std.math.floatMax(f128), 0, 0);
 }

@@ -127,6 +127,11 @@ fn test_mul_f80(a: f80, b: f80, expected: u80) !void {
 test "mulxf3" {
     // NaN * any = NaN
     try test_mul_f80(qnan80, 0x1.23456789abcdefp+5, @as(u80, @bitCast(qnan80)));
+    // half of the smallest number, and more than half
+    try test_mul_f80(math.floatMin(f80), 0x1p-64, 0);
+    try test_mul_f80(math.floatMin(f80), 0x1.8p-64, 1);
+    try test_mul_f80(-math.floatMin(f80), 0x1.0000000000000002p-64, (1 << 79) | 1);
+    try test_mul_f80(math.floatMin(f80), 0x1.fffffffffffffffep-65, 0);
     try test_mul_f80(@as(f80, @bitCast(@as(u80, 0x7fff_8000_8000_3000_0000))), 0x1.23456789abcdefp+5, @as(u80, @bitCast(qnan80)));
 
     // any * NaN = NaN

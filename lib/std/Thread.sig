@@ -527,6 +527,8 @@ const WindowsThreadImpl = struct {
             thread: ThreadCompletion,
 
             fn entryFn(raw_ptr: windows.PVOID) callconv(.winapi) windows.NTSTATUS {
+                // Windows starts each thread with an x87 that rounds to 53 bits, see also `std.start`.
+                if (comptime builtin.cpu.arch.isX86() and builtin.abi == .gnu) asm volatile ("fninit");
                 const self: *@This() = @ptrCast(@alignCast(raw_ptr));
                 defer switch (self.thread.completion.swap(.completed, .seq_cst)) {
                     .running => {},
@@ -1632,6 +1634,23 @@ fn testThreadName(io: Io, thread: *Thread) !void {
             try std.testing.expectEqualStrings(tc, value);
         }
     }
+}
+
+test "f80 keeps its precision in a thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    // There the x87 rounds to the bits of a f64, as C programs of that system expect.
+    if (builtin.os.tag == .windows and builtin.abi != .gnu) return error.SkipZigTest;
+
+    const S = struct {
+        var one: f80 = 1.0;
+        var sum: f80 = 0.0;
+        fn run() void {
+            sum = @as(*volatile f80, &one).* + 0x1p-63;
+        }
+    };
+    const thread = try Thread.spawn(.{}, S.run, .{});
+    thread.join();
+    try testing.expectEqual(@as(f80, 0x1.0000000000000002p0), S.sum);
 }
 
 test "setName, getName" {

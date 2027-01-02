@@ -28,7 +28,7 @@ else
 /// blocks will need to each check for `builtin.link_libc` and skip exports
 /// when the exported functions have libc dependencies not provided by this
 /// compilation unit.
-pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8) void {
+pub inline fn symbol(comptime func: anytype, comptime name: []const u8) void {
     @export(func, .{
         .name = name,
         // Normally, libc goes into a static archive, making all symbols
@@ -84,4 +84,53 @@ comptime {
     _ = @import("c/unistd.sig");
     _ = @import("c/wchar.sig");
     _ = @import("c/wctype.sig");
+
+    _ = @import("c/complex.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/crypt.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/fenv.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/locale.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/multibyte.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/network.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/passwd.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/prng.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/regex.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/setjmp.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/stdio.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/temp.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/time.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/internal.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/signal.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/process.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/env.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/exit.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/aio.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/ldso.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/conf.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/dirent.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/errno.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/ipc.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/legacy.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/linux.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/misc.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/mq.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/sched.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/select.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/stat.sig");
+    if (builtin.target.isMuslLibC()) _ = @import("c/termios.sig");
+
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/crt.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/delay.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/dirent.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/fenv.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/getopt.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/misc.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/printf.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/scanf.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/strtod.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/thread.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/file.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/winsock.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/dxerr.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/libsrc.sig");
+    if (builtin.target.isMinGW()) _ = @import("c/mingw/wide.sig");
 }

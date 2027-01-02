@@ -81,11 +81,19 @@ pub const semver: @import("std").SemanticVersion = .{ .major = $major, .minor = 
 pub const dev: enum { full, bootstrap, core, c_source, ast_gen, sema, cbe, @"aarch64-linux", @"bpf-solana", @"loongarch-linux", @"powerpc-linux", @"riscv64-linux", spirv, spork8, wasm, @"x86_64-linux", @"x86_64-windows" } = .@"${SIG_DEV:-full}";
 EOF
 
+# The C library and compiler_rt are those of SIG itself when it is an installed one (DIR/bin/sig or
+# DIR/sig, DIR/lib): an older compiler need not understand the ones of this source. A compiler
+# without a library next to it was built from this source.
+LIB="$ROOT/lib"
+for near in "$(dirname "$SIG")/lib" "$(dirname "$SIG")/../lib"; do
+  if [[ -f "$near/std/std.sig" && -f "$near/c.sig" ]]; then LIB="$(cd "$near" && pwd)"; break; fi
+done
+
 cd "$ROOT"
 # With few processors the main thread generates code too, so it gets the stack of a worker thread
 # (thread_stack_size in src/main.sig): the default of 16 MiB is too little for large functions.
 # shellcheck disable=SC2086 # SIG_RELEASE_FLAGS is a list
-"$SIG" build-exe --stack 62914560 --name sig --Sig-lib-dir "$ROOT/lib" -target "$TARGET" -mcpu=baseline \
+"$SIG" build-exe --stack 62914560 --name sig --Sig-lib-dir "$LIB" -target "$TARGET" -mcpu=baseline \
   "-O$OPTIMIZE" -fstrip -fno-llvm -fno-lld ${SIG_RELEASE_FLAGS:-} \
   --dep build_options --dep std --dep sig_opt --dep sig_archive --dep sig_pdb --dep sig_asm --dep sig_cxx \
   -Mroot=src/main.sig \

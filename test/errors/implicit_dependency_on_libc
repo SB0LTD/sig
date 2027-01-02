@@ -9,7 +9,12 @@ extern "c" fn exit(u8) void;
 export fn entry() void {
     exit(0);
 }
+extern "c" var environ: [*:null]?[*:0]u8;
+export fn entry2() bool {
+    return environ[0] != null;
+}
 #update
 #check errors {
 test.sig:1:8: error: dependency on libc must be explicitly specified in the build command
+test.sig:5:8: error: dependency on libc must be explicitly specified in the build command
 #}

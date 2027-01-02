@@ -31920,9 +31920,14 @@ fn analyzeIsNull(
         return .fromValue(.makeBool(is_null != invert_logic)); // XOR
     }
 
-    if (sema.resolveValue(operand)) |opt_val| {
+    if (sema.resolveValue(operand)) |opt_val| known: {
         if (opt_val.isUndef(zcu)) {
             return pt.undefRef(.bool);
+        }
+        if (opt_val.isWeakExtern(zcu)) {
+            // Whether the symbol exists is known when the program is linked or started.
+            try sema.requireRuntimeBlock(block, src, null);
+            break :known;
         }
         const is_null = opt_val.isNull(zcu);
         return .fromValue(.makeBool(is_null != invert_logic)); // XOR

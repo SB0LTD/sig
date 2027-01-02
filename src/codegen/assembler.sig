@@ -65,6 +65,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .sparc64 => .sparc64,
             .sparc => .sparc,
             .avr => .avr,
+            .loongarch64 => .loongarch64,
+            .loongarch32 => .loongarch32,
             .m68k => .m68k,
             .bpfel => .bpfel,
             .bpfeb => .bpfeb,
@@ -84,6 +86,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             else => false,
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
+        .la32r = target.cpu.arch == .loongarch32 and !target.cpu.has(.loongarch, .@"32s"),
         .v8plus = target.cpu.arch == .sparc and target.cpu.has(.sparc, .v9),
         .bpf = if (target.os.tag != .solana) .kernel else switch (@import("../link.sig").bpf.solanaVersion(target) orelse 3) {
             0 => .sbpf0,

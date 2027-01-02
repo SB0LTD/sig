@@ -24,3 +24,5 @@ lib/libcxx/** linguist-vendored
 lib/libcxxabi/** linguist-vendored
 lib/libtsan/** linguist-vendored
 lib/libunwind/** linguist-vendored
+
+lib/c/locale/data/*.bin binary

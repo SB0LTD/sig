@@ -123,7 +123,7 @@ fn asinBinary32(x: f32) f32 {
 
     // 1 > |x| >= 0.5
     const z = (1.0 - @abs(x)) * 0.5;
-    const s: f64 = @floatCast(@sqrt(z));
+    const s: f64 = @sqrt(@as(f64, z));
     const x_local: f32 = @floatCast(pio2 - 2.0 * (s + s * @as(f64, @floatCast(rationalApproxBinary32(z)))));
     return if (hx >> 31 != 0) -x_local else x_local;
 }

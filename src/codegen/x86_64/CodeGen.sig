@@ -179787,6 +179787,11 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             .tbyte
         else
             null);
+        // The suffixes of the x87 mean other sizes, and some of its names are swapped in this syntax.
+        if (assembler.have and mnem_str[0] == 'f') {
+            try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+            continue :next_line;
+        }
         var mnem_tag = while (true) break std.meta.stringToEnum(
             encoder.Instruction.Mnemonic,
             mnem_str[0 .. mnem_str.len - @intFromBool(mnem_size.size != .none)],
@@ -179971,10 +179976,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     std.mem.splitScalar(u8, op_str[open + "(".len .. op_str.len - ")".len], ',');
                 const base_str = sib_it.next() orelse
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
-                if (base_str.len > 0 and !std.mem.startsWith(u8, base_str, "%%"))
+                if (base_str.len > 0 and !std.mem.startsWith(u8, base_str, "%"))
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
                 const index_str = sib_it.next() orelse "";
-                if (index_str.len > 0 and !std.mem.startsWith(u8, index_str, "%%"))
+                if (index_str.len > 0 and !std.mem.startsWith(u8, index_str, "%"))
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
                 const scale_str = sib_it.next() orelse "";
                 if (index_str.len == 0 and scale_str.len > 0)
@@ -180010,15 +180015,17 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     break :op .{ .mem = .{ .base = .{ .rip_inst = label_gop.value_ptr.target } } };
                 } else .{ .mem = .{
                     .base = if (base_str.len > 0)
-                        .{ .reg = parseRegName(base_str["%%".len..]) orelse
+                        .{ .reg = self.addressRegister(base_str, args, &arg_map) orelse
                             return self.fail("invalid base register: '{s}'", .{base_str}) }
                     else
                         .none,
                     .mod = .{ .rm = .{
-                        .size = mnem_size.use(op_index) orelse
-                            return self.fail("unknown size: '{s}'", .{op_str}),
+                        .size = mnem_size.use(op_index) orelse switch (mnem_tag) {
+                            .call, .jmp => .qword,
+                            else => return self.fail("unknown size: '{s}'", .{op_str}),
+                        },
                         .index = if (index_str.len > 0)
-                            parseRegName(index_str["%%".len..]) orelse
+                            self.addressRegister(index_str, args, &arg_map) orelse
                                 return self.fail("invalid index register: '{s}'", .{op_str})
                         else
                             .none,
@@ -182955,6 +182962,16 @@ fn airAggregateInitBoolVec(self: *CodeGen, inst: Air.Inst.Index) !void {
     return self.finishAirResult(inst, result);
 }
 
+/// A register in an address of inline assembly: `%%rax`, or `%[name]` for an operand in a register.
+fn addressRegister(self: *CodeGen, str: []const u8, args: []const MCValue, arg_map: *const std.hash_map.String(u8)) ?Register {
+    if (std.mem.startsWith(u8, str, "%%")) return parseRegName(str["%%".len..]);
+    if (!std.mem.startsWith(u8, str, "%[") or !std.mem.endsWith(u8, str, "]")) return null;
+    return switch (args[arg_map.get(str["%[".len .. str.len - "]".len]) orelse return null]) {
+        .register => |reg| if (self.target.ptrBitWidth() == 64) reg.to64() else reg.to32(),
+        else => null,
+    };
+}
+
 fn airVaStart(self: *CodeGen, inst: Air.Inst.Index) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -183030,7 +183047,9 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
     const ptr_anyopaque_ty = try pt.singleMutPtrType(.anyopaque);
     const unused = self.liveness.isUnused(inst);
 
-    const result: MCValue = switch (self.fn_type.fnCallingConvention(zcu)) {
+    // Any function may read from a list that it was given.
+    const fn_info = zcu.typeToFunc(self.fn_type).?;
+    const result: MCValue = switch (if (fn_info.is_var_args) fn_info.cc else self.target.cCallingConvention().?) {
         .x86_64_sysv => result: {
             try self.spillEflagsIfOccupied();
 
@@ -183138,9 +183157,22 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                         .indirect = .{ .reg = addr_reg },
                     }, .{});
                 },
-                .memory => {
-                    assert(classes.len == 1);
-                    unreachable;
+                // Always on the stack.
+                .memory, .x87 => {
+                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
+                    if (promote_ty.abiAlignment(zcu).compare(.gt, .@"8")) {
+                        const alignment: i32 = @intCast(promote_ty.abiAlignment(zcu).toByteUnits().?);
+                        try self.asmRegisterImmediate(.{ ._, .add }, addr_reg, .s(alignment - 1));
+                        try self.asmRegisterImmediate(.{ ._, .@"and" }, addr_reg, .s(-alignment));
+                    }
+                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
+                        .base = .{ .reg = addr_reg },
+                        .mod = .{ .rm = .{ .disp = @intCast(std.mem.alignForward(u64, promote_ty.abiSize(zcu), 8)) } },
+                    });
+                    try self.genCopy(ptr_anyopaque_ty, overflow_arg_area, .{ .register = offset_reg.to64() }, .{});
+                    if (!unused) try self.genCopy(promote_ty, promote_mcv, .{
+                        .indirect = .{ .reg = addr_reg },
+                    }, .{});
                 },
                 else => return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(zcu)}),
             }

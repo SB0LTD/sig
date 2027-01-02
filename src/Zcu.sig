@@ -300,7 +300,7 @@ retryable_failures: std.ArrayList(AnalUnit),
 
 /// These are the modules which we initially queue for analysis in `Compilation.update`.
 /// `resolveReferences` will use these as the root of its reachability traversal.
-analysis_roots_buffer: [5]*Module,
+analysis_roots_buffer: [4]*Module,
 analysis_roots_len: usize,
 /// This is the cached result of `Zcu.resolveReferences`. It is computed on-demand, and
 /// reset to `null` when any semantic analysis occurs (since this invalidates the data).
@@ -1937,8 +1937,10 @@ pub const SrcLoc = struct {
                 const tree = try src_loc.file_scope.getTree(zcu);
                 const parent_node = node_off.toAbsolute(src_loc.base_node);
                 var buf: [1]Ast.Node.Index = undefined;
-                const full = tree.fullFnProto(&buf, parent_node).?;
-                const tok_index = full.lib_name.?;
+                const tok_index = if (tree.fullVarDecl(parent_node)) |full|
+                    full.lib_name.?
+                else
+                    tree.fullFnProto(&buf, parent_node).?.lib_name.?;
                 const start = tree.tokenStart(tok_index);
                 const end = start + @as(u32, @intCast(tree.tokenSlice(tok_index).len));
                 return Span{ .start = start, .end = end, .main = start };
@@ -3015,10 +3017,6 @@ pub fn reset(zcu: *Zcu) Allocator.Error!void {
     }
     if (zcu.root_mod.deps.get("ubsan_rt")) |ubsan_rt_mod| {
         zcu.analysis_roots_buffer[zcu.analysis_roots_len] = ubsan_rt_mod;
-        zcu.analysis_roots_len += 1;
-    }
-    if (zcu.root_mod.deps.get("zigc")) |zigc_mod| {
-        zcu.analysis_roots_buffer[zcu.analysis_roots_len] = zigc_mod;
         zcu.analysis_roots_len += 1;
     }
     zcu.clearCachedResolvedReferences();

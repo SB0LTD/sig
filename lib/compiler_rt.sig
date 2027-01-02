@@ -394,6 +394,33 @@ pub fn Complex(comptime Float: type) type {
     return struct { real: Float, imag: Float };
 }
 
+/// For divisions whose result is smaller than the normal numbers: rounds `quotient`, whose highest
+/// bit is the integer bit, after a shift to the right by `shift` bits, which is at least 1.
+/// `residual`: what is left of the dividend. The quotient may be too small by 1, then that is not
+/// less than `divisor`. Returns the bits of the result; a carry into the integer bit makes the
+/// smallest normal number of it.
+pub fn roundSubnormalQuotient(
+    comptime T: type,
+    quotient: anytype,
+    residual: anytype,
+    divisor: @TypeOf(residual),
+    shift: u32,
+) @Int(.unsigned, @typeInfo(T).float.bits) {
+    const Z = @Int(.unsigned, @typeInfo(T).float.bits);
+    const digits = std.math.floatFractionalBits(T) + 1;
+    if (shift > digits) return 0; // at most half of the smallest number
+    const more = residual >= divisor;
+    const q = @as(Z, quotient) + @intFromBool(more);
+    const rest = residual != if (more) divisor else 0;
+    const half = @as(Z, 1) << @intCast(shift - 1);
+    const lost = q & ((half << 1) - 1);
+    var result = q >> @intCast(shift);
+    if (lost > half or (lost == half and (rest or result & 1 != 0))) result += 1;
+    // Only f80 has this bit itself.
+    if (T == f80 and result >> (digits - 1) != 0) result |= @as(Z, 1) << digits;
+    return result;
+}
+
 pub fn wideMultiply(comptime Z: type, a: Z, b: Z, hi: *Z, lo: *Z) void {
     switch (Z) {
         u16 => {

@@ -6,6 +6,14 @@ const math = std.math;
 const symbol = @import("../c.sig").symbol;
 
 comptime {
+    _ = @import("math/basic.sig");
+    _ = @import("math/bessel.sig");
+    _ = @import("math/elementary.sig");
+    _ = @import("math/erf.sig");
+    _ = @import("math/gamma.sig");
+    _ = @import("math/mingw.sig");
+    _ = @import("math/pow.sig");
+
     if (builtin.target.isMinGW()) {
         symbol(&isnan, "isnan");
         symbol(&isnan, "__isnan");
@@ -64,8 +72,6 @@ comptime {
         symbol(&cbrt, "cbrt");
         symbol(&cbrtf, "cbrtf");
         symbol(&cosh, "cosh");
-        symbol(&exp10, "exp10");
-        symbol(&exp10f, "exp10f");
         symbol(&fdim, "fdim");
         symbol(&fdimf, "fdimf");
         symbol(&finite, "finite");
@@ -81,8 +87,6 @@ comptime {
         symbol(&modf, "modf");
         symbol(&nan, "nan");
         symbol(&nanf, "nanf");
-        symbol(&pow10, "pow10");
-        symbol(&pow10f, "pow10f");
         symbol(&tanh, "tanh");
     }
 
@@ -154,14 +158,6 @@ fn cosh(x: f64) callconv(.c) f64 {
 
 fn coshf(x: f32) callconv(.c) f32 {
     return math.cosh(x);
-}
-
-fn exp10(x: f64) callconv(.c) f64 {
-    return math.pow(f64, 10.0, x);
-}
-
-fn exp10f(x: f32) callconv(.c) f32 {
-    return math.pow(f32, 10.0, x);
 }
 
 fn fdimGeneric(comptime T: type, x: T, y: T) T {
@@ -341,14 +337,6 @@ fn nanf(_: [*:0]const c_char) callconv(.c) f32 {
 
 fn nanl(_: [*:0]const c_char) callconv(.c) c_longdouble {
     return math.nan(c_longdouble);
-}
-
-fn pow10(x: f64) callconv(.c) f64 {
-    return exp10(x);
-}
-
-fn pow10f(x: f32) callconv(.c) f32 {
-    return exp10f(x);
 }
 
 fn rint(x: f64) callconv(.c) f64 {

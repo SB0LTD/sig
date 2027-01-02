@@ -6,6 +6,7 @@ const wchar_t = std.c.wchar_t;
 
 const symbol = @import("../c.sig").symbol;
 const c = std.c;
+const tableBit = @import("wctype.sig").tableBit;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -32,6 +33,8 @@ comptime {
         symbol(&wcsstr, "wcsstr");
         symbol(&wcsdup, "wcsdup");
         symbol(&wcswcs, "wcswcs");
+        symbol(&wcwidth, "wcwidth");
+        symbol(&wcswidth, "wcswidth");
     }
 
     if (builtin.target.isMinGW()) {
@@ -196,4 +199,49 @@ fn wcsdup(str: [*:0]const wchar_t) callconv(.c) ?[*:0]wchar_t {
     const d_opaque = c.malloc(size) orelse return null;
     const d: [*]wchar_t = @ptrCast(@alignCast(d_opaque));
     return @ptrCast(wmemcpy(d, str, len + 1));
+}
+
+const nonspacing_table = @embedFile("locale/data/nonspacing.bin");
+const wide_table = @embedFile("locale/data/wide.bin");
+
+fn wcwidth(wide: wchar_t) callconv(.c) c_int {
+    const wc: u32 = @bitCast(wide);
+    if (wc < 0xff) return if (((wc + 1) & 0x7f) >= 0x21) 1 else if (wc != 0) -1 else 0;
+    if ((wc & 0xfffeffff) < 0xfffe) {
+        if (tableBit(nonspacing_table, wc)) return 0;
+        return if (tableBit(wide_table, wc)) 2 else 1;
+    }
+    if ((wc & 0xfffe) == 0xfffe) return -1;
+    return switch (wc) {
+        0x20000...0x3ffff => 2,
+        0xe0001, 0xe0020...0xe007e, 0xe0100...0xe01ee => 0,
+        else => 1,
+    };
+}
+
+fn wcswidth(str: [*:0]const wchar_t, max: usize) callconv(.c) c_int {
+    var width: c_int = 0;
+    for (0..max) |i| {
+        if (str[i] == 0) break;
+        const w = wcwidth(str[i]);
+        if (w < 0) return w;
+        width += w;
+    }
+    return width;
+}
+
+test wcwidth {
+    if (@bitSizeOf(wchar_t) != 32) return error.SkipZigTest;
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(1, wcwidth('a'));
+    try expectEqual(0, wcwidth(0));
+    try expectEqual(-1, wcwidth('\n'));
+    try expectEqual(0, wcwidth(0x301));
+    try expectEqual(2, wcwidth(0x4e00));
+    try expectEqual(2, wcwidth(0x1f600));
+    try expectEqual(2, wcwidth(0x20000));
+    try expectEqual(-1, wcwidth(0x1ffff));
+    const text = [_:0]wchar_t{ 'a', 0x4e00 };
+    try expectEqual(3, wcswidth(&text, 10));
+    try expectEqual(1, wcswidth(&text, 1));
 }
