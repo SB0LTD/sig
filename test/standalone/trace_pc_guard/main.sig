@@ -19,7 +19,8 @@ export fn __sanitizer_cov_trace_pc_guard_init(start: [*]u32, stop: [*]u32) void 
 }
 export fn __sanitizer_cov_trace_pc_guard(guard: *u32) void {
     @disableInstrumentation();
-    if (guard.* == 0) without_number += 1;
+    // The start of a program without libc comes before the lists get their numbers.
+    if (guard.* == 0 and calls_of_init == 2) without_number += 1;
     trail = trail *% 31 +% guard.*;
     reached +%= 1;
 }

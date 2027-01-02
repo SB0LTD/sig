@@ -10614,6 +10614,22 @@ test constructorOrder {
     try std.testing.expectEqual(null, constructorOrder(".ctors_other", .{ .name = "a.o" }));
 }
 
+fn isLoadersTlsFunction(name: []const u8) bool {
+    for ([_][]const u8{ "__tls_get_addr", "___tls_get_addr", "__tls_get_offset" }) |function| {
+        if (std.mem.eql(u8, name, function)) return true;
+    }
+    return false;
+}
+
+/// The arrays of functions that run before and after the program have types of their own.
+fn arrayType(name: []const u8) ?std.elf.SHT {
+    for ([_][]const u8{ ".init_array", ".fini_array", ".preinit_array" }, [_]std.elf.SHT{ .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY }) |start, sht| {
+        const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
+        if (rest.len == 0 or rest[0] == '.') return sht;
+    }
+    return null;
+}
+
 fn isBssName(name: []const u8) bool {
     for ([_][]const u8{ ".bss", ".tbss" }) |start| {
         const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
@@ -10782,8 +10798,13 @@ fn mapInputSection(elf: *Elf, opts: struct {
         inline else => |shdr| {
             // Validate that the input is compatible with this section
             const cur_flags = elf.targetLoad(&shdr.flags).shf;
+            // Arrays of functions are written to by whoever loads the program, whatever an input says.
+            const array = switch (elf.targetLoad(&shdr.type)) {
+                .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => true,
+                else => false,
+            };
             if (cur_flags.EXECINSTR != opts.flags.EXECINSTR or
-                cur_flags.WRITE != opts.flags.WRITE or
+                (!array and cur_flags.WRITE != opts.flags.WRITE) or
                 cur_flags.TLS != opts.flags.TLS)
             {
                 return error.SectionFlagsConflict;
@@ -10831,17 +10852,18 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         const is_code = ip.isFunctionType(nav.resolved.?.type);
         const shndx: Section.Index = section: {
             if (nav.resolved.?.@"linksection".toSlice(ip)) |@"linksection"| {
+                const array = if (is_code) null else arrayType(@"linksection");
                 if (elf.mapInputSection(.{
                     .name = @"linksection",
                     .flags = .{
                         .ALLOC = true,
                         .EXECINSTR = is_code,
-                        .WRITE = !nav.resolved.?.@"const",
+                        .WRITE = array != null or !nav.resolved.?.@"const",
                         .TLS = elf.base.comp.config.hasTls() and
                             nav.resolved.?.@"threadlocal",
                     },
                     .entsize = 0,
-                    .type = .PROGBITS,
+                    .type = array orelse .PROGBITS,
                 })) |shndx| {
                     break :section shndx;
                 } else |err| switch (err) {
@@ -10942,7 +10964,22 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         else
             shndx_ni;
         try shndx.ensureAligned(elf, alignment);
-        const node = elf.addNodeAssumeCapacity(try parent_ni.addFloatingChild(gpa, &elf.mf, .{
+        const array = switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| switch (elf.targetLoad(&shdr.type)) {
+                .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => true,
+                else => false,
+            },
+        };
+        const node = elf.addNodeAssumeCapacity(if (array) node: {
+            const size = Type.fromInterned(nav.resolved.?.type).abiSize(zcu);
+            if (size % elf.targetPtrSize() != 0) return elf.base.comp.link_diags.fail("{f} is no pointer to a function, which its section holds", .{nav.fqn.fmt(ip)});
+            elf.growInitFiniArray(shndx, size);
+            break :node try shndx_ni.addHeaderChildAfter(gpa, &elf.mf, shndx_ni.last(&elf.mf), .{
+                .size = size,
+                .alignment = alignment,
+                .moved = true,
+            });
+        } else try parent_ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
             .moved = true, // as in `lazySymbolInner`
         }), .{ .nav = nmi });
@@ -11728,10 +11765,7 @@ fn loadObject(
 
                     // Assembly can have these without their type.
                     if (section.shdr.type == .PROGBITS and elf.ehdrType() != .REL) {
-                        for ([_][]const u8{ ".init_array", ".fini_array", ".preinit_array" }, [_]std.elf.SHT{ .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY }) |start, sht| {
-                            const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
-                            if (rest.len == 0 or rest[0] == '.') section.shdr.type = sht;
-                        }
+                        if (arrayType(name)) |sht| section.shdr.type = sht;
                     }
 
                     // Only `.bss` and `.tbss` take no space in the file: others can be anywhere, for
@@ -12304,6 +12338,30 @@ fn loadObject(
                         .GNU_IFUNC => if (elf.ehdrType() == .REL) .GNU_IFUNC else .FUNC,
                         .FILE, _ => continue,
                     };
+
+                    // The program's loader knows where a library's thread-local variables are; the
+                    // function of compiler-rt knows only those of a static program.
+                    if (input_symbol.info.bind == .WEAK and input_shndx != std.elf.SHN_UNDEF and isLoadersTlsFunction(name) and
+                        elf.ehdrType() == .DYN and elf.base.comp.config.output_mode == .Lib)
+                    {
+                        const gsi = elf.addGlobalSymbol(.{
+                            .node = .none,
+                            .name = name,
+                            .value = 0,
+                            .size = 0,
+                            .type = .FUNC,
+                            .bind = .strong,
+                            .visibility = .DEFAULT,
+                            .shndx = .UNDEF,
+                        }) catch |err| switch (err) {
+                            error.MultipleDefinitions => unreachable, // shndx is .UNDEF
+                            error.MultipleDefaultVersions => unreachable, // shndx is .UNDEF
+                            error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+                            else => |e| return e,
+                        };
+                        symbol.* = .{ .symbol = gsi.id() };
+                        continue;
+                    }
 
                     if (sections[input_shndx].discarded) switch (input_symbol.info.bind) {
                         // See the relocations below.
@@ -13460,6 +13518,34 @@ fn addInputSectionName(elf: *Elf, name: []const u8) std.mem.Allocator.Error!u32 
     elf.input_section_names.appendAssumeCapacity(0);
     return offset;
 }
+/// These arrays have no gaps: their sections are as long as what was added.
+fn growInitFiniArray(elf: *Elf, shndx: Section.Index, size: u64) void {
+    const new_size: u64 = switch (elf.shdrPtr(shndx)) {
+        inline else => |shdr| new_size: {
+            const old_size = elf.targetLoad(&shdr.size);
+            const new_size = old_size + size;
+            elf.targetStore(&shdr.size, @intCast(new_size));
+            break :new_size new_size;
+        },
+    };
+    if (elf.ehdrType() == .REL) return;
+    const section_end_sym: []const u8 = name: {
+        if (shndx == elf.shndx.init_array) break :name "__init_array_end";
+        if (shndx == elf.shndx.fini_array) break :name "__fini_array_end";
+        if (shndx == elf.shndx.preinit_array) break :name "__preinit_array_end";
+        unreachable;
+    };
+    // The symbol was created back in `initHeaders`, we just need to update its value to the new
+    // end of the section.
+    elf.globalByName(.{
+        .name = section_end_sym,
+        .version = null,
+    }).?.id().flushMoved(
+        elf,
+        shndx.vaddr(elf) + new_size,
+    );
+}
+
 fn addInitFiniArrayInputSectionAssumeCapacity(elf: *Elf, opts: struct {
     shndx: Section.Index,
     input: Input.Index,
@@ -13469,34 +13555,7 @@ fn addInitFiniArrayInputSectionAssumeCapacity(elf: *Elf, opts: struct {
 }) Error!Input.Section.Index {
     const gpa = elf.base.comp.gpa;
     const shndx = opts.shndx;
-
-    {
-        const new_size: u64 = switch (elf.shdrPtr(shndx)) {
-            inline else => |shdr| new_size: {
-                const old_size = elf.targetLoad(&shdr.size);
-                const new_size = old_size + opts.input_section_file_location.size;
-                elf.targetStore(&shdr.size, @intCast(new_size));
-                break :new_size new_size;
-            },
-        };
-        if (elf.ehdrType() != .REL) {
-            const section_end_sym: []const u8 = name: {
-                if (shndx == elf.shndx.init_array) break :name "__init_array_end";
-                if (shndx == elf.shndx.fini_array) break :name "__fini_array_end";
-                if (shndx == elf.shndx.preinit_array) break :name "__preinit_array_end";
-                unreachable;
-            };
-            // The symbol was created back in `initHeaders`, we just need to update its value to the new
-            // end of the section.
-            elf.globalByName(.{
-                .name = section_end_sym,
-                .version = null,
-            }).?.id().flushMoved(
-                elf,
-                shndx.vaddr(elf) + new_size,
-            );
-        }
-    }
+    elf.growInitFiniArray(shndx, opts.input_section_file_location.size);
 
     const priority: ?u16 = priority: {
         if (opts.priorities == null) {
@@ -16048,6 +16107,10 @@ fn moveToBss(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, zav: *Zav, m
     const resolved = ip.getNav(nav_index).resolved.?;
     // An update could give it another value.
     if (comp.config.incremental) return false;
+    // These get their lengths and values when all code has been written.
+    for ([_]?InternPool.Nav.Index{ zcu.coverage.guards, zcu.coverage.guard_count, zcu.coverage.counters, zcu.coverage.points }) |nav| {
+        if (nav == nav_index) return false;
+    }
     // The kernel's files and sBPF's have their own way of placing data.
     if (elf.ehdrMachine() == .BPF) return false;
     if (resolved.@"const" or resolved.@"linksection".toSlice(ip) != null or ip.isFunctionType(resolved.type)) return false;

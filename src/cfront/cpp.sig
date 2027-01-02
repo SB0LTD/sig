@@ -250,6 +250,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         s.pie = false;
     }
     if (own_headers) try s.dirs.append(arena, .{ .path = try std.fs.path.join(arena, &.{ job.lib_dir, "include" }), .system = true });
+    try onlyOnce(arena, &s.dirs);
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie and !s.undef) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
@@ -265,6 +266,32 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         s.own_text += line.len;
     }
     return s;
+}
+/// A directory that is named twice counts where it is first, and as one of the system where it is one:
+/// `#include_next` in its headers would find them again. As GCC and Clang do.
+fn onlyOnce(arena: Allocator, dirs: *std.ArrayList(cxx.pp.Dir)) Error!void {
+    const names = try arena.alloc([]const u8, dirs.items.len);
+    for (names, dirs.items) |*name, dir| name.* = try std.fs.path.resolve(arena, &.{dir.path});
+    var n: usize = 0;
+    for (dirs.items, names, 0..) |dir, name, i| {
+        const again = for (dirs.items, names, 0..) |other, its, j| {
+            if (i == j or other.framework != dir.framework or !eql(u8, its, name)) continue;
+            if (if (other.system == dir.system) j < i else other.system) break true;
+        } else false;
+        if (again) continue;
+        dirs.items[n] = dir;
+        n += 1;
+    }
+    dirs.items.len = n;
+}
+test onlyOnce {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var dirs: std.ArrayList(cxx.pp.Dir) = .empty;
+    for ([_]cxx.pp.Dir{ .{ .path = "a" }, .{ .path = "b/" }, .{ .path = "./a" }, .{ .path = "b", .system = true }, .{ .path = "c", .system = true }, .{ .path = "x/../b", .system = true } }) |dir| try dirs.append(arena.allocator(), dir);
+    try onlyOnce(arena.allocator(), &dirs);
+    try std.testing.expectEqual(3, dirs.items.len);
+    for (dirs.items, [_][]const u8{ "a", "b", "c" }) |dir, path| try std.testing.expectEqualStrings(path, dir.path);
 }
 /// `-fgnuc-version=4.2.1`: the GCC that this one says to be; 0: none.
 fn gnuVersion(job: *Job, s: *Setup, arg: []const u8, text: []const u8) Error!void {

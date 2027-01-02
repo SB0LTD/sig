@@ -714,11 +714,15 @@ pub const Inliner = struct {
             error.NoSpace, error.Unsupported => {},
         };
     }
+    /// Whether others announce or count what they do, and this one does not.
+    fn silent(cg: *const Ctx, info: InternPool.Key.Func) bool {
+        return (cg.mod.sanitize_thread or cg.mod.fuzz or cg.pt.zcu.coverage.guards != null) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation;
+    }
     pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
         const info = cg.pt.zcu.funcInfo(func);
         // Nor its code in a function that announces or counts what it does.
-        if ((cg.mod.sanitize_thread or cg.mod.fuzz or cg.pt.zcu.coverage.guards != null) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
+        if (silent(cg, info)) return no("no instrumentation");
         var named = cg.*;
         named.func = &info;
         // Only the function that the copy is in shows its variables.
@@ -787,6 +791,8 @@ pub const Inliner = struct {
         try b.guardEdges(s);
     }
     fn copy(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
+        // The start of a program would take `main` in, which then counted nothing.
+        if (b.cg.func) |func| if (silent(b.cg, func.*)) return;
         if (!b.f.has_call) return;
         // Code that must not call the libraries of the sanitizers would get what does.
         if ((b.cg.mod.sanitize_thread and !b.watched) or (b.cg.mod.fuzz and !b.counts)) return;

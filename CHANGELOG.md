@@ -69,6 +69,11 @@ reproduces itself.
 - Linux programs with glibc: a variable of the C library that has several names, such as `environ`, was a
   different one in the program than in the library, so the programs it started got no environment.
 - Calls with more than four results, such as vectors of six elements on SPARC, did not compile.
+- C++: what `if (x) Lock l(m);` declares without braces is destroyed with the branch, not behind it.
+- C and C++: a directory for headers that is named twice is searched once, which `#include_next` needs.
+- ThreadSanitizer's library is built without Clang; `-fsanitize-coverage-trace-pc-guard` on Linux.
+- Shared libraries without libc: thread-local variables come from the program's loader.
+- `std.DynLib` finds symbols without a version in a library with a table of versions.
 - M68k: a struct with an array of one float comes back in `fp0`, as in C.
 - ARM64 without the optimizer: a result with a part of no bytes made the compiler crash.
 - Windows: writing one byte many times to a file made a system call for each of them.

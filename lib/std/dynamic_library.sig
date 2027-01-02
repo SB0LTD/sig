@@ -527,6 +527,9 @@ pub const ElfDynLib = struct {
 };
 
 fn checkver(def_arg: *elf.Verdef, vsym_arg: elf.Versym, vername: []const u8, strings: [*:0]u8) bool {
+    // A symbol without a version, also in a library that has a table of them, or the version that
+    // counts for those who name none.
+    if (vername.len == 0) return !vsym_arg.HIDDEN;
     var def = def_arg;
     const vsym_index = vsym_arg.VERSION;
     while (true) {
