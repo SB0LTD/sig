@@ -270,7 +270,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         // What the assembler's text has no name for.
         const raw = switch (job.target.cpu.arch) {
             .aarch64, .aarch64be => cut(u8, line, "\t.inst "),
-            .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
+            .riscv64, .riscv32, .loongarch64, .loongarch32 => cut(u8, line, "\t.word "),
             .riscv64be, .riscv32be => cut(u8, line, "\t.insn 4, "),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el, .powerpc, .powerpc64, .powerpc64le, .sparc, .sparc64 => cut(u8, line, "\t.long 0x"),
             // Each line is one instruction.
@@ -284,7 +284,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
                 (starts(u8, line, "\tf") and !starts(u8, line, "\tfxsave") and !starts(u8, line, "\tfxrstor")),
             // The generator has no instruction for what the processor or the convention has not: these
             // are the texts that a front end wrote.
-            .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
+            .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64, .loongarch32 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => if (raw) |w| mipsFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0) else numbered(line, "$f"),
             .powerpc, .powerpc64, .powerpc64le => if (raw) |w|
                 ppcFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0)

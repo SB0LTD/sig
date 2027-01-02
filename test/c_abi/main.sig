@@ -12,6 +12,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
     !builtin.cpu.arch.isMips() and !builtin.cpu.arch.isPowerpc32() and builtin.cpu.arch != .riscv32 and
+    builtin.cpu.arch != .loongarch32 and
     builtin.cpu.arch != .hexagon and builtin.cpu.arch != .m68k and builtin.cpu.arch != .sparc and
     builtin.cpu.arch != .s390x;
 

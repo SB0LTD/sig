@@ -36,7 +36,7 @@ fn elfFlags(target: *const std.Target) ?u32 {
             break :flags if (isSoftFloat(target.abi)) 0 else float;
         },
         // Version 1 of the object format, and the float ABI.
-        .loongarch64 => 0x40 | @as(u32, if (isSoftFloat(target.abi))
+        .loongarch64, .loongarch32 => 0x40 | @as(u32, if (isSoftFloat(target.abi))
             1
         else if (target.abi == .gnuf32 or target.abi == .muslf32 or target.abi == .f32)
             2

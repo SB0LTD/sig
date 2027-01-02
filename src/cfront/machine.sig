@@ -65,7 +65,7 @@ pub fn extendsZero(a: Arch) bool {
 pub fn first(a: Arch) u8 {
     return switch (a) {
         .riscv64, .riscv32 => 10,
-        .loongarch64, .mips, .mipsel, .mips64, .mips64el => 4,
+        .loongarch64, .loongarch32, .mips, .mipsel, .mips64, .mips64el => 4,
         .powerpc, .powerpc64, .powerpc64le => 3,
         .s390x => 2,
         .sparc64, .sparc => 8,
@@ -81,7 +81,7 @@ pub fn framePointer(a: Arch) u8 {
         .arm => 11,
         .thumb => 7,
         .riscv64, .riscv32 => 8,
-        .loongarch64 => 22,
+        .loongarch64, .loongarch32 => 22,
         .mips, .mipsel, .mips64, .mips64el => 30,
         .powerpc, .powerpc64, .powerpc64le => 31,
         .s390x => 11,
@@ -106,7 +106,7 @@ pub fn base(a: Arch) ?u8 {
         .x86 => 6,
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
-        .loongarch64 => 23,
+        .loongarch64, .loongarch32 => 23,
         .mips, .mipsel, .mips64, .mips64el => 23,
         // Not r30, which the linker's jumps to other modules may want on 32 bits.
         .powerpc, .powerpc64, .powerpc64le => 29,
@@ -126,7 +126,7 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .x86 => .{ .gp = 7, .sse = 0xff },
         .arm, .thumb => .{ .gp = 0x500f, .sse = 0x00ff },
         .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = if (keepsDoubles(abi)) 0xf003_fcff else 0xffff_ffff },
-        .loongarch64 => .{ .gp = 0x001f_fff2, .sse = if (keepsDoubles(abi)) 0x00ff_ffff else 0xffff_ffff },
+        .loongarch64, .loongarch32 => .{ .gp = 0x001f_fff2, .sse = if (keepsDoubles(abi)) 0x00ff_ffff else 0xffff_ffff },
         .mips, .mipsel => .{ .gp = 0x8300_fffe, .sse = 0x000f_ffff },
         .mips64, .mips64el => .{ .gp = 0x8300_fffe, .sse = 0x00ff_ffff },
         .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0x1ff9, .sse = 0x3fff },
@@ -154,7 +154,7 @@ pub fn saved(a: Arch) Clobbers {
         .x86 => .{ .gp = 0xc8, .sse = 0 },
         .arm, .thumb => .{ .gp = 0x0ff0, .sse = 0xff00 },
         .riscv64, .riscv32 => .{ .gp = 0x0ffc_0200, .sse = 0x0ffc_0300 },
-        .loongarch64 => .{ .gp = 0xff80_0000, .sse = 0xff00_0000 },
+        .loongarch64, .loongarch32 => .{ .gp = 0xff80_0000, .sse = 0xff00_0000 },
         .mips, .mipsel => .{ .gp = 0x00ff_0000, .sse = 0x5550_0000 },
         .mips64, .mips64el => .{ .gp = 0x00ff_0000, .sse = 0xff00_0000 },
         .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0xffff_c000, .sse = 0xffff_c000 },
@@ -180,7 +180,7 @@ pub fn setStack(a: Arch) []const u8 {
         .aarch64 => "\tmov sp, x0\n",
         .arm, .thumb => "\tmov sp, r0\n",
         .riscv64, .riscv32 => "\tmv sp, a0\n",
-        .loongarch64 => "\tmove $sp, $a0\n",
+        .loongarch64, .loongarch32 => "\tmove $sp, $a0\n",
         .mips, .mipsel, .mips64, .mips64el => "\tmove $sp, $4\n",
         // What was at the place it goes to belonged to `alloca`, and there is the chain of frames.
         .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 3\n\tstwux 0, 1, 12\n",
@@ -204,7 +204,7 @@ pub fn getStack(a: Arch) []const u8 {
         .aarch64 => "\tmov x0, sp\n",
         .arm, .thumb => "\tmov r0, sp\n",
         .riscv64, .riscv32 => "\tmv a0, sp\n",
-        .loongarch64 => "\tmove $a0, $sp\n",
+        .loongarch64, .loongarch32 => "\tmove $a0, $sp\n",
         .mips, .mipsel, .mips64, .mips64el => "\tmove $4, $sp\n",
         .powerpc, .powerpc64, .powerpc64le => "\tmr 3, 1\n",
         .s390x => "\tlgr %r2, %r15\n",
@@ -224,7 +224,7 @@ pub fn endStack(a: Arch) []const u8 {
         .x86 => "\tmovl %esi, %esp\n",
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
-        .loongarch64 => "\tmove $sp, $s0\n",
+        .loongarch64, .loongarch32 => "\tmove $sp, $s0\n",
         .mips, .mipsel, .mips64, .mips64el => "\tmove $sp, $23\n",
         .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 29\n\tstwux 0, 1, 12\n",
         .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tsubf 12, 1, 29\n\tstdux 0, 1, 12\n",
@@ -242,6 +242,7 @@ pub fn allocate(a: Arch, probe: bool) []const u8 {
         .arm, .thumb => return "1:\tcmp r0, #4096\n\tblo 2f\n\tsub sp, sp, #4096\n\tstr r0, [sp]\n\tsub r0, r0, #4096\n\tb 1b\n2:\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
         .riscv64, .riscv32 => return "\tlui t0, 1\n1:\tbltu a0, t0, 2f\n\tsub sp, sp, t0\n\tsb a0, 0(sp)\n\tsub a0, a0, t0\n\tj 1b\n2:\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
         .loongarch64 => return "\tlu12i.w $t6, 1\n1:\tbltu $a0, $t6, 2f\n\tsub.d $sp, $sp, $t6\n\tst.b $a0, $sp, 0\n\tsub.d $a0, $a0, $t6\n\tb 1b\n2:\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        .loongarch32 => return "\tlu12i.w $t6, 1\n1:\tbltu $a0, $t6, 2f\n\tsub.w $sp, $sp, $t6\n\tst.b $a0, $sp, 0\n\tsub.w $a0, $a0, $t6\n\tb 1b\n2:\tsub.w $sp, $sp, $a0\n\taddi.w $a0, $sp, @OUT@\n",
         .mips, .mipsel => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tsubu $4, $4, $15\n\tb 1b\n2:\tsubu $sp, $sp, $4\n\taddiu $4, $sp, @OUT@\n",
         .mips64, .mips64el => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tdsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tdsubu $4, $4, $15\n\tb 1b\n2:\tdsubu $sp, $sp, $4\n\tdaddiu $4, $sp, @OUT@\n",
         .powerpc => return "\tlwz 0, 0(1)\n1:\tcmplwi 3, 4096\n\tblt 2f\n\tstwu 0, -4096(1)\n\taddi 3, 3, -4096\n\tb 1b\n2:\tneg 3, 3\n\tstwux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
@@ -264,6 +265,7 @@ pub fn allocate(a: Arch, probe: bool) []const u8 {
         .arm, .thumb => "\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
         .riscv64, .riscv32 => "\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
         .loongarch64 => "\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        .loongarch32 => "\tsub.w $sp, $sp, $a0\n\taddi.w $a0, $sp, @OUT@\n",
         .mips, .mipsel => "\tsubu $sp, $sp, $4\n\taddiu $4, $sp, @OUT@\n",
         .mips64, .mips64el => "\tdsubu $sp, $sp, $4\n\tdaddiu $4, $sp, @OUT@\n",
         // The lowest word is the address of the caller's frame, at every moment.
@@ -290,7 +292,7 @@ pub fn breakpoint(a: Arch) []const u8 {
         .aarch64 => "\tbrk #0xf000\n",
         .arm, .thumb => "\tbkpt #0\n",
         .riscv64, .riscv32 => "\tebreak\n",
-        .loongarch64 => "\tbreak 0\n",
+        .loongarch64, .loongarch32 => "\tbreak 0\n",
         .mips, .mipsel, .mips64, .mips64el => "\tbreak\n",
         .powerpc, .powerpc64, .powerpc64le => "\ttrap\n",
         // No instruction: a system says so with the signal of a debugger.
@@ -359,10 +361,12 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
             if (!dynamic) return .{ .text = try m.fmtText("\tla.tls.ie a0, {s}\n\tadd a0, a0, tp\n", .{name}) };
             return .{ .changed = all, .text = try m.fmtText("\tla.tls.gd a0, {s}\n\tcall __tls_get_addr@plt\n", .{name}) };
         },
-        .loongarch64 => {
-            if (local) return .{ .text = try m.fmtText("\tla.tls.le $a0, {s}\n\tadd.d $a0, $a0, $tp\n", .{name}) };
-            if (!dynamic) return .{ .text = try m.fmtText("\tla.tls.ie $a0, {s}\n\tadd.d $a0, $a0, $tp\n", .{name}) };
-            return .{ .changed = all, .text = try m.fmtText("\tla.tls.gd $a0, {s}\n\tcall36 __tls_get_addr\n", .{name}) };
+        .loongarch64, .loongarch32 => {
+            const add: []const u8 = if (m.arch == .loongarch32) "add.w" else "add.d";
+            const call: []const u8 = if (m.arch == .loongarch32) "bl" else "call36";
+            if (local) return .{ .text = try m.fmtText("\tla.tls.le $a0, {s}\n\t{s} $a0, $a0, $tp\n", .{ name, add }) };
+            if (!dynamic) return .{ .text = try m.fmtText("\tla.tls.ie $a0, {s}\n\t{s} $a0, $a0, $tp\n", .{ name, add }) };
+            return .{ .changed = all, .text = try m.fmtText("\tla.tls.gd $a0, {s}\n\t{s} __tls_get_addr\n", .{ name, call }) };
         },
         .arm, .thumb => {
             // Where the program counter is when an instruction reads it.
@@ -605,8 +609,10 @@ pub fn halvesOf(m: anytype, big: bool) Error!ir.Halves {
             .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ St(0), St(4), St(12), St(8), St(16), St(20) }, nothing, 24),
         };
     }
+    const loong = m.arch == .loongarch32;
+    const a: u32 = first(m.arch);
     var six: [6]u32 = undefined;
-    for (&six, 0..) |*l, i| l.* = Loc.gp(@intCast(10 + i));
+    for (&six, 0..) |*l, i| l.* = Loc.gp(a + @as(u32, @intCast(i)));
     if (big) {
         // The upper half of a number is in the first of its two registers.
         const x = [2]u32{ six[1], six[0] };
@@ -633,9 +639,11 @@ pub fn halvesOf(m: anytype, big: bool) Error!ir.Halves {
     }
     var float = six;
     // Never asked for where the other registers have the floats: soft.sig has made calls of them.
-    float[0] = Loc.sse(10);
-    const back = [2]u32{ Loc.gp(10), Loc.gp(11) };
+    float[0] = Loc.sse(if (loong) 0 else 10);
+    const back = [2]u32{ six[0], six[1] };
     return .{
+        // Registers for doubles exchange their halves with two others.
+        .pack = loong and m.loong.d,
         .gp_clobber = c.gp,
         .sse_clobber = c.sse,
         .udiv = try S.helper(m, "__udivdi3", six, back, 0),

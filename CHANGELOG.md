@@ -43,6 +43,8 @@ reproduces itself.
 - C and C++: `<immintrin.h>` up to AVX2 and AVX-512 on vectors of 128 and 256 bits, `arm_neon.h`,
   `arm_sve.h`, `arm_acle.h` and `wasm_simd128.h`; `target("...")`, `asm goto`, `_Float16`, soft-float
   targets and atomics of 16 bytes.
+- C and glibc for LoongArch of 32 bits (`loongarch32-linux-gnu` and `-gnusf`), with and without the
+  feature 32s. Its libunwind has no code for that processor: no C++ exceptions.
 - Windows with Visual C++'s headers and libraries: `<windows.h>` in C and C++ up to C++20 for x86-64, ARM64 and
   32-bit x86, with exceptions, objects by value, `__ptr32`, `__ptr64` and, on 32 bits, `__asm { }` and
   `__declspec(naked)`.

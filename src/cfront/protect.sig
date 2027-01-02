@@ -65,7 +65,7 @@ pub fn set(m: *Module, target: *const std.Target) Module.Error!void {
         x.fail.link = name;
         x.loc = Loc.gp(1);
     } else {
-        var s: cabi.State = if (m.arch == .loongarch64) .loongarch(m.abi) else .init(m.abi, false);
+        var s: cabi.State = if (m.arch.isLoong()) .loongarch(m.abi) else .init(m.abi, false);
         const w = machine.word(m.arch);
         if (x.argument != .none) x.loc = s.arg(.{ .size = w, .alignment = w, .leaves = &.{.{ .off = 0, .size = w, .kind = .int }} }, true).parts[0].loc;
         x.stack = std.mem.alignForward(u32, s.stack, m.abi.stackAlign());

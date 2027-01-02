@@ -58,7 +58,7 @@ static void assert_or_panic(bool ok) {
 #  define ZIG_NO_I128
 #endif
 
-#if defined(__m68k__) || (defined(__sparc__) && !defined(__arch64__))
+#if defined(__m68k__) || (defined(__sparc__) && !defined(__arch64__)) || (defined(__loongarch__) && __loongarch_grlen == 32)
 #  define ZIG_NO_I128
 #endif
 
@@ -15890,7 +15890,26 @@ struct SplitStructMixed zig_ret_split_struct_mixed();
 
 struct BigStruct zig_big_struct_both(struct BigStruct);
 
+// Two doubles fit in registers only as named arguments: RISC-V and LoongArch of 32 bits pass these
+// by their address.
+struct VaPair { double x, y; };
+static void va_pairs(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++) {
+        struct VaPair p = va_arg(ap, struct VaPair);
+        assert_or_panic(p.x == i + 0.5);
+        assert_or_panic(p.y == -i);
+        assert_or_panic(va_arg(ap, int) == 7 * i);
+    }
+    va_end(ap);
+}
+
 void run_c_tests(void) {
+    {
+        void (*volatile call)(int, ...) = va_pairs;
+        call(3, (struct VaPair){0.5, 0}, 0, (struct VaPair){1.5, -1}, 7, (struct VaPair){2.5, -2}, 14);
+    }
     zig_u8(0xff);
     zig_u16(0xfffe);
     zig_u32(0xfffffffd);

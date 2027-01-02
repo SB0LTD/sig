@@ -109,7 +109,7 @@ fn Text(comptime A: type) type {
                 if (t.l.dynamic) try t.push(if (A == Riscv)
                     .{ .op = .addi, .d = machine.base(t.m.arch).?, .a = A.sp }
                 else
-                    .{ .op = .addi_d, .d = machine.base(t.m.arch).?, .a = A.sp });
+                    .{ .op = if (t.m.arch == .loongarch32) .addi_w else .addi_d, .d = machine.base(t.m.arch).?, .a = A.sp });
             }
             t.ended = false;
             try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .block = b } });
@@ -292,7 +292,7 @@ fn Text(comptime A: type) type {
                     } else try t.p("\tla.got $r{d}, {s}\n", .{ m.d, s.text });
                     if (m.imm == 0) return;
                     if (m.imm < -2048 or m.imm > 2047) return error.Unsupported;
-                    return if (riscv) t.p("\taddi x{d}, x{d}, {d}\n", .{ m.d, m.d, m.imm }) else t.p("\taddi.d $r{d}, $r{d}, {d}\n", .{ m.d, m.d, m.imm });
+                    return if (riscv) t.p("\taddi x{d}, x{d}, {d}\n", .{ m.d, m.d, m.imm }) else t.p("\taddi.{s} $r{d}, $r{d}, {d}\n", .{ if (t.m.arch == .loongarch32) "w" else "d", m.d, m.d, m.imm });
                 },
             };
             if (s.kind == .blob) {
@@ -302,6 +302,7 @@ fn Text(comptime A: type) type {
             // The linker puts a stub in between for a function of a shared library.
             const call = m.op == .call;
             if (riscv) return t.p("\t{s} {s}@plt\n", .{ if (call) "call" else "tail", s.text });
+            if (t.m.arch == .loongarch32) return t.p("\t{s} {s}\n", .{ if (call) "bl" else "b", s.text });
             if (call) try t.p("\tcall36 {s}\n", .{s.text}) else try t.p("\ttail36 $t0, {s}\n", .{s.text});
         }
     };
@@ -326,12 +327,17 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     try soft.run(l);
-    if (m.arch == .loongarch64) {
-        var conf: opt.loongarch64.Config = .{ .in_order = m.in_order, .frame = soft.keepsFrame(l), .varargs = l.va.on, .probe = m.o.probe };
+    if (m.arch.isLoong()) {
+        const la32 = m.arch == .loongarch32;
+        if (la32) {
+            try opt.split64.run(f, s);
+            try opt.split64.simple(f, s);
+        }
+        var conf: opt.loongarch64.Config = .{ .la32 = la32, .s = m.loong.s, .in_order = m.in_order, .frame = soft.keepsFrame(l), .varargs = l.va.on, .probe = m.o.probe };
         conf.f = m.loong.f and !m.o.soft;
         conf.d = m.loong.d and conf.f and !m.o.soft_double;
         // Nobody has asked for them back.
-        if (m.abi == .lp64) conf.saved_sse = 0;
+        if (m.abi == .lp64 or m.abi == .ilp32) conf.saved_sse = 0;
         try opt.loongarch64.select(f, s, conf);
         return body(Loong, l, s, conf);
     }

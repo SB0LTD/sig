@@ -479,7 +479,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         // In C the program says whether it wants more than the standard has.
         if (s.o.c) try s.text.appendSlice(arena, "#undef _GNU_SOURCE\n");
         if (cpu.has(.wasm, .atomics)) try s.text.print(arena, define, .{"_REENTRANT"});
-    } else if (cpu.arch == .loongarch64) {
+    } else if (cpu.arch == .loongarch64 or cpu.arch == .loongarch32) {
         // Of the convention, not of the processor.
         try s.text.appendSlice(arena, switch (general_only.passed(job.target)) {
             0 => "#define __loongarch_frlen 0\n#define __loongarch_soft_float 1\n",
@@ -966,7 +966,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .avr = cfront.avr(&x.cpu),
         .bpf = cfront.bpf(t, &x.cpu),
         .wasm = try cfront.wasm(arena.allocator(), &x.cpu),
-        .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
+        .in_order = (t.cpu.arch == .loongarch64 or t.cpu.arch == .loongarch32) and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .directory = try cfront.directory(job, arena.allocator(), o),
         .io = job.io,
@@ -1282,6 +1282,7 @@ const Backend = struct {
         arch: @FieldType(Module, "arch"),
         abi: opt.cabi.Abi,
         arm: Module.Arm,
+        loong: Module.Loong,
 
         pub fn library(x: Owner, name: []const u8) Module.Error!u32 {
             return x.m.library(name) catch |e| switch (e) {
@@ -1293,7 +1294,7 @@ const Backend = struct {
     };
     fn halves(ctx: *anyopaque, m: *cxx.module.Module) cxx.module.Error!opt.ir.Halves {
         const b: *Backend = @ptrCast(@alignCast(ctx));
-        const x: Owner = .{ .m = m, .arch = b.c.arch, .abi = b.c.abi, .arm = b.c.arm };
+        const x: Owner = .{ .m = m, .arch = b.c.arch, .abi = b.c.abi, .arm = b.c.arm, .loong = .{ .d = b.c.loong.d and !b.c.o.soft and !b.c.o.soft_double } };
         return machine.halvesOf(x, m.u.target.isBig()) catch |e| return b.invalid(e);
     }
     fn threadLocal(ctx: *anyopaque, _: *cxx.module.Module, name: []const u8, model: cxx.cpu.Model) cxx.module.Error!cxx.cpu.Tls {
@@ -1433,7 +1434,7 @@ const Backend = struct {
             .x86_64 => try x86_64.write(&to, s),
             .aarch64 => try aarch64.write(&to, s),
             .x86 => try x86.write(&to, s),
-            .riscv64, .riscv32, .loongarch64 => try risc.write(&to, s),
+            .riscv64, .riscv32, .loongarch64, .loongarch32 => try risc.write(&to, s),
             .arm, .thumb => try arm.write(&to, s),
             .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
             .s390x, .sparc64, .sparc => try z_text.write(&to, s),
@@ -1730,6 +1731,7 @@ test "C for other systems and processors" {
         .{ "x86_64-freestanding", &.{ "add:", "table:" } },
         .{ "thumb-freestanding-eabihf", &.{ "add:", "table:" } },
         .{ "riscv32-freestanding", &.{ "add:", "table:" } },
+        .{ "loongarch32-freestanding", &.{ "add:", "table:" } },
         .{ "x86_64-uefi", &.{ "add:", "%rcx" } },
         .{ "aarch64-uefi", &.{ "add:", "table:" } },
         .{ "aarch64-ios", &.{"_add:"} },
@@ -2032,7 +2034,7 @@ const test_source =
 ;
 
 /// The other processors of C++.
-const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "aarch64_be-linux-gnu", "armeb-linux-gnueabihf", "thumbeb-linux-musleabi", "riscv64be-linux-musl", "riscv32be-linux-musl" } ++ linked;
+const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "loongarch32-linux-gnu", "aarch64_be-linux-gnu", "armeb-linux-gnueabihf", "thumbeb-linux-musleabi", "riscv64be-linux-musl", "riscv32be-linux-musl" } ++ linked;
 const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu" };
 
 test "Objective-C and blocks as text" {
@@ -2483,6 +2485,7 @@ test "exceptions as text" {
         .{ "x86-linux-gnu", &dwarf },
         .{ "riscv64-linux-gnu", &dwarf },
         .{ "riscv32-linux-gnu", &dwarf },
+        .{ "loongarch32-linux-gnu", &dwarf },
         .{ "loongarch64-linux-gnu", &dwarf },
         .{ "mipsel-linux-musl", &dwarf },
         .{ "mips64el-linux-musl", &dwarf },

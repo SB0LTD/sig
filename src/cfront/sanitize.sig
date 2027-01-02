@@ -156,7 +156,7 @@ fn announce(m: *Module, section: []const u8, function: []const u8) Module.Error!
         else
             try m.print("\tadrp x0, {s}\n\tadd x0, x0, :lo12:{s}\n\tadrp x1, {s}\n\tadd x1, x1, :lo12:{s}\n\tb {s}\n", .{ a, a, b, b, to }),
         .riscv64 => try m.print("\tlla a0, {s}\n\tlla a1, {s}\n\ttail {s}\n", .{ a, b, to }),
-        .loongarch64 => try m.print("\tla.local $a0, {s}\n\tla.local $a1, {s}\n\tb {s}\n", .{ a, b, to }),
+        .loongarch64, .loongarch32 => try m.print("\tla.local $a0, {s}\n\tla.local $a1, {s}\n\tb {s}\n", .{ a, b, to }),
         else => return error.Unsupported, // `withoutCoverage` refused it
     }
     try starter(m, label, false);

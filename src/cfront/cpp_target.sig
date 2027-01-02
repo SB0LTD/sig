@@ -21,6 +21,7 @@ pub fn of(t: *const std.Target) ?Target {
         .riscv64, .riscv64be => .riscv64,
         .riscv32, .riscv32be => .riscv32,
         .loongarch64 => .loongarch64,
+        .loongarch32 => .loongarch32,
         .mips, .mipsr6 => .mips,
         .mipsel, .mipsr6el => .mipsel,
         .mips64, .mips64r6 => .mips64,

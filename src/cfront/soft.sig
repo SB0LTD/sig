@@ -20,7 +20,7 @@ pub fn set(job: *cfront.Job, x: *cfront.Flags) error{OutOfMemory}!void {
         x.o.soft = true;
         x.o.general_only = true;
     }
-    if (arch.isRiscv() or arch == .loongarch64) return setRisc(job.target, x);
+    if (arch.isRiscv() or arch == .loongarch64 or arch == .loongarch32) return setRisc(job.target, x);
     if (!x.o.general_only) return;
     // Two operations in one step are instructions of these registers.
     x.o.contract = .none;
@@ -48,7 +48,7 @@ fn setRisc(target: *const std.Target, x: *cfront.Flags) void {
     const passed = general_only.passed(target);
     // What is in one register for floats would be in two general ones: split64.sig of zpm knows no
     // way between them.
-    const narrow = cpu.arch.isRiscv32();
+    const narrow = cpu.arch.isRiscv32() or cpu.arch == .loongarch32;
     if (passed > has) {
         // Only for this file (`-march=`): the libraries want floats where there is no register.
         x.o.general_only = true;
@@ -107,12 +107,12 @@ pub fn run(l: anytype) Error!void {
             .gp_clobber = 7,
             .stack = true,
         },
-        .riscv64, .riscv32, .loongarch64 => risc: {
+        .riscv64, .riscv32, .loongarch64, .loongarch32 => risc: {
             const a: u8 = machine.first(m.arch);
             const changed = machine.clobbers(m.arch, m.abi);
             const own = switch (m.abi) {
                 .lp64, .ilp32 => Loc.gp(a),
-                else => Loc.sse(if (m.arch == .loongarch64) 0 else 10),
+                else => Loc.sse(if (m.arch.isLoong()) 0 else 10),
             };
             var pairs: [6]u32 = undefined;
             for (&pairs, a..) |*to, n| to.* = Loc.gp(@intCast(n));
@@ -121,7 +121,7 @@ pub fn run(l: anytype) Error!void {
                 .ret = Loc.gp(a),
                 .gp_clobber = changed.gp,
                 .sse_clobber = if (m.o.soft) 0 else changed.sse,
-                .pairs = if (m.arch == .riscv32) pairs else null,
+                .pairs = if (!m.arch.is64()) pairs else null,
                 .single = if (m.o.soft) null else .{ .arg = own, .ret = own, .long = m.arch == .riscv64 },
             };
         },

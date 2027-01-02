@@ -111,7 +111,8 @@ pub const Arm = struct {
 /// What a RISC-V processor has.
 pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
 /// What a LoongArch processor has.
-pub const Loong = struct { f: bool = true, d: bool = true };
+/// `s`: what LA32R, the smallest processor of 32 bits, lacks (feature 32s).
+pub const Loong = struct { f: bool = true, d: bool = true, s: bool = true };
 
 /// What a MIPS processor has: which release of its instructions.
 pub const Mips = struct { release: u8 = 1, nan2008: bool = false };

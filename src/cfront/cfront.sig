@@ -109,7 +109,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
             // Floats go by `passed` of general_only.sig: soft.sig.
             return null;
         },
-        .loongarch64 => {
+        .loongarch64, .loongarch32 => {
             if (!elf) return other;
             return null;
         },
@@ -185,6 +185,7 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .riscv64, .riscv64be => .riscv64,
         .riscv32, .riscv32be => .riscv32,
         .loongarch64 => .loongarch64,
+        .loongarch32 => .loongarch32,
         .arm, .armeb => .arm,
         .thumb, .thumbeb => .thumb,
         // Those of release 6 have names of their own.
@@ -227,7 +228,7 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
             4 => .lp64f,
             else => .lp64d,
         },
-        .riscv32, .riscv32be => switch (general_only.passed(target)) {
+        .riscv32, .riscv32be, .loongarch32 => switch (general_only.passed(target)) {
             0 => .ilp32,
             4 => .ilp32f,
             else => .ilp32d,
@@ -278,8 +279,8 @@ fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
     };
 }
 pub fn loong(cpu: *const std.Target.Cpu) Module.Loong {
-    if (cpu.arch != .loongarch64) return .{};
-    return .{ .f = cpu.has(.loongarch, .f), .d = cpu.has(.loongarch, .d) };
+    if (cpu.arch != .loongarch64 and cpu.arch != .loongarch32) return .{};
+    return .{ .f = cpu.has(.loongarch, .f), .d = cpu.has(.loongarch, .d), .s = cpu.arch == .loongarch64 or cpu.has(.loongarch, .@"32s") };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
     if (!cpu.arch.isRiscv()) return .{};
@@ -399,7 +400,7 @@ pub fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
 pub fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
         .riscv64, .riscv32, .riscv64be, .riscv32be => !cpu.has(.riscv, .unaligned_access),
-        .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
+        .loongarch64, .loongarch32 => !cpu.has(.loongarch, .unaligned_access),
         .arm, .thumb, .armeb, .thumbeb => cpu.has(.arm, .no_unaligned_access),
         .mips, .mipsel, .mips64, .mips64el => mips(cpu).release != 6,
         .mipsr6, .mipsr6el, .mips64r6, .mips64r6el => false,
@@ -413,7 +414,7 @@ fn headerFlags(target: *const std.Target) u32 {
     if (target.ofmt != .elf) return 0;
     return switch (target.cpu.arch) {
         .riscv64, .riscv32, .riscv64be, .riscv32be => general_only.passed(target) / 2,
-        .loongarch64 => switch (general_only.passed(target)) {
+        .loongarch64, .loongarch32 => switch (general_only.passed(target)) {
             0 => 0x41,
             4 => 0x42,
             else => 0x43,
@@ -811,7 +812,7 @@ fn debugKind(job: *Job, x: *Flags) Error!void {
         "it is only for ELF"
     else switch (job.target.cpu.arch) {
         // Every distance in the code is the linker's to say.
-        .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64, .avr => "the linker may still move code of this processor",
+        .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64, .loongarch32, .avr => "the linker may still move code of this processor",
         else => if (job.object == null) "this object goes straight to the linker" else {
             const object = job.object.?;
             const path = if (x.split == .single) object else try std.fmt.allocPrint(job.arena, "{s}.dwo", .{object[0 .. object.len - std.fs.path.extension(object).len]});
@@ -967,6 +968,7 @@ pub fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]con
             else => .elf,
         },
         .release6 = mips(&x.cpu).release == 6,
+        .la32r = !loong(&x.cpu).s,
         .v8plus = x.cpu.arch == .sparc and x.cpu.has(.sparc, .v9),
         .bpf = if (!x.cpu.arch.isBpf()) .kernel else if (bpf(job.target, &x.cpu).solana) |v| switch (v) {
             0 => .sbpf0,
@@ -1700,7 +1702,7 @@ const wide_source =
     \\
 ;
 const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" } ++ more_elf;
-const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl", "aarch64_be-linux-musl", "armeb-linux-musleabihf", "armeb-linux-musleabi", "thumbeb-linux-musleabihf", "riscv64be-linux-musl", "riscv32be-linux-musl", "riscv64be-freestanding-none", "riscv32be-freestanding-none" };
+const more_elf = .{ "loongarch32-linux-gnu", "loongarch32-linux-gnusf", "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl", "aarch64_be-linux-musl", "armeb-linux-musleabihf", "armeb-linux-musleabi", "thumbeb-linux-musleabihf", "riscv64be-linux-musl", "riscv32be-linux-musl", "riscv64be-freestanding-none", "riscv32be-freestanding-none" };
 
 test "C to an object: all of the language, on every processor" {
     inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu", "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
