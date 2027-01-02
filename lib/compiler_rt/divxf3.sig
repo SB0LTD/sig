@@ -92,6 +92,7 @@ pub fn div_f80(a: f80, b: f80) f80 {
     // polynomial approximation: reciprocal = 3/4 + 1/sqrt(2) - b/2.  This
     // is accurate to about 3.5 binary digits.
     const q63b: u64 = @intCast(bSignificand);
+    const q63a: u64 = @intCast(aSignificand);
     var recip64 = @as(u64, 0x7504f333F9DE6484) -% q63b;
     // 0x7504f333F9DE6484 / 2^64 + 1 = 3/4 + 1/sqrt(2)
 
@@ -164,10 +165,9 @@ pub fn div_f80(a: f80, b: f80) f80 {
     // Two cases: quotient is in [0.5, 1.0) or quotient is in [1.0, 2.0).
     // Right shift the quotient if it falls in the [1,2) range and adjust the
     // exponent accordingly.
-    const quotient: u64 = if (quotient128 < (integerBit << 1)) b: {
-        quotientExponent -= 1;
-        break :b @intCast(quotient128);
-    } else @intCast(quotient128 >> 1);
+    const small = quotient128 < (integerBit << 1);
+    if (small) quotientExponent -= 1;
+    const quotient: u64 = @intCast(if (small) quotient128 else quotient128 >> 1);
 
     // We are going to compute a residual of the form
     //
@@ -179,25 +179,19 @@ pub fn div_f80(a: f80, b: f80) f80 {
     //
     // If r is greater than 1/2 ulp(q)*b, then q rounds up.  Otherwise, we
     // already have the correct result.  The exact halfway case cannot occur.
-    const residual: u64 = -%(quotient *% q63b);
+    const residual = (@as(u128, q63a) << (if (small) 64 else 63)) - @as(u128, quotient) * q63b;
 
     const writtenExponent = quotientExponent + exponentBias;
     if (writtenExponent >= maxExponent) {
         // If we have overflowed the exponent, return infinity.
         return @bitCast(infRep | quotientSign);
     } else if (writtenExponent < 1) {
-        if (writtenExponent == 0) {
-            // Check whether the rounded result is normal.
-            if (residual > (bSignificand >> 1)) { // round
-                if (quotient == (integerBit - 1)) // If the rounded result is normal, return it
-                    return @bitCast(@as(Z, @bitCast(std.math.floatMin(T))) | quotientSign);
-            }
-        }
-        // Flush denormals to zero.  In the future, it would be nice to add
-        // code to round them correctly.
-        return @bitCast(quotientSign);
+        const absResult = compiler_rt.roundSubnormalQuotient(f80, quotient, residual, @intCast(bSignificand), @intCast(1 - writtenExponent));
+        return @bitCast(absResult | quotientSign);
     } else {
-        const round = @intFromBool(residual > (bSignificand >> 1));
+        // The quotient may be too small by 1.
+        const half = q63b >> 1;
+        const round = @as(Z, @intFromBool(residual > half)) + @intFromBool(residual > @as(u128, q63b) + half);
         // Insert the exponent
         var absResult = quotient | (@as(Z, @intCast(writtenExponent)) << significandBits);
         // Round

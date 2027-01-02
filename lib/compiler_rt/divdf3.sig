@@ -195,24 +195,8 @@ pub fn div_f64(a: f64, b: f64) f64 {
         // If we have overflowed the exponent, return infinity.
         return @bitCast(infRep | quotientSign);
     } else if (writtenExponent < 1) {
-        if (writtenExponent == 0) {
-            var absResult = quotient & significandMask;
-            // Round.
-            absResult += round;
-            if ((absResult & ~significandMask) != 0) {
-                // The rounded result is normal; return it.
-                return @bitCast(absResult | quotientSign);
-            }
-        }
-
-        const roundedQuotient = quotient +% round;
-        const shiftAmount: u32 = @intCast(1 - writtenExponent);
-        if (shiftAmount > significandBits + 1) {
-            return @bitCast(quotientSign);
-        }
-
-        const denormQuotient = roundedQuotient >> @as(std.math.Log2Int(Z), @intCast(shiftAmount));
-        return @bitCast((denormQuotient & significandMask) | quotientSign);
+        const absResult = compiler_rt.roundSubnormalQuotient(f64, quotient, residual, bSignificand, @intCast(1 - writtenExponent));
+        return @bitCast(absResult | quotientSign);
     } else {
         // Clear the implicit bit
         var absResult = quotient & significandMask;

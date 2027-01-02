@@ -67,6 +67,12 @@ test "divxf3" {
     try test__divxf3(0x1.a23b45362464523375893ab4cdefp+5, 0x1.12394205810257120adae8929f23p+16);
     try test__divxf3(0x1.a23b45362464523375893ab4cdefp+5, 0x1.febdcefa1231245f9abf2c3dfeffp-50);
 
-    // Result rounds down to zero
-    try expect__divxf3_result(6.72420628622418701252535563464350521E-4932, 2.0, 0x0);
+    // The smallest normal number
+    try expect__divxf3_result(6.72420628622418701252535563464350521E-4932, 2.0, 0x18000000000000000);
+
+    try expect__divxf3_result(@bitCast(@as(u80, 0x17fffffdffffffffff)), @bitCast(@as(u80, 0x1a9000000000000000)), 0x3ffce38e371c71c71c71);
+    try expect__divxf3_result(@bitCast(@as(u80, 0x198000000000000000)), @bitCast(@as(u80, 0x7fffffffffffffffe)), 0x40108000000000000001);
+    // Results below the normal numbers
+    try expect__divxf3_result(@bitCast(@as(u80, 0x8b5ecef99ce697775c33)), @bitCast(@as(u80, 0xcb79fff7ffffffffffff)), 0x33c00539d);
+    try expect__divxf3_result(@bitCast(@as(u80, 0xa858fffffffdffffffff)), @bitCast(@as(u80, 0xe8578000000000000000)), 0x7fffffff00000000);
 }

@@ -63,4 +63,8 @@ test "divdf3" {
 
     try test__divdf3(1.0, 0x1p1023, 0x0008000000000000);
     try test__divdf3(-1.0, 0x1p1023, 0x8008000000000000);
+
+    // Results below the normal numbers are rounded once, and as all others.
+    try test__divdf3(@bitCast(@as(u64, 0xa21ffdffffffffff)), @bitCast(@as(u64, 0xe330000000000000)), 0x1ffe00000);
+    try test__divdf3(@bitCast(@as(u64, 0x3f40000000000000)), @bitCast(@as(u64, 0xffe0000000000800)), 0x8000010000000000);
 }

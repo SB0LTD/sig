@@ -191,7 +191,9 @@ inline fn mulf3(comptime T: type, a: T, b: T) T {
         // handle this case separately, but we make it a special case to
         // simplify the shift logic.
         const shift: u32 = @truncate(@as(Z, 1) -% @as(u32, @bitCast(productExponent)));
-        if (shift >= ZSignificandBits) return @bitCast(productSign);
+        // With all bits behind the last place it may still be more than half of that: f80 uses
+        // the highest bit.
+        if (shift > ZSignificandBits) return @bitCast(productSign);
 
         // Otherwise, shift the significand of the result so that the round
         // bit is the high bit of productLo.
@@ -240,6 +242,10 @@ fn wideShrWithTruncation(comptime Z: type, hi: *Z, lo: *Z, count: u32) bool {
         inexact = (lo.* << @intCast(typeWidth -% count)) != 0;
         lo.* = (hi.* << @intCast(typeWidth -% count)) | (lo.* >> @intCast(count));
         hi.* = hi.* >> @intCast(count);
+    } else if (count == typeWidth) {
+        inexact = lo.* != 0;
+        lo.* = hi.*;
+        hi.* = 0;
     } else if (count < 2 * typeWidth) {
         inexact = ((hi.* << @intCast(2 * typeWidth -% count)) | lo.*) != 0;
         lo.* = hi.* >> @intCast(count -% typeWidth);

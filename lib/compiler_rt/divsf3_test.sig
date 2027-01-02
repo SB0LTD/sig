@@ -63,4 +63,9 @@ test "divsf3" {
 
     try test__divsf3(1.0, 0x1p127, 0x00400000);
     try test__divsf3(-1.0, 0x1p127, 0x80400000);
+
+    // Results below the normal numbers are rounded once, and as all others.
+    try test__divsf3(@bitCast(@as(u32, 0xb9810000)), @bitCast(@as(u32, 0xfe800100)), 0x810);
+    try test__divsf3(@bitCast(@as(u32, 0x1cfff7ff)), @bitCast(@as(u32, 0x67ffefff)), 1);
+    try test__divsf3(@bitCast(@as(u32, 0x3adfffff)), @bitCast(@as(u32, 0x7a000000)), 0x700000);
 }
