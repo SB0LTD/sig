@@ -3049,10 +3049,19 @@ inline Registers_mips_o32::Registers_mips_o32(const void *registers) {
                 "mips_o32 registers do not fit into unw_context_t");
   memcpy(&_registers, static_cast<const uint8_t *>(registers),
          sizeof(_registers));
+#ifdef __mips_hard_float
+  memcpy(_floats,
+         static_cast<const uint8_t *>(registers) +
+             offsetof(Registers_mips_o32, _floats),
+         sizeof(_floats));
+#endif
 }
 
 inline Registers_mips_o32::Registers_mips_o32() {
   memset(&_registers, 0, sizeof(_registers));
+#ifdef __mips_hard_float
+  memset(_floats, 0, sizeof(_floats));
+#endif
 }
 
 inline bool Registers_mips_o32::validRegister(int regNum) const {
@@ -3070,7 +3079,8 @@ inline bool Registers_mips_o32::validRegister(int regNum) const {
   if (regNum == UNW_MIPS_LO)
     return true;
 #endif
-#if defined(__mips_hard_float) && __mips_fpr == 32
+// 0: the registers are used so that both of their sizes do.
+#if defined(__mips_hard_float) && __mips_fpr != 64
   if (regNum >= UNW_MIPS_F0 && regNum <= UNW_MIPS_F31)
     return true;
 #endif
@@ -3081,14 +3091,17 @@ inline bool Registers_mips_o32::validRegister(int regNum) const {
 inline uint32_t Registers_mips_o32::getRegister(int regNum) const {
   if (regNum >= UNW_MIPS_R0 && regNum <= UNW_MIPS_R31)
     return _registers.__r[regNum - UNW_MIPS_R0];
-#if defined(__mips_hard_float) && __mips_fpr == 32
+// 0: the registers are used so that both of their sizes do.
+#if defined(__mips_hard_float) && __mips_fpr != 64
   if (regNum >= UNW_MIPS_F0 && regNum <= UNW_MIPS_F31) {
-    uint32_t *p;
-
-    if (regNum % 2 == 0)
-      p = (uint32_t *)&_floats[regNum - UNW_MIPS_F0];
-    else
-      p = (uint32_t *)&_floats[(regNum - 1) - UNW_MIPS_F0] + 1;
+    int n = regNum - UNW_MIPS_F0;
+    uint32_t *p = (uint32_t *)&_floats[n & ~1];
+    // The even register has the lower half, which comes last on big-endian.
+#ifdef __MIPSEB__
+    p += 1 - (n & 1);
+#else
+    p += n & 1;
+#endif
     return *p;
   }
 #endif
@@ -3113,14 +3126,17 @@ inline void Registers_mips_o32::setRegister(int regNum, uint32_t value) {
     _registers.__r[regNum - UNW_MIPS_R0] = value;
     return;
   }
-#if defined(__mips_hard_float) && __mips_fpr == 32
+// 0: the registers are used so that both of their sizes do.
+#if defined(__mips_hard_float) && __mips_fpr != 64
   if (regNum >= UNW_MIPS_F0 && regNum <= UNW_MIPS_F31) {
-    uint32_t *p;
-
-    if (regNum % 2 == 0)
-      p = (uint32_t *)&_floats[regNum - UNW_MIPS_F0];
-    else
-      p = (uint32_t *)&_floats[(regNum - 1) - UNW_MIPS_F0] + 1;
+    int n = regNum - UNW_MIPS_F0;
+    uint32_t *p = (uint32_t *)&_floats[n & ~1];
+    // The even register has the lower half, which comes last on big-endian.
+#ifdef __MIPSEB__
+    p += 1 - (n & 1);
+#else
+    p += n & 1;
+#endif
     *p = value;
     return;
   }
@@ -3383,10 +3399,19 @@ inline Registers_mips_newabi::Registers_mips_newabi(const void *registers) {
                 "mips_newabi registers do not fit into unw_context_t");
   memcpy(&_registers, static_cast<const uint8_t *>(registers),
          sizeof(_registers));
+#ifdef __mips_hard_float
+  memcpy(_floats,
+         static_cast<const uint8_t *>(registers) +
+             offsetof(Registers_mips_newabi, _floats),
+         sizeof(_floats));
+#endif
 }
 
 inline Registers_mips_newabi::Registers_mips_newabi() {
   memset(&_registers, 0, sizeof(_registers));
+#ifdef __mips_hard_float
+  memset(_floats, 0, sizeof(_floats));
+#endif
 }
 
 inline bool Registers_mips_newabi::validRegister(int regNum) const {

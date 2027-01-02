@@ -69,6 +69,8 @@ reproduces itself.
 - Linux programs with glibc: a variable of the C library that has several names, such as `environ`, was a
   different one in the program than in the library, so the programs it started got no environment.
 - Calls with more than four results, such as vectors of six elements on SPARC, did not compile.
+- MIPS: exceptions through functions that save floats, and floats that outlive a caught exception:
+  libunwind never copied them, and swapped the halves on big-endian O32.
 - C++: what `if (x) Lock l(m);` declares without braces is destroyed with the branch, not behind it.
 - C and C++: a directory for headers that is named twice is searched once, which `#include_next` needs.
 - ThreadSanitizer's library is built without Clang; `-fsanitize-coverage-trace-pc-guard` on Linux.
